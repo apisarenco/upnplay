@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{% block title %}{{ config.title }}{% endblock title %}</title>
+  <meta name="description" content="{{ config.description }}" />
+  <link rel="stylesheet" href="{{ get_url(path='style.css') }}" />
+  <script>
+    (function () {
+      var saved = localStorage.getItem('upnplay_docs_theme');
+      if (saved === 'light' || saved === 'dark') {
+        document.documentElement.setAttribute('data-theme', saved);
+      }
+    })();
+  </script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <button class="circle-btn" id="menu-toggle" aria-label="Toggle navigation">☰</button>
+      <a class="brand" href="{{ config.base_url }}">{{ config.extra.repo_name }} <span>Docs</span></a>
+    </div>
+    <div class="topbar-right">
+      <button class="circle-btn" id="theme-toggle" title="Switch Light / Dark theme" aria-label="Toggle theme">◐</button>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="sidebar" id="sidebar">
+      <nav>
+        <div class="nav-group">
+          <a class="nav-link {% if current_path == '/' %}active{% endif %}" href="{{ config.base_url }}">Overview</a>
+        </div>
+
+        {% set gs = get_section(path="getting-started/_index.md") %}
+        <div class="nav-group">
+          <div class="nav-heading">{{ gs.title }}</div>
+          {% for p in gs.pages %}
+            <a class="nav-link {% if current_path == p.path %}active{% endif %}" href="{{ p.permalink }}">{{ p.title }}</a>
+          {% endfor %}
+        </div>
+
+        {% set arch = get_section(path="architecture/_index.md") %}
+        <div class="nav-group">
+          <div class="nav-heading">{{ arch.title }}</div>
+          {% for p in arch.pages %}
+            <a class="nav-link {% if current_path == p.path %}active{% endif %}" href="{{ p.permalink }}">{{ p.title }}</a>
+          {% endfor %}
+        </div>
+
+        {% set ext = get_section(path="extensions/_index.md") %}
+        <div class="nav-group">
+          <div class="nav-heading">{{ ext.title }}</div>
+          {% for p in ext.pages %}
+            <a class="nav-link {% if current_path == p.path %}active{% endif %}" href="{{ p.permalink }}">{{ p.title }}</a>
+          {% endfor %}
+        </div>
+      </nav>
+    </aside>
+
+    <main class="main">
+      <article class="prose">
+        {% block content %}{% endblock content %}
+      </article>
+    </main>
+
+    {% block toc %}{% endblock toc %}
+  </div>
+
+  <script>
+    document.getElementById('menu-toggle').addEventListener('click', function () {
+      document.getElementById('sidebar').classList.toggle('open');
+    });
+    document.getElementById('theme-toggle').addEventListener('click', function () {
+      var cur = document.documentElement.getAttribute('data-theme');
+      var next = cur === 'dark' ? 'light' : 'dark';
+      document.documentElement.setAttribute('data-theme', next);
+      localStorage.setItem('upnplay_docs_theme', next);
+    });
+  </script>
+</body>
+</html>

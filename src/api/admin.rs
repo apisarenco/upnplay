@@ -1,0 +1,1072 @@
+use crate::api::{AppState, is_admin, require_admin, require_feature};
+use crate::art::store_art_asset;
+use crate::auth::{
+    LEGACY_SESSION_COOKIE_NAME, SESSION_COOKIE_NAME, generate_session_token,
+    verify_user_credentials,
+};
+use crate::db::library::EntityPluginDataDto;
+use crate::jobs::{JobKind, ServerEvent};
+use crate::plugins::PluginInfo;
+use crate::scanner::hash::xxhash64_bytes;
+use axum::Json;
+use axum::body::Body;
+use axum::extract::{Multipart, Path, Query, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::Response;
+use axum_extra::extract::CookieJar;
+use axum_extra::extract::cookie::{Cookie, SameSite};
+use lofty::file::TaggedFileExt;
+use lofty::probe::Probe;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path as StdPath};
+use std::time::Duration;
+
+#[derive(Deserialize)]
+pub struct LoginReq {
+    pub username: String,
+    pub password: String,
+}
+
+pub async fn login(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Json(body): Json<LoginReq>,
+) -> Result<(CookieJar, StatusCode), StatusCode> {
+    let cfg = state.config.load();
+    let Some(user) = verify_user_credentials(&cfg, &body.username, &body.password) else {
+        return Err(StatusCode::UNAUTHORIZED);
+    };
+
+    let token = generate_session_token();
+    sqlx::query(
+        "INSERT INTO user_sessions (token, username, expires_at)
+         VALUES (?, ?, datetime('now', '+7 days'))",
+    )
+    .bind(&token)
+    .bind(&user.username)
+    .execute(&state.db.write)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let cookie = Cookie::build((SESSION_COOKIE_NAME, token))
+        .path("/")
+        .http_only(true)
+        .same_site(SameSite::Lax)
+        .build();
+
+    let jar = jar.remove(Cookie::from(LEGACY_SESSION_COOKIE_NAME));
+    Ok((jar.add(cookie), StatusCode::NO_CONTENT))
+}
+
+pub async fn logout(
+    State(state): State<AppState>,
+    jar: CookieJar,
+) -> (CookieJar, StatusCode) {
+    for name in [SESSION_COOKIE_NAME, LEGACY_SESSION_COOKIE_NAME] {
+        if let Some(c) = jar.get(name) {
+            let _ = sqlx::query("DELETE FROM user_sessions WHERE token = ?")
+                .bind(c.value())
+                .execute(&state.db.write)
+                .await;
+        }
+    }
+    let jar = jar
+        .remove(Cookie::from(SESSION_COOKIE_NAME))
+        .remove(Cookie::from(LEGACY_SESSION_COOKIE_NAME));
+    (jar, StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+pub struct EditTrackReq {
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub album_artist: Option<String>,
+    pub year: Option<i32>,
+    pub disc_number: Option<i32>,
+    pub disc_subtitle: Option<String>,
+    pub track_number: Option<i32>,
+    pub plugin_inputs: Option<HashMap<String, serde_json::Value>>,
+}
+
+pub async fn edit_track(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path(id): Path<i64>,
+    Json(body): Json<EditTrackReq>,
+) -> Result<StatusCode, StatusCode> {
+    require_admin(&state, &jar).await?;
+
+    let new_artist_id = if let Some(ref artist_name) = body.artist
+        && !artist_name.trim().is_empty()
+    {
+        Some(
+            crate::scanner::get_or_create_artist(&state.db, artist_name)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        )
+    } else {
+        None
+    };
+
+    sqlx::query(
+        "UPDATE tracks SET
+            artist_id = COALESCE(?, artist_id),
+            override_title = COALESCE(?, override_title),
+            override_artist = COALESCE(?, override_artist),
+            override_album = COALESCE(?, override_album),
+            override_album_artist = COALESCE(?, override_album_artist),
+            override_year = COALESCE(?, override_year),
+            override_disc_number = COALESCE(?, override_disc_number),
+            override_disc_subtitle = COALESCE(?, override_disc_subtitle),
+            override_track_number = COALESCE(?, override_track_number),
+            updated_at = datetime('now')
+         WHERE id = ?",
+    )
+    .bind(new_artist_id)
+    .bind(body.title)
+    .bind(body.artist)
+    .bind(body.album)
+    .bind(body.album_artist)
+    .bind(body.year)
+    .bind(body.disc_number)
+    .bind(body.disc_subtitle)
+    .bind(body.track_number)
+    .bind(id)
+    .execute(&state.db.write)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    if let Some(ref inputs) = body.plugin_inputs {
+        save_plugin_inputs(&state, "track", id, inputs)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+
+    let _ = state.jobs.events.send(ServerEvent::LibraryUpdated);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+pub struct EditAlbumReq {
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub year: Option<i32>,
+    pub plugin_inputs: Option<HashMap<String, serde_json::Value>>,
+}
+
+pub async fn edit_album(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path(id): Path<i64>,
+    Json(body): Json<EditAlbumReq>,
+) -> Result<StatusCode, StatusCode> {
+    require_admin(&state, &jar).await?;
+
+    let old_artist_id: Option<i64> =
+        sqlx::query_scalar("SELECT album_artist_id FROM albums WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&state.db.read)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .flatten();
+
+    let new_artist_id = if let Some(ref artist_name) = body.artist
+        && !artist_name.trim().is_empty()
+    {
+        let trimmed = artist_name.trim();
+        let aid = crate::scanner::get_or_create_artist(&state.db, trimmed)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+        // Propagate album artist override to the album's tracks, and update track artist
+        // for tracks that shared the album's previous artist (e.g. "Unknown Artist").
+        sqlx::query(
+            "UPDATE tracks
+             SET override_album_artist = ?, updated_at = datetime('now')
+             WHERE album_id = ?",
+        )
+        .bind(trimmed)
+        .bind(id)
+        .execute(&state.db.write)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+        sqlx::query(
+            "UPDATE tracks
+             SET artist_id = ?, override_artist = ?, updated_at = datetime('now')
+             WHERE album_id = ? AND (artist_id IS NULL OR artist_id = ?)",
+        )
+        .bind(aid)
+        .bind(trimmed)
+        .bind(id)
+        .bind(old_artist_id)
+        .execute(&state.db.write)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+        Some(aid)
+    } else {
+        None
+    };
+
+    sqlx::query(
+        "UPDATE albums SET
+            album_artist_id = COALESCE(?, album_artist_id),
+            override_title = COALESCE(?, override_title),
+            override_year = COALESCE(?, override_year),
+            updated_at = datetime('now')
+         WHERE id = ?",
+    )
+    .bind(new_artist_id)
+    .bind(body.title)
+    .bind(body.year)
+    .bind(id)
+    .execute(&state.db.write)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    if let Some(ref inputs) = body.plugin_inputs {
+        save_plugin_inputs(&state, "album", id, inputs)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+
+    let _ = state.jobs.events.send(ServerEvent::LibraryUpdated);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+pub struct EditArtistReq {
+    pub name: Option<String>,
+    pub plugin_inputs: Option<HashMap<String, serde_json::Value>>,
+}
+
+pub async fn edit_artist(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path(id): Path<i64>,
+    Json(body): Json<EditArtistReq>,
+) -> Result<StatusCode, StatusCode> {
+    require_admin(&state, &jar).await?;
+    sqlx::query(
+        "UPDATE artists SET
+            override_name = COALESCE(?, override_name),
+            updated_at = datetime('now')
+         WHERE id = ?",
+    )
+    .bind(body.name)
+    .bind(id)
+    .execute(&state.db.write)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    if let Some(ref inputs) = body.plugin_inputs {
+        save_plugin_inputs(&state, "artist", id, inputs)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+
+    let _ = state.jobs.events.send(ServerEvent::LibraryUpdated);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Persists per-plugin semistructured `input_json` into SQLite and invalidates ONLY
+/// the modified plugin's cache row (does NOT auto-trigger an external rescan).
+async fn save_plugin_inputs(
+    state: &AppState,
+    entity_type: &str,
+    entity_id: i64,
+    plugin_inputs: &HashMap<String, serde_json::Value>,
+) -> anyhow::Result<()> {
+    for (plugin_name, val) in plugin_inputs {
+        let mut cleaned = serde_json::Map::new();
+        if let Some(obj) = val.as_object() {
+            for (k, v) in obj {
+                match v {
+                    serde_json::Value::String(s) if s.trim().is_empty() => {}
+                    serde_json::Value::String(s) => {
+                        cleaned.insert(k.clone(), serde_json::Value::String(s.trim().to_string()));
+                    }
+                    serde_json::Value::Null => {}
+                    other => {
+                        cleaned.insert(k.clone(), other.clone());
+                    }
+                }
+            }
+        }
+        let json_str = serde_json::to_string(&serde_json::Value::Object(cleaned))?;
+
+        sqlx::query(
+            "INSERT INTO entity_plugin_data (entity_type, entity_id, plugin_name, input_json)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(entity_type, entity_id, plugin_name) DO UPDATE SET
+                input_json = excluded.input_json,
+                updated_at = datetime('now')",
+        )
+        .bind(entity_type)
+        .bind(entity_id)
+        .bind(plugin_name)
+        .bind(&json_str)
+        .execute(&state.db.write)
+        .await?;
+
+        sqlx::query(
+            "DELETE FROM plugin_cache WHERE entity_type = ? AND entity_id = ? AND plugin_name = ?",
+        )
+        .bind(entity_type)
+        .bind(entity_id)
+        .bind(plugin_name)
+        .execute(&state.db.write)
+        .await?;
+    }
+    Ok(())
+}
+
+pub async fn list_plugins(
+    State(state): State<AppState>,
+    jar: CookieJar,
+) -> Result<Json<Vec<PluginInfo>>, StatusCode> {
+    require_admin(&state, &jar).await?;
+    let cfg = state.config.load();
+    if !cfg.features.plugins {
+        return Ok(Json(Vec::new()));
+    }
+    let loaded = crate::plugins::discover_all_plugins(&cfg).await;
+    Ok(Json(loaded.into_iter().map(|p| p.info).collect()))
+}
+
+pub async fn get_entity_plugin_data(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path((entity_type, id)): Path<(String, i64)>,
+) -> Result<Json<Vec<EntityPluginDataDto>>, StatusCode> {
+    require_admin(&state, &jar).await?;
+    let normalized = match entity_type.as_str() {
+        "artist" | "artists" => "artist",
+        "album" | "albums" => "album",
+        "track" | "tracks" => "track",
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
+    crate::db::library::get_entity_plugin_data(&state.db, normalized, id)
+        .await
+        .map(Json)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+pub async fn upload_art(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path((entity_type, id)): Path<(String, i64)>,
+    mut multipart: Multipart,
+) -> Result<StatusCode, StatusCode> {
+    require_admin(&state, &jar).await?;
+
+    let mut image_bytes: Option<(Vec<u8>, String)> = None;
+    while let Ok(Some(field)) = multipart.next_field().await {
+        let mime = field
+            .content_type()
+            .unwrap_or("image/jpeg")
+            .to_string();
+        if let Ok(bytes) = field.bytes().await
+            && !bytes.is_empty()
+        {
+            image_bytes = Some((bytes.to_vec(), mime));
+            break;
+        }
+    }
+
+    let Some((bytes, mime)) = image_bytes else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+
+    let art_dir = state.config.load().paths.art_cache_dir.clone();
+    let art_id = store_art_asset(&state.db, &art_dir, &bytes, &mime, "admin")
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let sql = match entity_type.as_str() {
+        "tracks" | "track" => "UPDATE tracks SET override_art_id = ?, updated_at = datetime('now') WHERE id = ?",
+        "albums" | "album" => "UPDATE albums SET override_art_id = ?, updated_at = datetime('now') WHERE id = ?",
+        "artists" | "artist" => "UPDATE artists SET override_art_id = ?, updated_at = datetime('now') WHERE id = ?",
+        "playlists" | "playlist" => "UPDATE playlists SET override_art_id = ?, updated_at = datetime('now') WHERE id = ?",
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
+
+    sqlx::query(sql)
+        .bind(art_id)
+        .bind(id)
+        .execute(&state.db.write)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let _ = state.jobs.events.send(ServerEvent::LibraryUpdated);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Serialize)]
+pub struct ArtCandidateDto {
+    pub id: String,
+    pub label: String,
+    pub source: String,
+    pub mime: String,
+}
+
+pub async fn list_art_candidates(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path((entity_type, id)): Path<(String, i64)>,
+) -> Result<Json<Vec<ArtCandidateDto>>, StatusCode> {
+    require_admin(&state, &jar).await?;
+    let cfg = state.config.load();
+
+    let tracks: Vec<(i64, String, String)> = match entity_type.as_str() {
+        "track" | "tracks" => sqlx::query_as(
+            "SELECT t.id, mf.media_folder_id, mf.relative_path
+             FROM tracks t JOIN media_files mf ON mf.id = t.media_file_id
+             WHERE t.id = ? AND mf.missing = 0 AND mf.is_placeholder = 0",
+        )
+        .bind(id)
+        .fetch_all(&state.db.read)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        "album" | "albums" => sqlx::query_as(
+            "SELECT t.id, mf.media_folder_id, mf.relative_path
+             FROM tracks t JOIN media_files mf ON mf.id = t.media_file_id
+             WHERE t.album_id = ? AND mf.missing = 0 AND mf.is_placeholder = 0
+             ORDER BY COALESCE(t.override_disc_number, t.cached_disc_number, 1),
+                      COALESCE(t.override_track_number, t.cached_track_number, 9999)",
+        )
+        .bind(id)
+        .fetch_all(&state.db.read)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        "artist" | "artists" => sqlx::query_as(
+            "SELECT DISTINCT t.id, mf.media_folder_id, mf.relative_path
+             FROM tracks t
+             JOIN media_files mf ON mf.id = t.media_file_id
+             LEFT JOIN albums al ON al.id = t.album_id
+             WHERE (t.artist_id = ? OR al.album_artist_id = ?) AND mf.missing = 0 AND mf.is_placeholder = 0
+             LIMIT 40",
+        )
+        .bind(id)
+        .bind(id)
+        .fetch_all(&state.db.read)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        "playlist" | "playlists" => sqlx::query_as(
+            "SELECT t.id, mf.media_folder_id, mf.relative_path
+             FROM playlist_tracks pt
+             JOIN tracks t ON t.id = pt.track_id
+             JOIN media_files mf ON mf.id = t.media_file_id
+             WHERE pt.playlist_id = ? AND mf.missing = 0 AND mf.is_placeholder = 0
+             ORDER BY pt.position ASC
+             LIMIT 40",
+        )
+        .bind(id)
+        .fetch_all(&state.db.read)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
+
+    let mut candidates = Vec::new();
+    let mut seen_dirs: HashSet<(String, String)> = HashSet::new();
+    let mut seen_hashes: HashSet<String> = HashSet::new();
+
+    // 1. Directory images in any folder containing this entity's tracks
+    for (_, fid, rel) in &tracks {
+        let dir_rel = StdPath::new(rel)
+            .parent()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        if !seen_dirs.insert((fid.clone(), dir_rel.clone())) {
+            continue;
+        }
+        let Some(folder) = cfg.paths.media_folders.iter().find(|f| f.id == *fid) else {
+            continue;
+        };
+        let abs_dir = if dir_rel.is_empty() {
+            folder.path.clone()
+        } else {
+            folder.path.join(&dir_rel)
+        };
+        let Ok(entries) = std::fs::read_dir(&abs_dir) else {
+            continue;
+        };
+        let mut files: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+        files.sort();
+        for p in files {
+            if !p.is_file() {
+                continue;
+            }
+            let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if fname.starts_with("._") || fname.starts_with('.') {
+                continue;
+            }
+            let ext = p
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if !matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp") {
+                continue;
+            }
+            let img_rel = if dir_rel.is_empty() {
+                fname.to_string()
+            } else {
+                format!("{dir_rel}/{fname}")
+            };
+            let mime = mime_guess::from_path(&p)
+                .first_or_octet_stream()
+                .essence_str()
+                .to_string();
+            candidates.push(ArtCandidateDto {
+                id: format!("file:{fid}:{img_rel}"),
+                label: format!("Folder: {fname}"),
+                source: "file".to_string(),
+                mime,
+            });
+        }
+    }
+
+    // 2. Embedded pictures from audio file tags (deduplicated by content hash)
+    for (tid, fid, rel) in tracks.iter().take(40) {
+        let Some(folder) = cfg.paths.media_folders.iter().find(|f| f.id == *fid) else {
+            continue;
+        };
+        let abs = folder.path.join(rel);
+        let Ok(probe) = Probe::open(&abs) else {
+            continue;
+        };
+        let Ok(tagged) = probe.read() else {
+            continue;
+        };
+        let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) else {
+            continue;
+        };
+        let fname = StdPath::new(rel)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(rel);
+        for (idx, pic) in tag.pictures().iter().enumerate() {
+            if pic.data().is_empty() {
+                continue;
+            }
+            let hash = xxhash64_bytes(pic.data());
+            if !seen_hashes.insert(hash) {
+                continue;
+            }
+            let mime = pic
+                .mime_type()
+                .map(|m| m.as_str().to_string())
+                .unwrap_or_else(|| "image/jpeg".to_string());
+            let pic_label = format!("{:?}", pic.pic_type());
+            candidates.push(ArtCandidateDto {
+                id: format!("tag:{tid}:{idx}"),
+                label: format!("Tag ({pic_label}): {fname}"),
+                source: "tag".to_string(),
+                mime,
+            });
+        }
+    }
+
+    Ok(Json(candidates))
+}
+
+#[derive(Deserialize)]
+pub struct CandidateQuery {
+    pub id: String,
+}
+
+pub async fn preview_art_candidate(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Query(q): Query<CandidateQuery>,
+) -> Result<Response, StatusCode> {
+    require_admin(&state, &jar).await?;
+    let (bytes, mime) = load_art_candidate_bytes(&state, &q.id).await?;
+    Ok(image_response(bytes, &mime))
+}
+
+#[derive(Deserialize)]
+pub struct ProxyArtQuery {
+    pub url: String,
+}
+
+pub async fn proxy_art_url(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Query(q): Query<ProxyArtQuery>,
+) -> Result<Response, StatusCode> {
+    require_admin(&state, &jar).await?;
+    let (bytes, mime) = fetch_remote_image(&q.url).await?;
+    Ok(image_response(bytes, &mime))
+}
+
+pub async fn proxy_art_url_open(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Query(q): Query<ProxyArtQuery>,
+) -> Result<Response, StatusCode> {
+    let cfg = state.config.load();
+    if !cfg.features.playlists && !is_admin(&state, &jar).await {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let (bytes, mime) = fetch_remote_image(&q.url).await?;
+    Ok(image_response(bytes, &mime))
+}
+
+#[derive(Deserialize)]
+pub struct QueryPluginArtReq {
+    pub plugin_name: String,
+}
+
+#[derive(Serialize)]
+pub struct QueryPluginArtResp {
+    pub found: bool,
+    pub art_url: Option<String>,
+    pub data_url: Option<String>,
+    pub permalink: Option<String>,
+}
+
+pub async fn query_plugin_art(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path((entity_type, id)): Path<(String, i64)>,
+    Json(body): Json<QueryPluginArtReq>,
+) -> Result<Json<QueryPluginArtResp>, StatusCode> {
+    require_admin(&state, &jar).await?;
+    let cfg = state.config.load();
+    let normalized = match entity_type.as_str() {
+        "album" | "albums" => "album",
+        "artist" | "artists" => "artist",
+        "track" | "tracks" => "track",
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
+
+    let resp = crate::plugins::query_single_plugin_for_entity(
+        &state.db,
+        &cfg,
+        &body.plugin_name,
+        normalized,
+        id,
+    )
+    .await
+    .map_err(|_| StatusCode::BAD_GATEWAY)?;
+
+    let Some(resp) = resp else {
+        return Ok(Json(QueryPluginArtResp {
+            found: false,
+            art_url: None,
+            data_url: None,
+            permalink: None,
+        }));
+    };
+
+    if let Some(ref url) = resp.art_url
+        && (url.starts_with("http://") || url.starts_with("https://"))
+    {
+        return Ok(Json(QueryPluginArtResp {
+            found: true,
+            art_url: Some(url.clone()),
+            data_url: None,
+            permalink: resp.permalink,
+        }));
+    }
+
+    if let Some(ref art_p) = resp.art_path
+        && let Ok(bytes) = std::fs::read(art_p)
+        && !bytes.is_empty()
+    {
+        let mime = resp.art_mime.as_deref().unwrap_or("image/jpeg");
+        let b64 = encode_base64(&bytes);
+        return Ok(Json(QueryPluginArtResp {
+            found: true,
+            art_url: None,
+            data_url: Some(format!("data:{mime};base64,{b64}")),
+            permalink: resp.permalink,
+        }));
+    }
+
+    Ok(Json(QueryPluginArtResp {
+        found: false,
+        art_url: None,
+        data_url: None,
+        permalink: resp.permalink,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SaveArtSourceReq {
+    Url { url: String },
+    Candidate { id: String },
+    DataUrl { data_url: String },
+}
+
+pub async fn save_art_from_source(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path((entity_type, id)): Path<(String, i64)>,
+    Json(body): Json<SaveArtSourceReq>,
+) -> Result<StatusCode, StatusCode> {
+    require_admin(&state, &jar).await?;
+
+    let (bytes, mime) = match body {
+        SaveArtSourceReq::Url { url } => fetch_remote_image(&url).await?,
+        SaveArtSourceReq::Candidate { id: cid } => load_art_candidate_bytes(&state, &cid).await?,
+        SaveArtSourceReq::DataUrl { data_url } => decode_data_url(&data_url)?,
+    };
+
+    let art_dir = state.config.load().paths.art_cache_dir.clone();
+    let art_id = store_art_asset(&state.db, &art_dir, &bytes, &mime, "admin")
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let sql = match entity_type.as_str() {
+        "tracks" | "track" => "UPDATE tracks SET override_art_id = ?, updated_at = datetime('now') WHERE id = ?",
+        "albums" | "album" => "UPDATE albums SET override_art_id = ?, updated_at = datetime('now') WHERE id = ?",
+        "artists" | "artist" => "UPDATE artists SET override_art_id = ?, updated_at = datetime('now') WHERE id = ?",
+        "playlists" | "playlist" => "UPDATE playlists SET override_art_id = ?, updated_at = datetime('now') WHERE id = ?",
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
+
+    sqlx::query(sql)
+        .bind(art_id)
+        .bind(id)
+        .execute(&state.db.write)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let _ = state.jobs.events.send(ServerEvent::LibraryUpdated);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn image_response(bytes: Vec<u8>, mime: &str) -> Response {
+    let mut resp = Response::new(Body::from(bytes));
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(mime).unwrap_or(HeaderValue::from_static("image/jpeg")),
+    );
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=300"),
+    );
+    resp
+}
+
+async fn load_art_candidate_bytes(
+    state: &AppState,
+    candidate_id: &str,
+) -> Result<(Vec<u8>, String), StatusCode> {
+    let cfg = state.config.load();
+
+    if let Some(rest) = candidate_id.strip_prefix("file:") {
+        let Some((fid, rel)) = rest.split_once(':') else {
+            return Err(StatusCode::BAD_REQUEST);
+        };
+        let rel_path = StdPath::new(rel);
+        if rel_path.is_absolute()
+            || rel_path
+                .components()
+                .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let Some(folder) = cfg.paths.media_folders.iter().find(|f| f.id == fid) else {
+            return Err(StatusCode::NOT_FOUND);
+        };
+        let abs = folder.path.join(rel_path);
+        let bytes = tokio::fs::read(&abs).await.map_err(|_| StatusCode::NOT_FOUND)?;
+        let mime = mime_guess::from_path(&abs)
+            .first_or_octet_stream()
+            .essence_str()
+            .to_string();
+        return Ok((bytes, mime));
+    }
+
+    if let Some(rest) = candidate_id.strip_prefix("tag:") {
+        let Some((tid_s, idx_s)) = rest.split_once(':') else {
+            return Err(StatusCode::BAD_REQUEST);
+        };
+        let tid: i64 = tid_s.parse().map_err(|_| StatusCode::BAD_REQUEST)?;
+        let pic_idx: usize = idx_s.parse().map_err(|_| StatusCode::BAD_REQUEST)?;
+
+        let row: Option<(String, String)> = sqlx::query_as(
+            "SELECT mf.media_folder_id, mf.relative_path
+             FROM tracks t JOIN media_files mf ON mf.id = t.media_file_id
+             WHERE t.id = ? AND mf.missing = 0 AND mf.is_placeholder = 0",
+        )
+        .bind(tid)
+        .fetch_optional(&state.db.read)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+        let Some((fid, rel)) = row else {
+            return Err(StatusCode::NOT_FOUND);
+        };
+        let Some(folder) = cfg.paths.media_folders.iter().find(|f| f.id == fid) else {
+            return Err(StatusCode::NOT_FOUND);
+        };
+        let abs = folder.path.join(&rel);
+        let tagged = Probe::open(&abs)
+            .map_err(|_| StatusCode::NOT_FOUND)?
+            .read()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let tag = tagged
+            .primary_tag()
+            .or_else(|| tagged.first_tag())
+            .ok_or(StatusCode::NOT_FOUND)?;
+        let pic = tag.pictures().get(pic_idx).ok_or(StatusCode::NOT_FOUND)?;
+        let mime = pic
+            .mime_type()
+            .map(|m| m.as_str().to_string())
+            .unwrap_or_else(|| "image/jpeg".to_string());
+        return Ok((pic.data().to_vec(), mime));
+    }
+
+    Err(StatusCode::BAD_REQUEST)
+}
+
+pub(crate) async fn fetch_remote_image(url: &str) -> Result<(Vec<u8>, String), StatusCode> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .user_agent("UPnPlay/0.1.0")
+        .build()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let resp = client
+        .get(trimmed)
+        .send()
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    if !resp.status().is_success() {
+        return Err(StatusCode::BAD_GATEWAY);
+    }
+    let header_mime = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.split(';').next().unwrap_or(s).trim().to_string());
+    let bytes = resp.bytes().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
+    if bytes.is_empty() || bytes.len() > 15 * 1024 * 1024 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let guessed = image::guess_format(&bytes).ok().map(|f| f.to_mime_type().to_string());
+    let mime = match (header_mime, guessed) {
+        (Some(m), _) if m.starts_with("image/") => m,
+        (_, Some(g)) => g,
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
+    Ok((bytes.to_vec(), mime))
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((triple >> 6) & 0x3F) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(triple & 0x3F) as usize] as char } else { '=' });
+    }
+    out
+}
+
+pub(crate) fn decode_data_url(data_url: &str) -> Result<(Vec<u8>, String), StatusCode> {
+    let rest = data_url.strip_prefix("data:").ok_or(StatusCode::BAD_REQUEST)?;
+    let (meta, b64) = rest.split_once(',').ok_or(StatusCode::BAD_REQUEST)?;
+    let mime = meta
+        .strip_suffix(";base64")
+        .ok_or(StatusCode::BAD_REQUEST)?
+        .to_string();
+    let bytes = decode_base64(b64).ok_or(StatusCode::BAD_REQUEST)?;
+    if bytes.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok((bytes, mime))
+}
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let mut buf = Vec::with_capacity(input.len() * 3 / 4);
+    let mut acc = 0u32;
+    let mut bits = 0u8;
+    for &b in input.as_bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\r' | b'\n' | b' ' => continue,
+            _ => return None,
+        };
+        acc = (acc << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            buf.push(((acc >> bits) & 0xFF) as u8);
+        }
+    }
+    Some(buf)
+}
+
+#[derive(Deserialize)]
+pub struct RescanEncodingReq {
+    pub encoding: String,
+}
+
+pub async fn rescan_encoding(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path((entity_type, id)): Path<(String, i64)>,
+    Json(body): Json<RescanEncodingReq>,
+) -> Result<StatusCode, StatusCode> {
+    require_admin(&state, &jar).await?;
+    let track_ids = resolve_entity_track_ids(&state, &entity_type, id).await?;
+    if track_ids.is_empty() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    state.jobs.enqueue(JobKind::EncodingRescan {
+        track_ids,
+        encoding: body.encoding,
+    });
+    Ok(StatusCode::ACCEPTED)
+}
+
+pub async fn rescan_entity(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path((entity_type, id)): Path<(String, i64)>,
+) -> Result<StatusCode, StatusCode> {
+    require_admin(&state, &jar).await?;
+    let normalized = match entity_type.as_str() {
+        "album" | "albums" => "album",
+        "artist" | "artists" => "artist",
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
+    state.jobs.enqueue(JobKind::EntityRescan {
+        entity_type: normalized.to_string(),
+        entity_id: id,
+    });
+    Ok(StatusCode::ACCEPTED)
+}
+
+pub async fn write_tags(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path((entity_type, id)): Path<(String, i64)>,
+) -> Result<StatusCode, StatusCode> {
+    require_admin(&state, &jar).await?;
+    require_feature(state.config.load().features.tag_writeback)?;
+    let track_ids = resolve_entity_track_ids(&state, &entity_type, id).await?;
+    if track_ids.is_empty() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    state.jobs.enqueue(JobKind::WriteTags { track_ids });
+    Ok(StatusCode::ACCEPTED)
+}
+
+async fn resolve_entity_track_ids(
+    state: &AppState,
+    entity_type: &str,
+    id: i64,
+) -> Result<Vec<i64>, StatusCode> {
+    let ids = match entity_type {
+        "track" | "tracks" => vec![id],
+        "album" | "albums" => sqlx::query_scalar::<_, i64>("SELECT id FROM tracks WHERE album_id = ?")
+            .bind(id)
+            .fetch_all(&state.db.read)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        "artist" | "artists" => sqlx::query_scalar::<_, i64>("SELECT id FROM tracks WHERE artist_id = ?")
+            .bind(id)
+            .fetch_all(&state.db.read)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
+    Ok(ids)
+}
+
+pub async fn list_duplicates(
+    State(state): State<AppState>,
+    jar: CookieJar,
+) -> Result<Json<Vec<crate::dedup::DuplicateGroupDto>>, StatusCode> {
+    require_admin(&state, &jar).await?;
+    require_feature(state.config.load().features.deduplication)?;
+    crate::dedup::list_duplicate_groups(&state.db)
+        .await
+        .map(Json)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+pub async fn dismiss_duplicate(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path(group_id): Path<i64>,
+) -> Result<StatusCode, StatusCode> {
+    require_admin(&state, &jar).await?;
+    require_feature(state.config.load().features.deduplication)?;
+    sqlx::query(
+        "UPDATE duplicate_groups SET status = 'dismissed', updated_at = datetime('now') WHERE id = ?",
+    )
+    .bind(group_id)
+    .execute(&state.db.write)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let _ = state.jobs.events.send(ServerEvent::LibraryUpdated);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn mark_strong_duplicate(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path(group_id): Path<i64>,
+) -> Result<StatusCode, StatusCode> {
+    require_admin(&state, &jar).await?;
+    require_feature(state.config.load().features.deduplication)?;
+    sqlx::query(
+        "UPDATE duplicate_groups SET status = 'strong', updated_at = datetime('now') WHERE id = ?",
+    )
+    .bind(group_id)
+    .execute(&state.db.write)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let _ = state.jobs.events.send(ServerEvent::LibraryUpdated);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize, Default)]
+pub struct PruneReq {
+    pub winner_track_id: Option<i64>,
+}
+
+pub async fn prune_duplicate(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path(group_id): Path<i64>,
+    body: Option<Json<PruneReq>>,
+) -> Result<StatusCode, StatusCode> {
+    require_admin(&state, &jar).await?;
+    require_feature(state.config.load().features.deduplication)?;
+    let cfg = state.config.load();
+    let winner = body.and_then(|Json(b)| b.winner_track_id);
+    crate::dedup::prune_duplicate_group(&state.db, &cfg, group_id, winner)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let _ = state.jobs.events.send(ServerEvent::LibraryUpdated);
+    Ok(StatusCode::NO_CONTENT)
+}

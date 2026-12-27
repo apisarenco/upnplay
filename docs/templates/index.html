@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+
+{% block title %}{{ config.title }}{% endblock title %}
+
+{% block content %}
+<div class="hero">
+  <span class="badge">v{{ config.extra.version }}</span>
+  <h1>{{ section.title }}</h1>
+  <p class="lead">{{ section.description }}</p>
+  <div class="hero-actions">
+    <a class="pill-btn primary" href="{{ get_url(path='@/getting-started/running.md') }}">Get Started →</a>
+    <a class="pill-btn" href="{{ get_url(path='@/getting-started/configuration.md') }}">Configuration Reference</a>
+  </div>
+</div>
+
+{{ section.content | safe }}
+{% endblock content %}

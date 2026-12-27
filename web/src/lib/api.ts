@@ -1,0 +1,430 @@
+export interface FeaturesConfig {
+  upnp_media_server: boolean;
+  upnp_control_point: boolean;
+  playlists: boolean;
+  favorites: boolean;
+  search: boolean;
+  stream_counts: boolean;
+  transcoding: boolean;
+  deduplication: boolean;
+  plugins: boolean;
+  inotify: boolean;
+  admin_ui: boolean;
+  tag_writeback: boolean;
+}
+
+export interface UiConfig {
+  friendly_name: string;
+  library_id: string;
+  default_theme: 'system' | 'light' | 'dark';
+  default_view: 'tiles' | 'rows';
+  tabs: string[];
+  features: FeaturesConfig;
+  username: string;
+  role: 'admin' | 'user' | 'anonymous';
+  is_authenticated: boolean;
+  is_admin: boolean;
+  has_users: boolean;
+}
+
+export interface ArtistDto {
+  id: number;
+  name: string;
+  art_id: number | null;
+  album_count: number;
+  track_count: number;
+  total_duration_ms: number;
+  stream_count: number;
+  is_favorite: boolean;
+}
+
+export interface AlbumDto {
+  id: number;
+  title: string;
+  artist_id: number | null;
+  artist_name: string;
+  year: number | null;
+  art_id: number | null;
+  track_count: number;
+  total_duration_ms: number;
+  stream_count: number;
+  is_compilation: boolean;
+  is_favorite: boolean;
+}
+
+export interface TrackDto {
+  id: number;
+  title: string;
+  artist_id: number | null;
+  artist_name: string;
+  album_id: number | null;
+  album_title: string;
+  album_artist: string | null;
+  year: number | null;
+  disc_number: number | null;
+  disc_subtitle: string | null;
+  track_number: number | null;
+  duration_ms: number;
+  codec: string;
+  sample_rate: number | null;
+  bit_depth: number | null;
+  bitrate_kbps: number | null;
+  art_id: number | null;
+  stream_count: number;
+  is_placeholder: boolean;
+  dangling: boolean;
+  is_favorite: boolean;
+  has_duplicates: boolean;
+}
+
+export interface PlaylistDto {
+  id: number;
+  title: string;
+  owner_username: string;
+  is_owner: boolean;
+  share_token: string | null;
+  art_id: number | null;
+  track_count: number;
+  total_duration_ms: number;
+  stream_count: number;
+  is_favorite: boolean;
+}
+
+export interface SharePlaylistResp {
+  share_token: string;
+  share_path: string;
+}
+
+export interface PluginInputField {
+  key: string;
+  label: string;
+  kind: string;
+  placeholder?: string | null;
+  help?: string | null;
+}
+
+export interface PluginInfo {
+  name: string;
+  display_name?: string | null;
+  description?: string | null;
+  version: string;
+  capabilities: string[];
+  provides?: Record<string, string[]>;
+  inputs?: Record<string, PluginInputField[]>;
+}
+
+export interface PluginPermalinkDto {
+  plugin_name: string;
+  permalink: string;
+}
+
+export interface EntityPluginDataDto {
+  plugin_name: string;
+  input: Record<string, string>;
+  resolved: Record<string, string>;
+  permalink: string | null;
+}
+
+export interface ArtCandidateDto {
+  id: string;
+  label: string;
+  source: string;
+  mime: string;
+}
+
+export interface QueryPluginArtResp {
+  found: boolean;
+  art_url: string | null;
+  data_url: string | null;
+  permalink: string | null;
+}
+
+export interface ArtistDetailDto {
+  artist: ArtistDto;
+  bio: string | null;
+  country: string | null;
+  active_years: string | null;
+  genres: string[];
+  permalinks: PluginPermalinkDto[];
+  top_tracks: TrackDto[];
+  albums: AlbumDto[];
+}
+
+export interface AlbumDetailDto {
+  album: AlbumDto;
+  description: string | null;
+  label: string | null;
+  release_date: string | null;
+  genres: string[];
+  permalinks: PluginPermalinkDto[];
+  tracks: TrackDto[];
+  other_albums: AlbumDto[];
+}
+
+export interface PlaylistTrackEntryDto extends TrackDto {
+  entry_id: number;
+  position: number;
+}
+
+export interface PlaylistDetailDto {
+  playlist: PlaylistDto;
+  tracks: PlaylistTrackEntryDto[];
+}
+
+export interface SearchResultDto {
+  artists: ArtistDto[];
+  albums: AlbumDto[];
+  tracks: TrackDto[];
+  playlists: PlaylistDto[];
+}
+
+export interface FileDirectoryDto {
+  name: string;
+  folder_id: string;
+  path: string;
+  track_count: number;
+}
+
+export interface FileBreadcrumbDto {
+  name: string;
+  folder_id: string | null;
+  path: string;
+}
+
+export interface FilesListingDto {
+  folder_id: string | null;
+  path: string;
+  breadcrumbs: FileBreadcrumbDto[];
+  directories: FileDirectoryDto[];
+  tracks: TrackDto[];
+}
+
+export interface FileDirRef {
+  folder_id: string;
+  path: string;
+}
+
+export interface MediaRenderer {
+  id: string;
+  friendly_name: string;
+  playing: boolean;
+  volume: number;
+  muted: boolean;
+}
+
+export interface DuplicateMemberDto {
+  track_id: number;
+  title: string;
+  artist: string;
+  album: string;
+  relative_path: string;
+  media_folder_id: string;
+  codec: string;
+  sample_rate: number | null;
+  bit_depth: number | null;
+  bitrate_kbps: number | null;
+  duration_ms: number;
+  quality_tier: number;
+  metadata_score: number;
+  plugin_match_count: number;
+}
+
+export interface DuplicateGroupDto {
+  id: number;
+  status: string;
+  winner_track_id: number | null;
+  similarity_score: number;
+  members: DuplicateMemberDto[];
+}
+
+async function req<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    credentials: 'same-origin',
+    headers: init?.body instanceof FormData ? undefined : { 'Content-Type': 'application/json' },
+    ...init,
+  });
+  if (!res.ok) {
+    throw new Error(`${res.status} ${res.statusText}`);
+  }
+  if (res.status === 204 || res.status === 202) {
+    return undefined as unknown as T;
+  }
+  return res.json();
+}
+
+export const api = {
+  uiConfig: () => req<UiConfig>('/api/ui-config'),
+  albums: (sort = 'title', dir = 'asc') =>
+    req<AlbumDto[]>(`/api/albums?sort=${encodeURIComponent(sort)}&dir=${dir}`),
+  album: (id: number) => req<AlbumDetailDto>(`/api/albums/${id}`),
+  artists: (sort = 'name', dir = 'asc') =>
+    req<ArtistDto[]>(`/api/artists?sort=${encodeURIComponent(sort)}&dir=${dir}`),
+  artist: (id: number) => req<ArtistDetailDto>(`/api/artists/${id}`),
+  artistTracks: (id: number, sort = 'streams', dir = 'desc') =>
+    req<TrackDto[]>(`/api/artists/${id}/tracks?sort=${encodeURIComponent(sort)}&dir=${dir}`),
+  tracks: (sort = 'title', dir = 'asc') =>
+    req<TrackDto[]>(`/api/tracks?sort=${encodeURIComponent(sort)}&dir=${dir}`),
+  files: (folder?: string | null, path = '', sort = 'title', dir = 'asc') => {
+    const params = new URLSearchParams({ sort, dir });
+    if (folder) params.set('folder', folder);
+    if (path) params.set('path', path);
+    return req<FilesListingDto>(`/api/files?${params.toString()}`);
+  },
+  filesTracks: (directories: FileDirRef[], sort = 'title', dir = 'asc') =>
+    req<TrackDto[]>('/api/files/tracks', {
+      method: 'POST',
+      body: JSON.stringify({ directories, sort, dir }),
+    }),
+  markPlayed: (id: number) => req<void>(`/api/tracks/${id}/played`, { method: 'POST' }),
+  search: (q: string) => req<SearchResultDto>(`/api/search?q=${encodeURIComponent(q)}`),
+  refresh: () => req<void>('/api/scan/refresh', { method: 'POST' }),
+
+  playlists: (sort = 'title', dir = 'asc') =>
+    req<PlaylistDto[]>(`/api/playlists?sort=${encodeURIComponent(sort)}&dir=${dir}`),
+  playlist: (id: number) => req<PlaylistDetailDto>(`/api/playlists/${id}`),
+  sharedPlaylist: (token: string) =>
+    req<PlaylistDetailDto>(`/api/playlists/shared/${encodeURIComponent(token)}`),
+  createPlaylist: (title: string) =>
+    req<{ id: number }>('/api/playlists', { method: 'POST', body: JSON.stringify({ title }) }),
+  renamePlaylist: (id: number, title: string) =>
+    req<void>(`/api/playlists/${id}`, { method: 'PATCH', body: JSON.stringify({ title }) }),
+  deletePlaylist: (id: number) => req<void>(`/api/playlists/${id}`, { method: 'DELETE' }),
+  sharePlaylist: (id: number, regenerate = false) =>
+    req<SharePlaylistResp>(`/api/playlists/${id}/share`, {
+      method: 'POST',
+      body: JSON.stringify({ regenerate }),
+    }),
+  revokePlaylistShare: (id: number) =>
+    req<void>(`/api/playlists/${id}/share`, { method: 'DELETE' }),
+  uploadPlaylistArt: (id: number, file: File) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    return req<void>(`/api/playlists/${id}/art`, { method: 'POST', body: fd });
+  },
+  savePlaylistArtFromSource: (
+    id: number,
+    source: { kind: 'url'; url: string } | { kind: 'data_url'; data_url: string },
+  ) =>
+    req<void>(`/api/playlists/${id}/art/from-source`, {
+      method: 'POST',
+      body: JSON.stringify(source),
+    }),
+  addPlaylistTracks: (id: number, track_ids: number[]) =>
+    req<void>(`/api/playlists/${id}/tracks`, { method: 'POST', body: JSON.stringify({ track_ids }) }),
+  removePlaylistTrack: (id: number, entryId: number) =>
+    req<void>(`/api/playlists/${id}/tracks/${entryId}`, { method: 'DELETE' }),
+
+  favorites: () => req<SearchResultDto>('/api/favorites'),
+  setFavorite: (type: string, id: number, fav: boolean) =>
+    req<void>(`/api/favorites/${type}/${id}`, { method: fav ? 'PUT' : 'DELETE' }),
+
+  renderers: () => req<MediaRenderer[]>('/api/cast/renderers'),
+  castPlayQueue: (rid: string, track_ids: number[], start_index = 0) =>
+    req<void>(`/api/cast/${encodeURIComponent(rid)}/play-queue`, {
+      method: 'POST',
+      body: JSON.stringify({ track_ids, start_index }),
+    }),
+  castAction: (rid: string, action: 'play' | 'pause' | 'next' | 'prev') =>
+    req<void>(`/api/cast/${encodeURIComponent(rid)}/${action}`, { method: 'POST' }),
+  castSeek: (rid: string, position_ms: number) =>
+    req<void>(`/api/cast/${encodeURIComponent(rid)}/seek`, {
+      method: 'POST',
+      body: JSON.stringify({ position_ms }),
+    }),
+  castVolume: (rid: string, volume: number, muted?: boolean) =>
+    req<void>(`/api/cast/${encodeURIComponent(rid)}/volume`, {
+      method: 'POST',
+      body: JSON.stringify({ volume, muted }),
+    }),
+
+  login: (username: string, password: string) =>
+    req<void>('/api/auth/login', { method: 'POST', body: JSON.stringify({ username, password }) }),
+  logout: () => req<void>('/api/auth/logout', { method: 'POST' }),
+  adminPlugins: () => req<PluginInfo[]>('/api/admin/plugins'),
+  entityPluginData: (entityType: 'artist' | 'album' | 'track', id: number) =>
+    req<EntityPluginDataDto[]>(`/api/admin/${entityType}/${id}/plugin-data`),
+  editTrack: (id: number, data: Record<string, unknown>) =>
+    req<void>(`/api/admin/tracks/${id}`, { method: 'PATCH', body: JSON.stringify(data) }),
+  editAlbum: (id: number, data: Record<string, unknown>) =>
+    req<void>(`/api/admin/albums/${id}`, { method: 'PATCH', body: JSON.stringify(data) }),
+  editArtist: (id: number, data: Record<string, unknown>) =>
+    req<void>(`/api/admin/artists/${id}`, { method: 'PATCH', body: JSON.stringify(data) }),
+  uploadArt: (entityType: string, id: number, file: File) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    return req<void>(`/api/admin/${entityType}/${id}/art`, { method: 'POST', body: fd });
+  },
+  artCandidates: (entityType: string, id: number) =>
+    req<ArtCandidateDto[]>(`/api/admin/${entityType}/${id}/art-candidates`),
+  artCandidatePreviewUrl: (candidateId: string) =>
+    `/api/admin/art/candidate?id=${encodeURIComponent(candidateId)}`,
+  artProxyUrl: (url: string) =>
+    `/api/art/proxy?url=${encodeURIComponent(url)}`,
+  queryPluginArt: (entityType: string, id: number, plugin_name: string) =>
+    req<QueryPluginArtResp>(`/api/admin/${entityType}/${id}/art/query-plugin`, {
+      method: 'POST',
+      body: JSON.stringify({ plugin_name }),
+    }),
+  saveArtFromSource: (
+    entityType: string,
+    id: number,
+    source:
+      | { kind: 'url'; url: string }
+      | { kind: 'candidate'; id: string }
+      | { kind: 'data_url'; data_url: string },
+  ) =>
+    req<void>(`/api/admin/${entityType}/${id}/art/from-source`, {
+      method: 'POST',
+      body: JSON.stringify(source),
+    }),
+  rescanEntity: (entityType: 'album' | 'artist', id: number) =>
+    req<void>(`/api/admin/${entityType}/${id}/rescan`, { method: 'POST' }),
+  rescanEncoding: (entityType: string, id: number, encoding: string) =>
+    req<void>(`/api/admin/${entityType}/${id}/rescan-encoding`, {
+      method: 'POST',
+      body: JSON.stringify({ encoding }),
+    }),
+  writeTags: (entityType: string, id: number) =>
+    req<void>(`/api/admin/${entityType}/${id}/write-tags`, { method: 'POST' }),
+  duplicates: () => req<DuplicateGroupDto[]>('/api/admin/duplicates'),
+  dismissDuplicate: (groupId: number) =>
+    req<void>(`/api/admin/duplicates/${groupId}/dismiss`, { method: 'POST' }),
+  pruneDuplicate: (groupId: number, winner_track_id?: number) =>
+    req<void>(`/api/admin/duplicates/${groupId}/prune`, {
+      method: 'POST',
+      body: JSON.stringify({ winner_track_id }),
+    }),
+};
+
+let currentLibraryId = '';
+
+export function setLibraryId(id: string) {
+  currentLibraryId = id;
+}
+
+export function artUrl(artId: number | null, thumb = true): string | null {
+  if (!artId) return null;
+  const params = new URLSearchParams();
+  if (thumb) params.set('thumb', '1');
+  if (currentLibraryId) params.set('v', currentLibraryId);
+  const qs = params.toString();
+  return qs ? `/api/art/${artId}?${qs}` : `/api/art/${artId}`;
+}
+
+export function formatDuration(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  if (h > 0) return `${h}:${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+  return `${m}:${String(rem).padStart(2, '0')}`;
+}
+
+export function formatTech(t: TrackDto): string {
+  const parts = [formatDuration(t.duration_ms), t.codec.toUpperCase()];
+  if (t.bitrate_kbps) parts.push(`${t.bitrate_kbps} kbps`);
+  else if (t.sample_rate && t.bit_depth) {
+    parts.push(`${(t.sample_rate / 1000).toFixed(1)}kHz/${t.bit_depth}b`);
+  }
+  return parts.join(' · ');
+}

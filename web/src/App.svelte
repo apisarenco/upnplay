@@ -1,0 +1,3612 @@
+<script lang="ts">
+  import { onMount } from 'svelte';
+  import { fade, fly } from 'svelte/transition';
+  import Icon from './lib/Icon.svelte';
+  import TrackRow from './lib/TrackRow.svelte';
+  import {
+    api,
+    artUrl,
+    formatDuration,
+    formatTech,
+    setLibraryId,
+    type AlbumDetailDto,
+    type AlbumDto,
+    type ArtCandidateDto,
+    type ArtistDetailDto,
+    type ArtistDto,
+    type DuplicateGroupDto,
+    type FileDirectoryDto,
+    type FilesListingDto,
+    type MediaRenderer,
+    type PlaylistDetailDto,
+    type PlaylistDto,
+    type PluginInfo,
+    type SearchResultDto,
+    type TrackDto,
+    type UiConfig,
+  } from './lib/api';
+
+  type Screen =
+    | { kind: 'main' }
+    | { kind: 'album'; id: number }
+    | { kind: 'artist'; id: number }
+    | { kind: 'artist_tracks'; id: number; name: string }
+    | { kind: 'playlist'; id: number }
+    | { kind: 'shared_playlist'; token: string }
+    | { kind: 'duplicates' };
+
+  let uiConfig = $state<UiConfig | null>(null);
+  let theme = $state<'system' | 'light' | 'dark'>('system');
+  let viewMode = $state<'tiles' | 'rows'>('tiles');
+  let activeTab = $state<string>('albums');
+  let sortField = $state<string>('title');
+  let sortDir = $state<'asc' | 'desc'>('asc');
+  let searchQuery = $state<string>('');
+  let searchResults = $state<SearchResultDto | null>(null);
+  let searchTimer: number | undefined;
+
+  type RouteState = {
+    screen: Screen;
+    tab: string;
+    filesFolder?: string | null;
+    filesPath?: string;
+    scrollY: number;
+    idx: number;
+  };
+
+  let currentScreen = $state<Screen>({ kind: 'main' });
+  let historyIdx = $state<number>(0);
+
+  // Library state
+  let albums = $state<AlbumDto[]>([]);
+  let artists = $state<ArtistDto[]>([]);
+  let tracks = $state<TrackDto[]>([]);
+  let filesListing = $state<FilesListingDto | null>(null);
+  let filesFolder = $state<string | null>(null);
+  let filesPath = $state<string>('');
+  let playlists = $state<PlaylistDto[]>([]);
+  let favorites = $state<SearchResultDto>({ artists: [], albums: [], tracks: [], playlists: [] });
+  let albumDetail = $state<AlbumDetailDto | null>(null);
+  let artistDetail = $state<ArtistDetailDto | null>(null);
+  let artistAllTracks = $state<TrackDto[]>([]);
+  let playlistDetail = $state<PlaylistDetailDto | null>(null);
+  let duplicates = $state<DuplicateGroupDto[]>([]);
+  let selectedTrackIds = $state<Set<number>>(new Set());
+  let selectedDirKeys = $state<Set<string>>(new Set());
+
+  // Player & Cast state
+  let audioEl: HTMLAudioElement | undefined = $state();
+  let queue = $state<TrackDto[]>([]);
+  let queueIndex = $state<number>(0);
+  let isPlaying = $state<boolean>(false);
+  let currentTime = $state<number>(0);
+  let duration = $state<number>(0);
+  let volume = $state<number>(85);
+  let scrobbledTrackId = $state<number | null>(null);
+  let renderers = $state<MediaRenderer[]>([]);
+  let activeRendererId = $state<string | null>(null); // null = This Browser
+  let showQueueDrawer = $state<boolean>(false);
+  let showCastPicker = $state<boolean>(false);
+
+  // Menus & Modals
+  let showHamburger = $state<boolean>(false);
+  let toastMsg = $state<string | null>(null);
+  let statusBanner = $state<string | null>(null);
+  let showLoginModal = $state<boolean>(false);
+  let loginUser = $state<string>('');
+  let loginPass = $state<string>('');
+  let shareModal = $state<{
+    playlistId: number;
+    title: string;
+    token: string | null;
+    loading: boolean;
+  } | null>(null);
+  let showPlaylistModal = $state<boolean>(false);
+  let playlistModalTrackIds = $state<number[]>([]);
+  let newPlaylistTitle = $state<string>('');
+  let contextMenu = $state<{
+    x: number;
+    y: number;
+    kind: 'track' | 'album' | 'artist' | 'playlist';
+    item: any;
+  } | null>(null);
+  let adminPlugins = $state<PluginInfo[]>([]);
+  let adminPluginsLoaded = $state<boolean>(false);
+  let editModal = $state<{
+    kind: 'track' | 'album' | 'artist';
+    id: number;
+    title: string;
+    artist: string;
+    album: string;
+    year: string;
+    disc_number: string;
+    disc_subtitle: string;
+    track_number: string;
+    pluginInputs: Record<string, Record<string, string>>;
+    pluginResolved: Record<string, Record<string, string>>;
+    pluginPermalinks: Record<string, string | null>;
+  } | null>(null);
+  let encodingModal = $state<{ kind: 'track' | 'album'; id: number; encoding: string } | null>(null);
+  let artModal = $state<{
+    kind: 'track' | 'album' | 'artist' | 'playlist';
+    id: number;
+    previewUrl: string | null;
+    pendingSource:
+      | { kind: 'file'; file: File; objectUrl: string }
+      | { kind: 'url'; url: string }
+      | { kind: 'candidate'; id: string }
+      | { kind: 'data_url'; data_url: string }
+      | null;
+    urlInput: string;
+    candidates: ArtCandidateDto[];
+    selectedCandidate: string;
+    selectedPlugin: string;
+    queryingPlugin: boolean;
+    saving: boolean;
+    error: string | null;
+  } | null>(null);
+
+  const currentTrack = $derived(queue[queueIndex] ?? null);
+
+  function showToast(msg: string) {
+    toastMsg = msg;
+    window.setTimeout(() => {
+      if (toastMsg === msg) toastMsg = null;
+    }, 2600);
+  }
+
+  function applyTheme(t: 'system' | 'light' | 'dark') {
+    theme = t;
+    localStorage.setItem('upnplay_theme', t);
+    if (t === 'system') document.documentElement.removeAttribute('data-theme');
+    else document.documentElement.setAttribute('data-theme', t);
+  }
+
+  async function loadTabData() {
+    if (!uiConfig) return;
+    if (activeTab === 'albums') albums = await api.albums(sortField, sortDir);
+    else if (activeTab === 'artists') artists = await api.artists(sortField, sortDir);
+    else if (activeTab === 'tracks') tracks = await api.tracks(sortField, sortDir);
+    else if (activeTab === 'files')
+      filesListing = await api.files(filesFolder, filesPath, sortField, sortDir);
+    else if (activeTab === 'playlists' && uiConfig.features.playlists)
+      playlists = await api.playlists(sortField, sortDir);
+    else if (activeTab === 'favorites' && uiConfig.features.favorites)
+      favorites = await api.favorites();
+  }
+
+  function cloneScreen(screen: Screen): Screen {
+    return { ...screen };
+  }
+
+  function screenToPath(
+    screen: Screen,
+    tab: string,
+    fFolder: string | null = filesFolder,
+    fPath: string = filesPath,
+  ): string {
+    switch (screen.kind) {
+      case 'main': {
+        if (tab === 'files' && fFolder) {
+          const params = new URLSearchParams({ folder: fFolder });
+          if (fPath) params.set('path', fPath);
+          return `/files?${params.toString()}`;
+        }
+        return `/${tab}`;
+      }
+      case 'album':
+        return `/albums/${screen.id}`;
+      case 'artist':
+        return `/artists/${screen.id}`;
+      case 'artist_tracks':
+        return `/artists/${screen.id}/tracks`;
+      case 'playlist':
+        return `/playlists/${screen.id}`;
+      case 'shared_playlist':
+        return `/playlists/shared/${encodeURIComponent(screen.token)}`;
+      case 'duplicates':
+        return '/duplicates';
+    }
+  }
+
+  function parseLocation(
+    pathname: string,
+    availableTabs: string[],
+    search = window.location.search,
+  ): { screen: Screen; tab: string; filesFolder: string | null; filesPath: string } {
+    const clean = pathname.replace(/\/+$/, '') || '/';
+    const defaultTab = availableTabs[0] || 'albums';
+
+    let m = clean.match(/^\/albums\/(\d+)$/);
+    if (m) return { screen: { kind: 'album', id: Number(m[1]) }, tab: 'albums', filesFolder: null, filesPath: '' };
+
+    m = clean.match(/^\/artists\/(\d+)\/tracks$/);
+    if (m) return { screen: { kind: 'artist_tracks', id: Number(m[1]), name: '' }, tab: 'artists', filesFolder: null, filesPath: '' };
+
+    m = clean.match(/^\/artists\/(\d+)$/);
+    if (m) return { screen: { kind: 'artist', id: Number(m[1]) }, tab: 'artists', filesFolder: null, filesPath: '' };
+
+    m = clean.match(/^\/playlists\/shared\/([^/]+)$/);
+    if (m) return { screen: { kind: 'shared_playlist', token: decodeURIComponent(m[1]) }, tab: 'playlists', filesFolder: null, filesPath: '' };
+
+    m = clean.match(/^\/playlists\/(\d+)$/);
+    if (m) return { screen: { kind: 'playlist', id: Number(m[1]) }, tab: 'playlists', filesFolder: null, filesPath: '' };
+
+    if (clean === '/duplicates') return { screen: { kind: 'duplicates' }, tab: defaultTab, filesFolder: null, filesPath: '' };
+
+    const tabMatch = clean.slice(1);
+    if (availableTabs.includes(tabMatch)) {
+      if (tabMatch === 'files') {
+        const params = new URLSearchParams(search);
+        return {
+          screen: { kind: 'main' },
+          tab: 'files',
+          filesFolder: params.get('folder') || null,
+          filesPath: params.get('path') || '',
+        };
+      }
+      return { screen: { kind: 'main' }, tab: tabMatch, filesFolder: null, filesPath: '' };
+    }
+
+    return { screen: { kind: 'main' }, tab: defaultTab, filesFolder: null, filesPath: '' };
+  }
+
+  function updateDocumentTitle(screen: Screen, tab: string) {
+    const brand = uiConfig?.friendly_name ?? 'UPnPlay';
+    if (screen.kind === 'album' && albumDetail) {
+      document.title = `${albumDetail.album.title} — ${brand}`;
+    } else if (screen.kind === 'artist' && artistDetail) {
+      document.title = `${artistDetail.artist.name} — ${brand}`;
+    } else if (screen.kind === 'artist_tracks') {
+      const name = screen.name || artistDetail?.artist.name || artistAllTracks[0]?.artist_name || 'Artist';
+      document.title = `${name} — ${brand}`;
+    } else if ((screen.kind === 'playlist' || screen.kind === 'shared_playlist') && playlistDetail) {
+      document.title = `${playlistDetail.playlist.title} — ${brand}`;
+    } else if (screen.kind === 'duplicates') {
+      document.title = `Duplicates — ${brand}`;
+    } else if (tab === 'files') {
+      const seg = filesPath ? filesPath.split('/').filter(Boolean).pop() : filesFolder;
+      document.title = seg ? `${seg} — ${brand}` : `Files — ${brand}`;
+    } else {
+      const label = tab ? tab[0].toUpperCase() + tab.slice(1) : '';
+      document.title = label ? `${label} — ${brand}` : brand;
+    }
+  }
+
+  function saveCurrentScroll() {
+    const state: RouteState = {
+      screen: cloneScreen(currentScreen),
+      tab: activeTab,
+      filesFolder,
+      filesPath,
+      scrollY: window.scrollY,
+      idx: historyIdx,
+    };
+    window.history.replaceState(state, '', window.location.pathname + window.location.search);
+  }
+
+  async function loadScreenData(screen: Screen) {
+    if (screen.kind === 'main') {
+      await loadTabData();
+    } else if (screen.kind === 'album') {
+      albumDetail = await api.album(screen.id);
+    } else if (screen.kind === 'artist') {
+      artistDetail = await api.artist(screen.id);
+    } else if (screen.kind === 'artist_tracks') {
+      artistAllTracks = await api.artistTracks(screen.id, 'streams', 'desc');
+    } else if (screen.kind === 'playlist') {
+      playlistDetail = await api.playlist(screen.id);
+    } else if (screen.kind === 'shared_playlist') {
+      playlistDetail = await api.sharedPlaylist(screen.token);
+    } else if (screen.kind === 'duplicates') {
+      duplicates = await api.duplicates();
+    }
+    updateDocumentTitle(screen, activeTab);
+  }
+
+  async function navigate(
+    screen: Screen,
+    opts: { replace?: boolean; tab?: string; filesFolder?: string | null; filesPath?: string } = {},
+  ) {
+    contextMenu = null;
+    selectedTrackIds = new Set();
+    selectedDirKeys = new Set();
+    const plainScreen = cloneScreen(screen);
+    const nextTab = opts.tab ?? activeTab;
+    const nextFolder = opts.filesFolder !== undefined ? opts.filesFolder : filesFolder;
+    const nextPath = opts.filesPath !== undefined ? opts.filesPath : filesPath;
+    const path = screenToPath(plainScreen, nextTab, nextFolder, nextPath);
+
+    if (!opts.replace) {
+      saveCurrentScroll();
+      historyIdx += 1;
+      const state: RouteState = {
+        screen: plainScreen,
+        tab: nextTab,
+        filesFolder: nextFolder,
+        filesPath: nextPath,
+        scrollY: 0,
+        idx: historyIdx,
+      };
+      window.history.pushState(state, '', path);
+    } else {
+      const state: RouteState = {
+        screen: plainScreen,
+        tab: nextTab,
+        filesFolder: nextFolder,
+        filesPath: nextPath,
+        scrollY: 0,
+        idx: historyIdx,
+      };
+      window.history.replaceState(state, '', path);
+    }
+
+    activeTab = nextTab;
+    filesFolder = nextFolder;
+    filesPath = nextPath;
+    currentScreen = plainScreen;
+    window.scrollTo({ top: 0 });
+    await loadScreenData(plainScreen);
+  }
+
+  function navigateFiles(folderId: string | null, path: string) {
+    navigate({ kind: 'main' }, { tab: 'files', filesFolder: folderId, filesPath: path });
+  }
+
+  function goBack() {
+    if (historyIdx > 0) {
+      window.history.back();
+    } else {
+      navigate({ kind: 'main' }, { replace: true });
+    }
+  }
+
+  async function onPopState(ev: PopStateEvent) {
+    contextMenu = null;
+    showHamburger = false;
+    showCastPicker = false;
+    selectedTrackIds = new Set();
+    selectedDirKeys = new Set();
+    const st = ev.state as RouteState | null;
+    const availableTabs = uiConfig?.tabs ?? ['albums', 'artists', 'tracks', 'files', 'playlists', 'favorites'];
+    const resolved = st?.screen
+      ? {
+          screen: cloneScreen(st.screen),
+          tab: st.tab || availableTabs[0] || 'albums',
+          filesFolder: st.filesFolder ?? null,
+          filesPath: st.filesPath ?? '',
+        }
+      : parseLocation(window.location.pathname, availableTabs, window.location.search);
+
+    historyIdx = typeof st?.idx === 'number' ? st.idx : 0;
+    activeTab = resolved.tab;
+    filesFolder = resolved.filesFolder;
+    filesPath = resolved.filesPath;
+    currentScreen = resolved.screen;
+    await loadScreenData(resolved.screen);
+
+    const targetScroll = typeof st?.scrollY === 'number' ? st.scrollY : 0;
+    requestAnimationFrame(() => window.scrollTo({ top: targetScroll }));
+  }
+
+  function selectTab(tab: string) {
+    sortField = tab === 'artists' ? 'name' : 'title';
+    sortDir = 'asc';
+    if (tab === 'files') {
+      if (currentScreen.kind === 'main' && activeTab === 'files' && !filesFolder && !filesPath) {
+        loadTabData();
+        return;
+      }
+      navigate({ kind: 'main' }, { tab: 'files', filesFolder: null, filesPath: '' });
+      return;
+    }
+    if (currentScreen.kind === 'main' && activeTab === tab) {
+      loadTabData();
+      return;
+    }
+    navigate({ kind: 'main' }, { tab });
+  }
+
+  function onSearchInput() {
+    window.clearTimeout(searchTimer);
+    if (!searchQuery.trim()) {
+      searchResults = null;
+      return;
+    }
+    searchTimer = window.setTimeout(async () => {
+      searchResults = await api.search(searchQuery);
+    }, 200);
+  }
+
+  // Dual Playback Engine (Browser HTML5 Audio + UPnP Control Point)
+  async function startQueue(list: TrackDto[], startIdx = 0, shuffle = false) {
+    if (!list.length) return;
+    let items = [...list];
+    if (shuffle) {
+      for (let i = items.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [items[i], items[j]] = [items[j], items[i]];
+      }
+      startIdx = 0;
+    }
+    queue = items;
+    queueIndex = startIdx;
+    scrobbledTrackId = null;
+
+    if (activeRendererId) {
+      await api.castPlayQueue(
+        activeRendererId,
+        items.map((t) => t.id),
+        startIdx
+      );
+      isPlaying = true;
+      currentTime = 0;
+      duration = items[startIdx].duration_ms / 1000;
+      updateMediaSession(items[startIdx]);
+    } else if (audioEl) {
+      audioEl.src = `/stream/${items[startIdx].id}`;
+      currentTime = 0;
+      duration = items[startIdx].duration_ms / 1000;
+      await audioEl.play();
+      isPlaying = true;
+      updateMediaSession(items[startIdx]);
+    }
+  }
+
+  function syncMediaSessionState() {
+    if (!('mediaSession' in navigator)) return;
+    navigator.mediaSession.playbackState = !currentTrack
+      ? 'none'
+      : isPlaying
+        ? 'playing'
+        : 'paused';
+    updateMediaSessionPosition();
+  }
+
+  function updateMediaSessionPosition(pos?: number, dur?: number) {
+    if (!('mediaSession' in navigator) || !('setPositionState' in navigator.mediaSession)) return;
+    if (!currentTrack) return;
+    const rawDur =
+      dur ??
+      (!activeRendererId && audioEl && Number.isFinite(audioEl.duration) && audioEl.duration > 0
+        ? audioEl.duration
+        : effectiveDuration);
+    const rawPos = pos ?? (!activeRendererId && audioEl ? audioEl.currentTime : currentTime);
+    if (!Number.isFinite(rawDur) || rawDur <= 0) return;
+    const clampedPos = Math.max(0, Math.min(rawDur, Number.isFinite(rawPos) ? rawPos : 0));
+    try {
+      navigator.mediaSession.setPositionState({
+        duration: rawDur,
+        playbackRate: !activeRendererId && audioEl ? audioEl.playbackRate || 1 : 1,
+        position: clampedPos,
+      });
+    } catch {}
+  }
+
+  function updateMediaSession(t: TrackDto) {
+    if (!('mediaSession' in navigator)) return;
+    const artwork: MediaImage[] = [];
+    if (t.art_id) {
+      const thumb = artUrl(t.art_id, true);
+      const full = artUrl(t.art_id, false);
+      if (thumb) artwork.push({ src: new URL(thumb, window.location.origin).href, sizes: '300x300' });
+      if (full) artwork.push({ src: new URL(full, window.location.origin).href, sizes: '512x512' });
+    }
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: t.title,
+      artist: t.artist_name,
+      album: t.album_title,
+      artwork,
+    });
+    syncMediaSessionState();
+  }
+
+  function setupMediaSessionHandlers() {
+    if (!('mediaSession' in navigator)) return;
+    const setHandler = (
+      action: MediaSessionAction,
+      handler: MediaSessionActionHandler | null,
+    ) => {
+      try {
+        navigator.mediaSession.setActionHandler(action, handler);
+      } catch {}
+    };
+
+    setHandler('play', () => {
+      if (currentTrack && !isPlaying) togglePlayPause();
+    });
+    setHandler('pause', () => {
+      if (currentTrack && isPlaying) togglePlayPause();
+    });
+    setHandler('stop', () => {
+      if (!currentTrack) return;
+      if (isPlaying) togglePlayPause();
+      commitSeek(0);
+    });
+    setHandler('previoustrack', () => {
+      if (!currentTrack) return;
+      if (currentTime > 3) {
+        commitSeek(0);
+      } else if (queueIndex > 0) {
+        stepTrack(-1);
+      } else {
+        commitSeek(0);
+      }
+    });
+    setHandler('nexttrack', () => {
+      if (queueIndex < queue.length - 1) {
+        stepTrack(1);
+      }
+    });
+    setHandler('seekto', (details) => {
+      if (typeof details.seekTime === 'number' && Number.isFinite(details.seekTime)) {
+        commitSeek(Math.max(0, Math.min(effectiveDuration, details.seekTime)));
+      }
+    });
+    setHandler('seekbackward', (details) => {
+      const offset = details.seekOffset ?? 10;
+      commitSeek(Math.max(0, currentTime - offset));
+    });
+    setHandler('seekforward', (details) => {
+      const offset = details.seekOffset ?? 10;
+      commitSeek(Math.min(effectiveDuration, currentTime + offset));
+    });
+  }
+
+  async function togglePlayPause() {
+    if (!currentTrack) return;
+    if (activeRendererId) {
+      await api.castAction(activeRendererId, isPlaying ? 'pause' : 'play');
+      isPlaying = !isPlaying;
+      syncMediaSessionState();
+    } else if (audioEl) {
+      if (isPlaying) {
+        audioEl.pause();
+        isPlaying = false;
+      } else {
+        await audioEl.play();
+        isPlaying = true;
+      }
+      syncMediaSessionState();
+    }
+  }
+
+  async function stepTrack(delta: number) {
+    if (!queue.length) return;
+    const next = Math.max(0, Math.min(queue.length - 1, queueIndex + delta));
+    queueIndex = next;
+    scrobbledTrackId = null;
+    currentTime = 0;
+    duration = queue[next].duration_ms / 1000;
+    if (activeRendererId) {
+      await api.castAction(activeRendererId, delta > 0 ? 'next' : 'prev');
+      isPlaying = true;
+      updateMediaSession(queue[next]);
+    } else if (audioEl) {
+      audioEl.src = `/stream/${queue[next].id}`;
+      await audioEl.play();
+      isPlaying = true;
+      updateMediaSession(queue[next]);
+    }
+  }
+
+  let lastMediaPosSync = 0;
+
+  function onAudioTimeUpdate() {
+    if (!audioEl || !currentTrack) return;
+    currentTime = audioEl.currentTime;
+    duration = (Number.isFinite(audioEl.duration) && audioEl.duration > 0)
+      ? audioEl.duration
+      : currentTrack.duration_ms / 1000;
+    const now = performance.now();
+    if (now - lastMediaPosSync >= 1000) {
+      lastMediaPosSync = now;
+      updateMediaSessionPosition(currentTime, duration);
+    }
+    if (
+      uiConfig?.features.stream_counts &&
+      scrobbledTrackId !== currentTrack.id &&
+      (currentTime >= 30 || (duration > 0 && currentTime / duration >= 0.5))
+    ) {
+      scrobbledTrackId = currentTrack.id;
+      api.markPlayed(currentTrack.id).catch(() => {});
+    }
+  }
+
+  let isSeeking = $state<boolean>(false);
+  let seekPreviewTime = $state<number>(0);
+  let playerBarEl: HTMLElement | undefined = $state();
+
+  const displayedTime = $derived(isSeeking ? seekPreviewTime : currentTime);
+  const effectiveDuration = $derived(duration || (currentTrack ? currentTrack.duration_ms / 1000 : 0));
+  const progressPct = $derived(
+    effectiveDuration > 0 ? Math.min(100, Math.max(0, (displayedTime / effectiveDuration) * 100)) : 0,
+  );
+
+  function seekTimeFromPointer(clientX: number): number {
+    if (!playerBarEl || effectiveDuration <= 0) return 0;
+    const rect = playerBarEl.getBoundingClientRect();
+    const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+    return ratio * effectiveDuration;
+  }
+
+  function commitSeek(target: number) {
+    currentTime = target;
+    if (activeRendererId) {
+      api.castSeek(activeRendererId, Math.floor(target * 1000));
+    } else if (audioEl) {
+      audioEl.currentTime = target;
+    }
+    updateMediaSessionPosition(target);
+  }
+
+  function onPlayerBarPointerDown(e: PointerEvent) {
+    if (e.button !== 0 || effectiveDuration <= 0) return;
+    const el = e.target as HTMLElement | null;
+    if (el?.closest('button, input, .player-vol-wrap, .popover, .menu-anchor')) return;
+    isSeeking = true;
+    seekPreviewTime = seekTimeFromPointer(e.clientX);
+    playerBarEl?.setPointerCapture(e.pointerId);
+  }
+
+  function onPlayerBarPointerMove(e: PointerEvent) {
+    if (!isSeeking) return;
+    seekPreviewTime = seekTimeFromPointer(e.clientX);
+  }
+
+  function onPlayerBarPointerUp(e: PointerEvent) {
+    if (!isSeeking) return;
+    const target = seekTimeFromPointer(e.clientX);
+    isSeeking = false;
+    if (playerBarEl?.hasPointerCapture(e.pointerId)) {
+      playerBarEl.releasePointerCapture(e.pointerId);
+    }
+    commitSeek(target);
+  }
+
+  function onPlayerBarPointerCancel() {
+    isSeeking = false;
+  }
+
+  function onVolume(e: Event) {
+    volume = Number((e.target as HTMLInputElement).value);
+    if (activeRendererId) {
+      api.castVolume(activeRendererId, volume);
+    } else if (audioEl) {
+      audioEl.volume = volume / 100;
+    }
+  }
+
+  function toggleTrackSelect(id: number) {
+    const next = new Set(selectedTrackIds);
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    selectedTrackIds = next;
+  }
+
+  function selectedFrom(list: TrackDto[]): TrackDto[] {
+    return list.filter((t) => selectedTrackIds.has(t.id));
+  }
+
+  function allTracksSelected(list: TrackDto[]): boolean {
+    return list.length > 0 && list.every((t) => selectedTrackIds.has(t.id));
+  }
+
+  function someTracksSelected(list: TrackDto[]): boolean {
+    const count = list.filter((t) => selectedTrackIds.has(t.id)).length;
+    return count > 0 && count < list.length;
+  }
+
+  function toggleSelectAll(list: TrackDto[]) {
+    const next = new Set(selectedTrackIds);
+    if (allTracksSelected(list)) {
+      for (const t of list) next.delete(t.id);
+    } else {
+      for (const t of list) next.add(t.id);
+    }
+    selectedTrackIds = next;
+  }
+
+  function dirKey(d: { folder_id: string; path: string }): string {
+    return `${d.folder_id}\0${d.path}`;
+  }
+
+  function toggleDirSelect(d: FileDirectoryDto) {
+    const k = dirKey(d);
+    const next = new Set(selectedDirKeys);
+    if (next.has(k)) next.delete(k);
+    else next.add(k);
+    selectedDirKeys = next;
+  }
+
+  function selectedDirsFrom(list: FileDirectoryDto[]): FileDirectoryDto[] {
+    return list.filter((d) => selectedDirKeys.has(dirKey(d)));
+  }
+
+  function filesTotalSelectable(): number {
+    return (filesListing?.directories.length ?? 0) + (filesListing?.tracks.length ?? 0);
+  }
+
+  function filesSelectedCount(): number {
+    if (!filesListing) return 0;
+    return selectedDirsFrom(filesListing.directories).length + selectedFrom(filesListing.tracks).length;
+  }
+
+  function allFilesSelected(): boolean {
+    const total = filesTotalSelectable();
+    return total > 0 && filesSelectedCount() === total;
+  }
+
+  function someFilesSelected(): boolean {
+    const total = filesTotalSelectable();
+    const count = filesSelectedCount();
+    return count > 0 && count < total;
+  }
+
+  function toggleSelectAllFiles() {
+    if (!filesListing) return;
+    const nextDirs = new Set(selectedDirKeys);
+    const nextTracks = new Set(selectedTrackIds);
+    if (allFilesSelected()) {
+      for (const d of filesListing.directories) nextDirs.delete(dirKey(d));
+      for (const t of filesListing.tracks) nextTracks.delete(t.id);
+    } else {
+      for (const d of filesListing.directories) nextDirs.add(dirKey(d));
+      for (const t of filesListing.tracks) nextTracks.add(t.id);
+    }
+    selectedDirKeys = nextDirs;
+    selectedTrackIds = nextTracks;
+  }
+
+  async function resolveVisibleTracks(): Promise<TrackDto[]> {
+    if (searchResults) {
+      const sel = selectedFrom(searchResults.tracks);
+      return sel.length ? sel : searchResults.tracks;
+    }
+    if (currentScreen.kind === 'album' && albumDetail) {
+      const sel = selectedFrom(albumDetail.tracks);
+      return sel.length ? sel : albumDetail.tracks;
+    }
+    if (currentScreen.kind === 'artist' && artistDetail) {
+      const sel = selectedFrom(artistDetail.top_tracks);
+      if (sel.length) return sel;
+      return api.artistTracks(artistDetail.artist.id, 'streams', 'desc');
+    }
+    if (currentScreen.kind === 'artist_tracks') {
+      const sel = selectedFrom(artistAllTracks);
+      return sel.length ? sel : artistAllTracks;
+    }
+    if ((currentScreen.kind === 'playlist' || currentScreen.kind === 'shared_playlist') && playlistDetail) {
+      const sel = selectedFrom(playlistDetail.tracks);
+      return sel.length ? sel : playlistDetail.tracks;
+    }
+    if (activeTab === 'tracks') {
+      const sel = selectedFrom(tracks);
+      return sel.length ? sel : tracks;
+    }
+    if (activeTab === 'files') {
+      if (!filesListing) return [];
+      const selDirs = selectedDirsFrom(filesListing.directories);
+      const selTracks = selectedFrom(filesListing.tracks);
+      if (selDirs.length > 0 || selTracks.length > 0) {
+        const dirTracks = selDirs.length
+          ? await api.filesTracks(
+              selDirs.map((d) => ({ folder_id: d.folder_id, path: d.path })),
+              sortField,
+              sortDir,
+            )
+          : [];
+        const seen = new Set<number>();
+        const merged: TrackDto[] = [];
+        for (const t of [...dirTracks, ...selTracks]) {
+          if (!seen.has(t.id)) {
+            seen.add(t.id);
+            merged.push(t);
+          }
+        }
+        return merged;
+      }
+      return filesListing.tracks;
+    }
+    if (activeTab === 'favorites') {
+      const sel = selectedFrom(favorites.tracks);
+      return sel.length ? sel : favorites.tracks;
+    }
+    return api.tracks('title', 'asc');
+  }
+
+  async function bulkPlay(shuffle = false) {
+    const list = await resolveVisibleTracks();
+    if (!list.length) {
+      showToast('No tracks to play');
+      return;
+    }
+    await startQueue(list, 0, shuffle);
+  }
+
+  async function bulkAddQueue() {
+    const list = await resolveVisibleTracks();
+    if (!list.length) {
+      showToast('No tracks to add');
+      return;
+    }
+    queue = [...queue, ...list];
+    showToast(`Added ${list.length} track${list.length === 1 ? '' : 's'} to queue`);
+  }
+
+  async function bulkAddPlaylist() {
+    const list = await resolveVisibleTracks();
+    if (!list.length) {
+      showToast('No tracks to add');
+      return;
+    }
+    playlistModalTrackIds = list.map((t) => t.id);
+    if (uiConfig?.features.playlists) playlists = await api.playlists();
+    showPlaylistModal = true;
+  }
+
+  async function toggleFavorite(type: string, id: number, current: boolean) {
+    await api.setFavorite(type, id, !current);
+    showToast(!current ? 'Added to favorites' : 'Removed from favorites');
+    await loadScreenData(currentScreen);
+    if (searchQuery.trim() && searchResults) {
+      searchResults = await api.search(searchQuery);
+    }
+  }
+
+  function hasContextMenuItems(kind: 'track' | 'album' | 'artist' | 'playlist'): boolean {
+    if (kind === 'track') return true;
+    if (kind === 'playlist') return Boolean(uiConfig?.features.playlists);
+    return Boolean(uiConfig?.is_admin);
+  }
+
+  function openMenu(e: MouseEvent, kind: 'track' | 'album' | 'artist' | 'playlist', item: any) {
+    e.stopPropagation();
+    if (!hasContextMenuItems(kind)) return;
+    if (contextMenu && contextMenu.kind === kind && contextMenu.item?.id === item?.id) {
+      contextMenu = null;
+      return;
+    }
+    showHamburger = false;
+    showCastPicker = false;
+    contextMenu = {
+      x: Math.min(e.clientX, window.innerWidth - 220),
+      y: Math.min(e.clientY, window.innerHeight - 320),
+      kind,
+      item,
+    };
+  }
+
+  async function reloadAfterAuthChange() {
+    selectedTrackIds = new Set();
+    selectedDirKeys = new Set();
+    adminPlugins = [];
+    adminPluginsLoaded = false;
+    const allowedTabs = uiConfig?.tabs ?? ['albums', 'artists', 'tracks', 'files', 'playlists', 'favorites'];
+    if (currentScreen.kind === 'main' && !allowedTabs.includes(activeTab)) {
+      activeTab = allowedTabs[0] || 'albums';
+      await navigate({ kind: 'main' }, { replace: true, tab: activeTab, filesFolder: null, filesPath: '' });
+      return;
+    }
+    if (currentScreen.kind === 'main' && activeTab === 'files') {
+      await navigate({ kind: 'main' }, { replace: true, tab: 'files', filesFolder: null, filesPath: '' });
+      return;
+    }
+    try {
+      await loadScreenData(currentScreen);
+      if (currentScreen.kind !== 'main') {
+        await loadTabData();
+      }
+    } catch {
+      const fallbackTab = allowedTabs[0] || 'albums';
+      activeTab = fallbackTab;
+      await navigate({ kind: 'main' }, { replace: true, tab: fallbackTab });
+    }
+  }
+
+  async function handleLogin(e: Event) {
+    e.preventDefault();
+    try {
+      await api.login(loginUser, loginPass);
+      uiConfig = await api.uiConfig();
+      showLoginModal = false;
+      loginPass = '';
+      showToast(`Signed in as ${uiConfig.username}`);
+      await reloadAfterAuthChange();
+    } catch {
+      showToast('Invalid credentials');
+    }
+  }
+
+  async function handleLogout() {
+    await api.logout();
+    uiConfig = await api.uiConfig();
+    showHamburger = false;
+    showToast('Signed out');
+    await reloadAfterAuthChange();
+  }
+
+  async function openShareModal(pl: PlaylistDto) {
+    shareModal = {
+      playlistId: pl.id,
+      title: pl.title,
+      token: pl.share_token,
+      loading: !pl.share_token,
+    };
+    if (!pl.share_token) {
+      try {
+        const res = await api.sharePlaylist(pl.id, false);
+        if (shareModal && shareModal.playlistId === pl.id) {
+          shareModal.token = res.share_token;
+          shareModal.loading = false;
+        }
+        if (playlistDetail && playlistDetail.playlist.id === pl.id) {
+          playlistDetail.playlist.share_token = res.share_token;
+        }
+        await loadTabData();
+      } catch {
+        if (shareModal) shareModal.loading = false;
+        showToast('Failed to create share link');
+      }
+    }
+  }
+
+  async function regenerateShareLink() {
+    if (!shareModal || shareModal.loading) return;
+    shareModal.loading = true;
+    try {
+      const res = await api.sharePlaylist(shareModal.playlistId, true);
+      if (shareModal) {
+        shareModal.token = res.share_token;
+        shareModal.loading = false;
+      }
+      if (playlistDetail && playlistDetail.playlist.id === shareModal?.playlistId) {
+        playlistDetail.playlist.share_token = res.share_token;
+      }
+      showToast('Generated new share link');
+      await loadTabData();
+    } catch {
+      if (shareModal) shareModal.loading = false;
+      showToast('Failed to regenerate share link');
+    }
+  }
+
+  async function revokeShareLink() {
+    if (!shareModal || shareModal.loading) return;
+    shareModal.loading = true;
+    try {
+      await api.revokePlaylistShare(shareModal.playlistId);
+      if (playlistDetail && playlistDetail.playlist.id === shareModal.playlistId) {
+        playlistDetail.playlist.share_token = null;
+      }
+      shareModal = null;
+      showToast('Share link revoked');
+      await loadTabData();
+    } catch {
+      if (shareModal) shareModal.loading = false;
+      showToast('Failed to revoke share link');
+    }
+  }
+
+  async function copyShareLink(token: string) {
+    const url = `${window.location.origin}/playlists/shared/${encodeURIComponent(token)}`;
+    try {
+      await navigator.clipboard.writeText(url);
+      showToast('Share link copied');
+    } catch {
+      showToast('Copy failed — select and copy the link manually');
+    }
+  }
+
+  async function openEditModal(kind: 'track' | 'album' | 'artist', it: any) {
+    editModal = {
+      kind,
+      id: it.id,
+      title: it.title ?? it.name ?? '',
+      artist: it.artist_name ?? '',
+      album: it.album_title ?? '',
+      year: it.year ? String(it.year) : '',
+      disc_number: it.disc_number ? String(it.disc_number) : '',
+      disc_subtitle: it.disc_subtitle ?? '',
+      track_number: it.track_number ? String(it.track_number) : '',
+      pluginInputs: {},
+      pluginResolved: {},
+      pluginPermalinks: {},
+    };
+
+    if (!uiConfig?.features.plugins) return;
+
+    try {
+      const [plugins, data] = await Promise.all([
+        adminPluginsLoaded ? Promise.resolve(adminPlugins) : api.adminPlugins(),
+        api.entityPluginData(kind, it.id),
+      ]);
+      if (!adminPluginsLoaded) {
+        adminPlugins = plugins;
+        adminPluginsLoaded = true;
+      }
+      if (!editModal || editModal.kind !== kind || editModal.id !== it.id) return;
+
+      const byPlugin = new Map(data.map((d) => [d.plugin_name, d]));
+      const nextInputs: Record<string, Record<string, string>> = {};
+      const nextResolved: Record<string, Record<string, string>> = {};
+      const nextPermalinks: Record<string, string | null> = {};
+
+      for (const p of plugins) {
+        const fields = p.inputs?.[kind] ?? [];
+        if (!fields.length) continue;
+        const saved = byPlugin.get(p.name);
+        const inp: Record<string, string> = {};
+        const res: Record<string, string> = {};
+        for (const f of fields) {
+          const sv = saved?.input?.[f.key];
+          inp[f.key] = typeof sv === 'string' ? sv : sv != null ? String(sv) : '';
+          const rv = saved?.resolved?.[f.key];
+          if (rv != null && String(rv).trim()) res[f.key] = String(rv);
+        }
+        nextInputs[p.name] = inp;
+        nextResolved[p.name] = res;
+        nextPermalinks[p.name] = saved?.permalink ?? null;
+      }
+      editModal.pluginInputs = nextInputs;
+      editModal.pluginResolved = nextResolved;
+      editModal.pluginPermalinks = nextPermalinks;
+    } catch {
+      // Ignore if plugins endpoint unavailable
+    }
+  }
+
+  async function submitEdit(e: Event) {
+    e.preventDefault();
+    if (!editModal) return;
+    const hasPluginInputs = Object.keys(editModal.pluginInputs).length > 0;
+    const plugin_inputs = hasPluginInputs ? editModal.pluginInputs : undefined;
+    if (editModal.kind === 'track') {
+      await api.editTrack(editModal.id, {
+        title: editModal.title.trim() || undefined,
+        artist: editModal.artist.trim() || undefined,
+        album: editModal.album.trim() || undefined,
+        year: editModal.year ? Number(editModal.year) : undefined,
+        disc_number: editModal.disc_number ? Number(editModal.disc_number) : undefined,
+        disc_subtitle: editModal.disc_subtitle.trim() || undefined,
+        track_number: editModal.track_number ? Number(editModal.track_number) : undefined,
+        plugin_inputs,
+      });
+    } else if (editModal.kind === 'album') {
+      await api.editAlbum(editModal.id, {
+        title: editModal.title.trim() || undefined,
+        artist: editModal.artist.trim() || undefined,
+        year: editModal.year ? Number(editModal.year) : undefined,
+        plugin_inputs,
+      });
+    } else {
+      await api.editArtist(editModal.id, {
+        name: editModal.title.trim() || undefined,
+        plugin_inputs,
+      });
+    }
+    editModal = null;
+    showToast('Saved metadata override to SQLite');
+    await loadScreenData(currentScreen);
+  }
+
+  async function submitEncoding(e: Event) {
+    e.preventDefault();
+    if (!encodingModal) return;
+    await api.rescanEncoding(encodingModal.kind, encodingModal.id, encodingModal.encoding);
+    encodingModal = null;
+    showToast('Encoding re-scan queued');
+  }
+
+  async function triggerEntityRescan(kind: 'album' | 'artist', id: number) {
+    await api.rescanEntity(kind, id);
+    showToast(`Re-scanning ${kind} files and plugins`);
+  }
+
+  async function triggerWriteTags(kind: 'track' | 'album' | 'artist', id: number) {
+    if (!confirm('Write displayed tags and art into the underlying audio file(s)?')) return;
+    await api.writeTags(kind, id);
+    showToast('Tag write-back queued');
+  }
+
+  function artCapablePlugins(kind: 'track' | 'album' | 'artist' | 'playlist'): PluginInfo[] {
+    if (kind === 'playlist') return [];
+    return adminPlugins.filter((p) => {
+      if (!p.capabilities.includes(kind)) return false;
+      const prov = p.provides?.[kind];
+      return !prov || prov.length === 0 || prov.includes('art');
+    });
+  }
+
+  function closeArtModal() {
+    if (artModal?.pendingSource?.kind === 'file') {
+      URL.revokeObjectURL(artModal.pendingSource.objectUrl);
+    }
+    artModal = null;
+  }
+
+  async function openArtModal(
+    kind: 'track' | 'album' | 'artist' | 'playlist',
+    id: number,
+    currentArtId: number | null,
+  ) {
+    closeArtModal();
+    artModal = {
+      kind,
+      id,
+      previewUrl: artUrl(currentArtId, false),
+      pendingSource: null,
+      urlInput: '',
+      candidates: [],
+      selectedCandidate: '',
+      selectedPlugin: '',
+      queryingPlugin: false,
+      saving: false,
+      error: null,
+    };
+
+    if (kind === 'playlist') return;
+
+    try {
+      const [candidates, plugins] = await Promise.all([
+        kind === 'artist' ? Promise.resolve([]) : api.artCandidates(kind, id),
+        uiConfig?.features.plugins && uiConfig?.is_admin && !adminPluginsLoaded
+          ? api.adminPlugins()
+          : Promise.resolve(adminPlugins),
+      ]);
+      if (!adminPluginsLoaded && uiConfig?.features.plugins && uiConfig?.is_admin) {
+        adminPlugins = plugins;
+        adminPluginsLoaded = true;
+      }
+      if (!artModal || artModal.kind !== kind || artModal.id !== id) return;
+      artModal.candidates = candidates;
+      const eligible = artCapablePlugins(kind);
+      if (eligible.length > 0) {
+        artModal.selectedPlugin = eligible[0].name;
+      }
+    } catch {
+      // Ignore optional candidate/plugin load failures
+    }
+  }
+
+  function onArtFilePicked(ev: Event) {
+    if (!artModal) return;
+    const input = ev.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    if (!file) return;
+    if (artModal.pendingSource?.kind === 'file') {
+      URL.revokeObjectURL(artModal.pendingSource.objectUrl);
+    }
+    const objectUrl = URL.createObjectURL(file);
+    artModal.previewUrl = objectUrl;
+    artModal.pendingSource = { kind: 'file', file, objectUrl };
+    artModal.selectedCandidate = '';
+    artModal.error = null;
+  }
+
+  function onArtUrlInput(val: string) {
+    if (!artModal) return;
+    artModal.urlInput = val;
+    const trimmed = val.trim();
+    if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+      if (artModal.pendingSource?.kind === 'file') {
+        URL.revokeObjectURL(artModal.pendingSource.objectUrl);
+      }
+      artModal.previewUrl = api.artProxyUrl(trimmed);
+      artModal.pendingSource = { kind: 'url', url: trimmed };
+      artModal.selectedCandidate = '';
+      artModal.error = null;
+    }
+  }
+
+  function onArtCandidateSelected(cid: string) {
+    if (!artModal) return;
+    artModal.selectedCandidate = cid;
+    if (!cid) return;
+    if (artModal.pendingSource?.kind === 'file') {
+      URL.revokeObjectURL(artModal.pendingSource.objectUrl);
+    }
+    artModal.previewUrl = api.artCandidatePreviewUrl(cid);
+    artModal.pendingSource = { kind: 'candidate', id: cid };
+    artModal.error = null;
+  }
+
+  async function queryArtFromPlugin() {
+    if (!artModal || !artModal.selectedPlugin || artModal.queryingPlugin) return;
+    artModal.queryingPlugin = true;
+    artModal.error = null;
+    try {
+      const res = await api.queryPluginArt(artModal.kind, artModal.id, artModal.selectedPlugin);
+      if (!artModal) return;
+      if (res.found && res.art_url) {
+        if (artModal.pendingSource?.kind === 'file') {
+          URL.revokeObjectURL(artModal.pendingSource.objectUrl);
+        }
+        artModal.previewUrl = api.artProxyUrl(res.art_url);
+        artModal.pendingSource = { kind: 'url', url: res.art_url };
+        artModal.selectedCandidate = '';
+      } else if (res.found && res.data_url) {
+        if (artModal.pendingSource?.kind === 'file') {
+          URL.revokeObjectURL(artModal.pendingSource.objectUrl);
+        }
+        artModal.previewUrl = res.data_url;
+        artModal.pendingSource = { kind: 'data_url', data_url: res.data_url };
+        artModal.selectedCandidate = '';
+      } else {
+        artModal.error = 'No art returned by this plugin.';
+      }
+    } catch {
+      if (artModal) artModal.error = 'Failed to query plugin for art.';
+    } finally {
+      if (artModal) artModal.queryingPlugin = false;
+    }
+  }
+
+  async function saveArtModal(e: Event) {
+    e.preventDefault();
+    if (!artModal || !artModal.pendingSource || artModal.saving) return;
+    artModal.saving = true;
+    artModal.error = null;
+    try {
+      const { kind, id, pendingSource } = artModal;
+      if (kind === 'playlist') {
+        if (pendingSource.kind === 'file') {
+          await api.uploadPlaylistArt(id, pendingSource.file);
+        } else if (pendingSource.kind === 'url' || pendingSource.kind === 'data_url') {
+          await api.savePlaylistArtFromSource(id, pendingSource);
+        }
+      } else if (pendingSource.kind === 'file') {
+        await api.uploadArt(kind, id, pendingSource.file);
+      } else {
+        await api.saveArtFromSource(kind, id, pendingSource);
+      }
+      closeArtModal();
+      showToast('Art saved');
+      await Promise.all([loadScreenData(currentScreen), loadTabData()]);
+    } catch {
+      if (artModal) {
+        artModal.error = 'Failed to save art. Check that the selected image or URL is valid.';
+        artModal.saving = false;
+      }
+    }
+  }
+
+  function groupByDisc(list: TrackDto[]) {
+    const map = new Map<number, { disc: number; subtitle: string | null; tracks: TrackDto[] }>();
+    for (const t of list) {
+      const d = t.disc_number ?? 1;
+      let group = map.get(d);
+      if (!group) {
+        group = { disc: d, subtitle: t.disc_subtitle?.trim() || null, tracks: [] };
+        map.set(d, group);
+      } else if (!group.subtitle && t.disc_subtitle?.trim()) {
+        group.subtitle = t.disc_subtitle.trim();
+      }
+      group.tracks.push(t);
+    }
+    return Array.from(map.values())
+      .sort((a, b) => a.disc - b.disc)
+      .map((g) => ({
+        ...g,
+        tracks: g.tracks.sort(
+          (a, b) => (a.track_number ?? 9999) - (b.track_number ?? 9999) || a.title.localeCompare(b.title),
+        ),
+      }));
+  }
+
+  onMount(async () => {
+    setupMediaSessionHandlers();
+    uiConfig = await api.uiConfig();
+    if (uiConfig.library_id) setLibraryId(uiConfig.library_id);
+    const savedTheme = (localStorage.getItem('upnplay_theme') as any) || uiConfig.default_theme;
+    applyTheme(savedTheme);
+    viewMode = (localStorage.getItem('upnplay_view') as any) || uiConfig.default_view;
+    const initial = parseLocation(window.location.pathname, uiConfig.tabs, window.location.search);
+    activeTab = initial.tab;
+    filesFolder = initial.filesFolder;
+    filesPath = initial.filesPath;
+    currentScreen = initial.screen;
+    historyIdx = 0;
+    const initialState: RouteState = {
+      screen: cloneScreen(initial.screen),
+      tab: initial.tab,
+      filesFolder: initial.filesFolder,
+      filesPath: initial.filesPath,
+      scrollY: 0,
+      idx: 0,
+    };
+    window.history.replaceState(
+      initialState,
+      '',
+      screenToPath(initial.screen, initial.tab, initial.filesFolder, initial.filesPath),
+    );
+    await loadScreenData(initial.screen);
+
+    if (uiConfig.features.upnp_control_point) {
+      api.renderers().then((r) => (renderers = r)).catch(() => {});
+    }
+
+    // Live WebSocket events
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${proto}//${location.host}/api/ws`);
+    ws.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === 'job_started') statusBanner = `Running ${msg.job}...`;
+        else if (msg.type === 'job_progress') statusBanner = msg.message;
+        else if (msg.type === 'job_completed') {
+          statusBanner = null;
+          showToast(msg.message);
+        } else if (msg.type === 'library_updated') {
+          loadTabData();
+        }
+      } catch {}
+    };
+  });
+</script>
+
+<svelte:window
+  onclick={() => { contextMenu = null; showHamburger = false; showCastPicker = false; }}
+  onpopstate={onPopState}
+/>
+
+<audio
+  bind:this={audioEl}
+  ontimeupdate={onAudioTimeUpdate}
+  onplay={() => {
+    isPlaying = true;
+    syncMediaSessionState();
+  }}
+  onpause={() => {
+    isPlaying = false;
+    syncMediaSessionState();
+  }}
+  onloadedmetadata={() => {
+    if (audioEl && Number.isFinite(audioEl.duration) && audioEl.duration > 0) {
+      duration = audioEl.duration;
+    }
+    updateMediaSessionPosition();
+  }}
+  ondurationchange={() => {
+    if (audioEl && Number.isFinite(audioEl.duration) && audioEl.duration > 0) {
+      duration = audioEl.duration;
+    }
+    updateMediaSessionPosition();
+  }}
+  onseeked={() => {
+    if (audioEl) currentTime = audioEl.currentTime;
+    updateMediaSessionPosition();
+  }}
+  onended={() => {
+    if (queueIndex < queue.length - 1) {
+      stepTrack(1);
+    } else {
+      isPlaying = false;
+      syncMediaSessionState();
+    }
+  }}
+  style="display:none"
+></audio>
+
+<div class="shell">
+  <!-- Top Header -->
+  <header class="topbar">
+    <div class="topbar-left">
+      {#if currentScreen.kind !== 'main'}
+        <button class="circle-btn sm" aria-label="Back" onclick={goBack}>
+          <Icon name="back" size={16} />
+        </button>
+      {/if}
+      <button class="brand" onclick={() => selectTab(uiConfig?.tabs[0] || 'albums')}>
+        {uiConfig?.friendly_name ?? 'UPnPlay'}
+      </button>
+    </div>
+
+    {#if uiConfig?.features.search}
+      <div class="search-wrap">
+        <input
+          type="search"
+          placeholder="Search artists, albums, tracks..."
+          bind:value={searchQuery}
+          oninput={onSearchInput}
+        />
+      </div>
+    {/if}
+
+    <div class="topbar-right">
+      <button
+        class="circle-btn sm"
+        aria-label="Toggle tiles or rows"
+        title="Toggle Tiles / Rows"
+        onclick={() => {
+          viewMode = viewMode === 'tiles' ? 'rows' : 'tiles';
+          localStorage.setItem('upnplay_view', viewMode);
+        }}
+      >
+        <Icon name={viewMode === 'tiles' ? 'list' : 'grid'} size={16} />
+      </button>
+
+      <div class="menu-anchor">
+        <button
+          class="circle-btn sm"
+          aria-label="Menu"
+          onclick={(e) => { e.stopPropagation(); showHamburger = !showHamburger; }}
+        >
+          <Icon name="more" size={16} />
+        </button>
+        {#if showHamburger}
+          <div class="popover" transition:fly={{ y: -6, duration: 180 }} onclick={(e) => e.stopPropagation()}>
+            <button onclick={async () => { showHamburger = false; await api.refresh(); showToast('Library refresh started'); }}>
+              <Icon name="refresh" size={15} />
+              <span>Refresh Library</span>
+            </button>
+            <div class="popover-label">Theme</div>
+            <div class="theme-row">
+              {#each ['light', 'dark', 'system'] as t}
+                <button class:active={theme === t} onclick={() => applyTheme(t as any)}>{t}</button>
+              {/each}
+            </div>
+            {#if uiConfig?.features.admin_ui}
+              {#if uiConfig.is_admin && ((currentScreen.kind === 'album' && albumDetail) || (currentScreen.kind === 'artist' && artistDetail))}
+                {@const activeKind = currentScreen.kind === 'album' ? 'album' : 'artist'}
+                {@const activeItem = currentScreen.kind === 'album' ? albumDetail!.album : artistDetail!.artist}
+                <hr />
+                <div class="popover-label">{activeKind === 'album' ? 'This Album' : 'This Artist'}</div>
+                <button onclick={() => {
+                  openEditModal(activeKind, activeItem);
+                  showHamburger = false;
+                }}>
+                  <Icon name="edit" size={15} />
+                  <span>Edit metadata</span>
+                </button>
+                <button onclick={() => { openArtModal(activeKind, activeItem.id, activeItem.art_id); showHamburger = false; }}>
+                  <Icon name="image" size={15} />
+                  <span>Modify Art</span>
+                </button>
+                <button onclick={() => { triggerEntityRescan(activeKind, activeItem.id); showHamburger = false; }}>
+                  <Icon name="refresh" size={15} />
+                  <span>Re-scan</span>
+                </button>
+                {#if activeKind === 'album'}
+                  <button onclick={() => { encodingModal = { kind: 'album', id: activeItem.id, encoding: 'koi8-r' }; showHamburger = false; }}>
+                    <Icon name="charset" size={15} />
+                    <span>Re-scan encoding</span>
+                  </button>
+                {/if}
+                {#if uiConfig.features.tag_writeback}
+                  <button onclick={() => { triggerWriteTags(activeKind, activeItem.id); showHamburger = false; }}>
+                    <Icon name="save" size={15} />
+                    <span>Write tags to file</span>
+                  </button>
+                {/if}
+              {/if}
+            {/if}
+            {#if uiConfig?.is_authenticated}
+              <hr />
+              <div class="popover-label">
+                Signed in as {uiConfig.username}{#if uiConfig.is_admin} (Admin){/if}
+              </div>
+              {#if uiConfig.is_admin && uiConfig.features.deduplication}
+                <button onclick={() => { showHamburger = false; navigate({ kind: 'duplicates' }); }}>
+                  <Icon name="copy" size={15} />
+                  <span>Review Duplicates</span>
+                </button>
+              {/if}
+              <button onclick={handleLogout}>
+                <Icon name="logout" size={15} />
+                <span>Sign Out</span>
+              </button>
+            {:else if uiConfig?.has_users}
+              <hr />
+              <div class="popover-label">Anonymous</div>
+              <button onclick={() => { showHamburger = false; showLoginModal = true; }}>
+                <Icon name="user" size={15} />
+                <span>Sign In</span>
+              </button>
+            {/if}
+          </div>
+        {/if}
+      </div>
+    </div>
+  </header>
+
+  {#if statusBanner}
+    <div class="status-banner" transition:fade={{ duration: 150 }}>{statusBanner}</div>
+  {/if}
+
+  <!-- Main Tabs + Global Controls -->
+  {#if currentScreen.kind === 'main' && uiConfig}
+    <nav class="tabs">
+      {#each uiConfig.tabs as tab}
+        <button class:active={activeTab === tab} onclick={() => selectTab(tab)}>
+          {tab[0].toUpperCase() + tab.slice(1)}
+        </button>
+      {/each}
+    </nav>
+
+    <div class="action-bar">
+      <div class="bulk-buttons">
+        <button class="circle-btn primary" aria-label="Play" title="Play" onclick={() => bulkPlay(false)}>
+          <Icon name="play" size={18} />
+        </button>
+        <button class="circle-btn" aria-label="Shuffle" title="Shuffle" onclick={() => bulkPlay(true)}>
+          <Icon name="shuffle" size={17} />
+        </button>
+        {#if activeTab !== 'playlists'}
+          <button class="action-pill" onclick={bulkAddQueue}>
+            <Icon name="queue-add" size={16} />
+            <span>Add to queue</span>
+          </button>
+        {/if}
+        {#if uiConfig.features.playlists && (activeTab === 'tracks' || activeTab === 'files' || activeTab === 'favorites')}
+          {@const playlistDisabled =
+            (activeTab === 'tracks' && selectedFrom(tracks).length === 0) ||
+            (activeTab === 'files' && filesSelectedCount() === 0 && (filesListing?.tracks.length ?? 0) === 0)}
+          <button
+            class="action-pill"
+            disabled={playlistDisabled}
+            title={playlistDisabled ? 'Select tracks or directories to add to a playlist' : 'Add to playlist'}
+            onclick={bulkAddPlaylist}
+          >
+            <Icon name="playlist-add" size={16} />
+            <span>Add to playlist</span>
+          </button>
+        {/if}
+      </div>
+
+      <div class="sort-controls">
+        <select bind:value={sortField} onchange={loadTabData}>
+          {#if activeTab === 'albums'}
+            <option value="title">Title</option>
+            <option value="artist">Artist</option>
+            <option value="year">Year</option>
+          {:else if activeTab === 'artists'}
+            <option value="name">Name</option>
+            <option value="albums">Albums</option>
+            <option value="tracks">Tracks</option>
+          {:else if activeTab === 'tracks' || activeTab === 'files'}
+            <option value="title">Title</option>
+            {#if activeTab === 'files'}
+              <option value="filename">Filename</option>
+            {/if}
+            <option value="artist">Artist</option>
+            <option value="album">Album</option>
+            <option value="year">Year</option>
+            <option value="duration">Length</option>
+          {:else}
+            <option value="title">Title</option>
+            <option value="tracks">Tracks</option>
+            <option value="duration">Duration</option>
+          {/if}
+          {#if uiConfig.features.stream_counts}
+            <option value="streams">Streams</option>
+          {/if}
+        </select>
+        <button
+          class="circle-btn sm"
+          aria-label="Toggle sort direction"
+          title="Toggle sort direction"
+          onclick={() => { sortDir = sortDir === 'asc' ? 'desc' : 'asc'; loadTabData(); }}
+        >
+          <Icon name={sortDir === 'asc' ? 'sort-asc' : 'sort-desc'} size={15} />
+        </button>
+      </div>
+    </div>
+  {/if}
+
+  <!-- Main Content Area -->
+  <main class="content">
+    {#if searchResults}
+      <section in:fade={{ duration: 180 }}>
+        <h2>Search Results</h2>
+        {#if searchResults.albums.length}
+          <h3>Albums</h3>
+          <div class="tile-grid">
+            {#each searchResults.albums as al}
+              <div class="tile" onclick={() => { searchQuery = ''; searchResults = null; navigate({ kind: 'album', id: al.id }); }}>
+                <div class="art square">
+                  {#if al.art_id}<img src={artUrl(al.art_id)} alt={al.title} loading="lazy" />{:else}<div class="art-ph"><Icon name="music" size={24} /></div>{/if}
+                </div>
+                <div class="tile-title">{al.title}</div>
+                <div class="tile-sub">{al.artist_name}</div>
+                {#if al.year}<div class="tile-sub tabular">{al.year}</div>{/if}
+              </div>
+            {/each}
+          </div>
+        {/if}
+        {#if searchResults.tracks.length}
+          <div class="section-row">
+            <h3>Tracks</h3>
+            <label class="select-all-control">
+              <span>{selectedFrom(searchResults.tracks).length ? `${selectedFrom(searchResults.tracks).length} selected` : 'Select all'}</span>
+              <input
+                type="checkbox"
+                class="track-select-cb"
+                checked={allTracksSelected(searchResults.tracks)}
+                indeterminate={someTracksSelected(searchResults.tracks)}
+                onchange={() => toggleSelectAll(searchResults!.tracks)}
+              />
+            </label>
+          </div>
+          {#each searchResults.tracks as tr, idx}
+            <TrackRow
+              track={tr}
+              isPlayingTrack={currentTrack?.id === tr.id}
+              {isPlaying}
+              subLine={`${tr.artist_name} | ${tr.album_title}${tr.year ? ` | ${tr.year}` : ''}`}
+              showFavorite={Boolean(uiConfig?.features.favorites)}
+              selected={selectedTrackIds.has(tr.id)}
+              onPlay={() => startQueue(searchResults!.tracks, idx)}
+              onToggleFavorite={() => toggleFavorite('track', tr.id, tr.is_favorite)}
+              onToggleSelect={() => toggleTrackSelect(tr.id)}
+              onOpenMenu={(e) => openMenu(e, 'track', tr)}
+            />
+          {/each}
+        {/if}
+      </section>
+
+    {:else if currentScreen.kind === 'main'}
+      <div in:fade={{ duration: 180 }}>
+        {#if activeTab === 'albums'}
+          {#if viewMode === 'tiles'}
+            <div class="tile-grid">
+              {#each albums as al}
+                <div class="tile" onclick={() => navigate({ kind: 'album', id: al.id })}>
+                  <div class="art square">
+                    {#if al.art_id}<img src={artUrl(al.art_id)} alt={al.title} loading="lazy" />{:else}<div class="art-ph"><Icon name="music" size={24} /></div>{/if}
+                    {#if hasContextMenuItems('album')}
+                      <button class="tile-menu-btn" onclick={(e) => openMenu(e, 'album', al)}><Icon name="more" size={16} /></button>
+                    {/if}
+                  </div>
+                  <div class="tile-title">{al.title}</div>
+                  <div class="tile-sub">{al.artist_name}</div>
+                  <div class="tile-sub tabular">{al.year ?? ''}</div>
+                </div>
+              {/each}
+            </div>
+          {:else}
+            {#each albums as al}
+              <div class="row" onclick={() => navigate({ kind: 'album', id: al.id })}>
+                <div class="art thumb">
+                  {#if al.art_id}<img src={artUrl(al.art_id)} alt="" loading="lazy" />{:else}<div class="art-ph"><Icon name="music" size={24} /></div>{/if}
+                </div>
+                <div class="row-meta">
+                  <div class="row-title">{al.title}</div>
+                  <div class="row-sub">{al.artist_name}</div>
+                  <div class="row-sub tabular">{al.year ?? ''}</div>
+                </div>
+                {#if hasContextMenuItems('album')}
+                  <button class="circle-btn sm" onclick={(e) => openMenu(e, 'album', al)}><Icon name="more" size={16} /></button>
+                {/if}
+              </div>
+            {/each}
+          {/if}
+
+        {:else if activeTab === 'artists'}
+          {#if viewMode === 'tiles'}
+            <div class="tile-grid">
+              {#each artists as ar}
+                <div class="tile centered" onclick={() => navigate({ kind: 'artist', id: ar.id })}>
+                  <div class="art circle">
+                    {#if ar.art_id}<img src={artUrl(ar.art_id)} alt={ar.name} loading="lazy" />{:else}<div class="art-ph"><Icon name="artist" size={24} /></div>{/if}
+                    {#if hasContextMenuItems('artist')}
+                      <button class="tile-menu-btn" onclick={(e) => openMenu(e, 'artist', ar)}><Icon name="more" size={16} /></button>
+                    {/if}
+                  </div>
+                  <div class="tile-title">{ar.name}</div>
+                  <div class="tile-sub tabular">{ar.album_count} albums</div>
+                  <div class="tile-sub tabular">{ar.track_count} tracks</div>
+                </div>
+              {/each}
+            </div>
+          {:else}
+            {#each artists as ar}
+              <div class="row" onclick={() => navigate({ kind: 'artist', id: ar.id })}>
+                <div class="art thumb circle">
+                  {#if ar.art_id}<img src={artUrl(ar.art_id)} alt="" loading="lazy" />{:else}<div class="art-ph"><Icon name="artist" size={24} /></div>{/if}
+                </div>
+                <div class="row-meta">
+                  <div class="row-title">{ar.name}</div>
+                  <div class="row-sub tabular">{ar.album_count} albums</div>
+                  <div class="row-sub tabular">{ar.track_count} tracks</div>
+                </div>
+                {#if hasContextMenuItems('artist')}
+                  <button class="circle-btn sm" onclick={(e) => openMenu(e, 'artist', ar)}><Icon name="more" size={16} /></button>
+                {/if}
+              </div>
+            {/each}
+          {/if}
+
+        {:else if activeTab === 'tracks'}
+          {#if tracks.length}
+            <div class="select-all-bar">
+              <label class="select-all-control">
+                <span>{selectedFrom(tracks).length ? `${selectedFrom(tracks).length} selected` : 'Select all'}</span>
+                <input
+                  type="checkbox"
+                  class="track-select-cb"
+                  checked={allTracksSelected(tracks)}
+                  indeterminate={someTracksSelected(tracks)}
+                  onchange={() => toggleSelectAll(tracks)}
+                />
+              </label>
+            </div>
+          {/if}
+          {#each tracks as tr, idx}
+            <TrackRow
+              track={tr}
+              isPlayingTrack={currentTrack?.id === tr.id}
+              {isPlaying}
+              subLine={`${tr.artist_name} | ${tr.album_title}${tr.year ? ` | ${tr.year}` : ''}`}
+              showFavorite={Boolean(uiConfig?.features.favorites)}
+              selected={selectedTrackIds.has(tr.id)}
+              onPlay={() => startQueue(tracks, idx)}
+              onToggleFavorite={() => toggleFavorite('track', tr.id, tr.is_favorite)}
+              onToggleSelect={() => toggleTrackSelect(tr.id)}
+              onOpenMenu={(e) => openMenu(e, 'track', tr)}
+            />
+          {/each}
+
+        {:else if activeTab === 'files'}
+          {#if filesListing && filesListing.breadcrumbs.length > 1}
+            <nav class="breadcrumbs" aria-label="Directory path">
+              {#each filesListing.breadcrumbs as crumb, i}
+                {#if i > 0}
+                  <span class="crumb-sep"><Icon name="chevron-right" size={14} /></span>
+                {/if}
+                {#if i === filesListing.breadcrumbs.length - 1}
+                  <span class="crumb-current">{crumb.name}</span>
+                {:else}
+                  <button class="crumb-btn" onclick={() => navigateFiles(crumb.folder_id, crumb.path)}>
+                    {crumb.name}
+                  </button>
+                {/if}
+              {/each}
+            </nav>
+          {/if}
+          {#if filesTotalSelectable() > 0}
+            <div class="select-all-bar">
+              <label class="select-all-control">
+                <span>{filesSelectedCount() ? `${filesSelectedCount()} selected` : 'Select all'}</span>
+                <input
+                  type="checkbox"
+                  class="track-select-cb"
+                  checked={allFilesSelected()}
+                  indeterminate={someFilesSelected()}
+                  onchange={toggleSelectAllFiles}
+                />
+              </label>
+            </div>
+          {/if}
+          {#if filesListing}
+            {#each filesListing.directories as dir}
+              <div class="row dir-row" onclick={() => navigateFiles(dir.folder_id, dir.path)}>
+                <div class="dir-icon-wrap">
+                  <Icon name="folder" size={22} />
+                </div>
+                <div class="row-meta">
+                  <div class="row-title">{dir.name}</div>
+                  <div class="row-sub tabular">{dir.track_count} track{dir.track_count === 1 ? '' : 's'}</div>
+                </div>
+                <input
+                  type="checkbox"
+                  class="track-select-cb"
+                  aria-label={`Select directory ${dir.name}`}
+                  checked={selectedDirKeys.has(dirKey(dir))}
+                  onclick={(e) => e.stopPropagation()}
+                  onchange={() => toggleDirSelect(dir)}
+                />
+                <span class="dir-chevron"><Icon name="chevron-right" size={16} /></span>
+              </div>
+            {/each}
+            {#each filesListing.tracks as tr, idx}
+              <TrackRow
+                track={tr}
+                isPlayingTrack={currentTrack?.id === tr.id}
+                {isPlaying}
+                subLine={`${tr.artist_name} | ${tr.album_title}${tr.year ? ` | ${tr.year}` : ''}`}
+                showFavorite={Boolean(uiConfig?.features.favorites)}
+                selected={selectedTrackIds.has(tr.id)}
+                onPlay={() => startQueue(filesListing!.tracks, idx)}
+                onToggleFavorite={() => toggleFavorite('track', tr.id, tr.is_favorite)}
+                onToggleSelect={() => toggleTrackSelect(tr.id)}
+                onOpenMenu={(e) => openMenu(e, 'track', tr)}
+              />
+            {/each}
+            {#if !filesListing.directories.length && !filesListing.tracks.length}
+              <div class="empty-state">No directories or tracks in this location.</div>
+            {/if}
+          {/if}
+
+        {:else if activeTab === 'playlists'}
+          <div class="tile-grid">
+            {#each playlists as pl}
+              <div class="tile" onclick={() => navigate({ kind: 'playlist', id: pl.id })}>
+                <div class="art square">
+                  {#if pl.art_id}<img src={artUrl(pl.art_id)} alt={pl.title} loading="lazy" />{:else}<div class="art-ph"><Icon name="playlist" size={24} /></div>{/if}
+                  {#if hasContextMenuItems('playlist')}
+                    <button class="tile-menu-btn" onclick={(e) => openMenu(e, 'playlist', pl)}><Icon name="more" size={16} /></button>
+                  {/if}
+                </div>
+                <div class="tile-title">{pl.title}</div>
+                <div class="tile-sub tabular">{pl.track_count} tracks | {formatDuration(pl.total_duration_ms)}</div>
+              </div>
+            {/each}
+          </div>
+
+        {:else if activeTab === 'favorites'}
+          {#if favorites.tracks.length}
+            <div class="section-row">
+              <h3>Favorite Tracks</h3>
+              <label class="select-all-control">
+                <span>{selectedFrom(favorites.tracks).length ? `${selectedFrom(favorites.tracks).length} selected` : 'Select all'}</span>
+                <input
+                  type="checkbox"
+                  class="track-select-cb"
+                  checked={allTracksSelected(favorites.tracks)}
+                  indeterminate={someTracksSelected(favorites.tracks)}
+                  onchange={() => toggleSelectAll(favorites.tracks)}
+                />
+              </label>
+            </div>
+            {#each favorites.tracks as tr, idx}
+              <TrackRow
+                track={tr}
+                isPlayingTrack={currentTrack?.id === tr.id}
+                {isPlaying}
+                subLine={`${tr.artist_name} | ${tr.album_title}${tr.year ? ` | ${tr.year}` : ''}`}
+                showFavorite={Boolean(uiConfig?.features.favorites)}
+                selected={selectedTrackIds.has(tr.id)}
+                onPlay={() => startQueue(favorites.tracks, idx)}
+                onToggleFavorite={() => toggleFavorite('track', tr.id, tr.is_favorite)}
+                onToggleSelect={() => toggleTrackSelect(tr.id)}
+                onOpenMenu={(e) => openMenu(e, 'track', tr)}
+              />
+            {/each}
+          {/if}
+          {#if favorites.albums.length}
+            <h3>Favorite Albums</h3>
+            <div class="tile-grid">
+              {#each favorites.albums as al}
+                <div class="tile" onclick={() => navigate({ kind: 'album', id: al.id })}>
+                  <div class="art square">
+                    {#if al.art_id}<img src={artUrl(al.art_id)} alt="" />{:else}<div class="art-ph"><Icon name="music" size={24} /></div>{/if}
+                  </div>
+                  <div class="tile-title">{al.title}</div>
+                  <div class="tile-sub">{al.artist_name}</div>
+                </div>
+              {/each}
+            </div>
+          {/if}
+        {/if}
+      </div>
+
+    {:else if currentScreen.kind === 'album' && albumDetail}
+      {@const discs = groupByDisc(albumDetail.tracks)}
+      <section in:fly={{ y: 12, duration: 220 }}>
+        <div class="detail-header">
+          <div class="art detail-art">
+            {#if albumDetail.album.art_id}<img src={artUrl(albumDetail.album.art_id, false)} alt={albumDetail.album.title} />{:else}<div class="art-ph"><Icon name="music" size={24} /></div>{/if}
+          </div>
+          <div class="detail-info">
+            <h1>{albumDetail.album.title}</h1>
+            <p class="detail-sub tabular">
+              {albumDetail.album.artist_name} · {albumDetail.album.track_count} tracks · {formatDuration(albumDetail.album.total_duration_ms)}
+            </p>
+            <div class="bulk-buttons">
+              <button class="circle-btn primary" aria-label="Play album" title="Play" onclick={() => bulkPlay(false)}>
+                <Icon name="play" size={18} />
+              </button>
+              <button class="circle-btn" aria-label="Shuffle album" title="Shuffle" onclick={() => bulkPlay(true)}>
+                <Icon name="shuffle" size={17} />
+              </button>
+              <button class="action-pill" onclick={bulkAddQueue}>
+                <Icon name="queue-add" size={16} />
+                <span>Add to queue</span>
+              </button>
+              {#if uiConfig?.features.playlists}
+                <button class="action-pill" onclick={bulkAddPlaylist}>
+                  <Icon name="playlist-add" size={16} />
+                  <span>Add to playlist</span>
+                </button>
+              {/if}
+              {#if uiConfig?.features.favorites}
+                <button class="circle-btn" class:active={albumDetail.album.is_favorite} aria-label="Toggle favorite" title={albumDetail.album.is_favorite ? 'Remove favorite' : 'Add to favorites'} onclick={() => toggleFavorite('album', albumDetail!.album.id, albumDetail!.album.is_favorite)}>
+                  <Icon name="heart" size={17} filled={albumDetail.album.is_favorite} />
+                </button>
+              {/if}
+              {#if hasContextMenuItems('album')}
+                <button class="circle-btn" aria-label="Album options" title="More options" onclick={(e) => openMenu(e, 'album', albumDetail!.album)}>
+                  <Icon name="more" size={17} />
+                </button>
+              {/if}
+            </div>
+          </div>
+        </div>
+
+        {#if albumDetail.label || albumDetail.release_date || albumDetail.genres.length || albumDetail.description || albumDetail.permalinks.length}
+          <div class="enriched-meta">
+            {#if albumDetail.label || albumDetail.release_date}
+              <div class="enriched-sub tabular">
+                {[albumDetail.label, albumDetail.release_date].filter(Boolean).join(' · ')}
+              </div>
+            {/if}
+            {#if albumDetail.genres.length}
+              <div class="genre-chips">
+                {#each albumDetail.genres as g}
+                  <span class="genre-chip">{g}</span>
+                {/each}
+              </div>
+            {/if}
+            {#if albumDetail.description}
+              <p class="enriched-text">{albumDetail.description}</p>
+            {/if}
+            {#if albumDetail.permalinks.length}
+              <div class="permalink-row">
+                {#each albumDetail.permalinks as link}
+                  <a class="permalink-chip" href={link.permalink} target="_blank" rel="noopener noreferrer">
+                    {link.plugin_name} ↗
+                  </a>
+                {/each}
+              </div>
+            {/if}
+          </div>
+        {/if}
+
+        {#if albumDetail.tracks.length}
+          <div class="select-all-bar">
+            <label class="select-all-control">
+              <span>{selectedFrom(albumDetail.tracks).length ? `${selectedFrom(albumDetail.tracks).length} selected` : 'Select all'}</span>
+              <input
+                type="checkbox"
+                class="track-select-cb"
+                checked={allTracksSelected(albumDetail.tracks)}
+                indeterminate={someTracksSelected(albumDetail.tracks)}
+                onchange={() => toggleSelectAll(albumDetail!.tracks)}
+              />
+            </label>
+          </div>
+        {/if}
+
+        {#each discs as d}
+          <div class="disc-section" class:multi-disc={discs.length > 1}>
+            {#if discs.length > 1 || d.subtitle}
+              <h3 class="disc-header">{d.subtitle || `Disc ${d.disc}`}</h3>
+            {/if}
+            {#each d.tracks as tr, idx}
+              {@const flatIdx = albumDetail.tracks.findIndex((x) => x.id === tr.id)}
+              <TrackRow
+                track={tr}
+                compact={true}
+                trackNumber={tr.track_number ?? idx + 1}
+                isPlayingTrack={currentTrack?.id === tr.id}
+                {isPlaying}
+                subLine={tr.artist_name !== albumDetail.album.artist_name ? tr.artist_name : null}
+                showFavorite={Boolean(uiConfig?.features.favorites)}
+                selected={selectedTrackIds.has(tr.id)}
+                onPlay={() => startQueue(albumDetail!.tracks, flatIdx)}
+                onToggleFavorite={() => toggleFavorite('track', tr.id, tr.is_favorite)}
+                onToggleSelect={() => toggleTrackSelect(tr.id)}
+                onOpenMenu={(e) => openMenu(e, 'track', tr)}
+              />
+            {/each}
+          </div>
+        {/each}
+
+        {#if albumDetail.other_albums.length}
+          <h3 class="section-heading">More from {albumDetail.album.artist_name}</h3>
+          <div class="tile-grid">
+            {#each albumDetail.other_albums as al}
+              <div class="tile" onclick={() => navigate({ kind: 'album', id: al.id })}>
+                <div class="art square">
+                  {#if al.art_id}<img src={artUrl(al.art_id)} alt={al.title} loading="lazy" />{:else}<div class="art-ph"><Icon name="music" size={24} /></div>{/if}
+                </div>
+                <div class="tile-title">{al.title}</div>
+                <div class="tile-sub tabular">{al.year ?? ''}</div>
+              </div>
+            {/each}
+          </div>
+        {/if}
+      </section>
+
+    {:else if currentScreen.kind === 'artist' && artistDetail}
+      <section in:fly={{ y: 12, duration: 220 }}>
+        <div class="detail-header">
+          <div class="art detail-art circle">
+            {#if artistDetail.artist.art_id}<img src={artUrl(artistDetail.artist.art_id, false)} alt={artistDetail.artist.name} />{:else}<div class="art-ph"><Icon name="artist" size={24} /></div>{/if}
+          </div>
+          <div class="detail-info">
+            <h1>{artistDetail.artist.name}</h1>
+            <p class="detail-sub tabular">
+              {artistDetail.artist.track_count} tracks · {formatDuration(artistDetail.artist.total_duration_ms)}
+            </p>
+            <div class="bulk-buttons">
+              <button class="circle-btn primary" aria-label="Play artist" title="Play" onclick={() => bulkPlay(false)}>
+                <Icon name="play" size={18} />
+              </button>
+              <button class="circle-btn" aria-label="Shuffle artist" title="Shuffle" onclick={() => bulkPlay(true)}>
+                <Icon name="shuffle" size={17} />
+              </button>
+              <button class="action-pill" onclick={bulkAddQueue}>
+                <Icon name="queue-add" size={16} />
+                <span>Add to queue</span>
+              </button>
+              {#if uiConfig?.features.playlists}
+                <button class="action-pill" onclick={bulkAddPlaylist}>
+                  <Icon name="playlist-add" size={16} />
+                  <span>Add to playlist</span>
+                </button>
+              {/if}
+              {#if hasContextMenuItems('artist')}
+                <button class="circle-btn" aria-label="Artist options" title="More options" onclick={(e) => openMenu(e, 'artist', artistDetail!.artist)}>
+                  <Icon name="more" size={17} />
+                </button>
+              {/if}
+            </div>
+          </div>
+        </div>
+
+        {#if artistDetail.country || artistDetail.active_years || artistDetail.genres.length || artistDetail.bio || artistDetail.permalinks.length}
+          <div class="enriched-meta">
+            {#if artistDetail.country || artistDetail.active_years}
+              <div class="enriched-sub tabular">
+                {[artistDetail.country, artistDetail.active_years].filter(Boolean).join(' · ')}
+              </div>
+            {/if}
+            {#if artistDetail.genres.length}
+              <div class="genre-chips">
+                {#each artistDetail.genres as g}
+                  <span class="genre-chip">{g}</span>
+                {/each}
+              </div>
+            {/if}
+            {#if artistDetail.bio}
+              <p class="enriched-text">{artistDetail.bio}</p>
+            {/if}
+            {#if artistDetail.permalinks.length}
+              <div class="permalink-row">
+                {#each artistDetail.permalinks as link}
+                  <a class="permalink-chip" href={link.permalink} target="_blank" rel="noopener noreferrer">
+                    {link.plugin_name} ↗
+                  </a>
+                {/each}
+              </div>
+            {/if}
+          </div>
+        {/if}
+
+        <div class="section-row">
+          <h3>Top Tracks</h3>
+          <div class="section-row-right">
+            {#if artistDetail.top_tracks.length}
+              <label class="select-all-control">
+                <span>{selectedFrom(artistDetail.top_tracks).length ? `${selectedFrom(artistDetail.top_tracks).length} selected` : 'Select all'}</span>
+                <input
+                  type="checkbox"
+                  class="track-select-cb"
+                  checked={allTracksSelected(artistDetail.top_tracks)}
+                  indeterminate={someTracksSelected(artistDetail.top_tracks)}
+                  onchange={() => toggleSelectAll(artistDetail!.top_tracks)}
+                />
+              </label>
+            {/if}
+            <button class="pill-btn" onclick={() => navigate({ kind: 'artist_tracks', id: artistDetail!.artist.id, name: artistDetail!.artist.name })}>
+              See All
+            </button>
+          </div>
+        </div>
+        {#each artistDetail.top_tracks as tr, idx}
+          <TrackRow
+            track={tr}
+            isPlayingTrack={currentTrack?.id === tr.id}
+            {isPlaying}
+            subLine={tr.album_title}
+            showFavorite={Boolean(uiConfig?.features.favorites)}
+            selected={selectedTrackIds.has(tr.id)}
+            onPlay={() => startQueue(artistDetail!.top_tracks, idx)}
+            onToggleFavorite={() => toggleFavorite('track', tr.id, tr.is_favorite)}
+            onToggleSelect={() => toggleTrackSelect(tr.id)}
+            onOpenMenu={(e) => openMenu(e, 'track', tr)}
+          />
+        {/each}
+
+        <h3 class="section-heading">Albums</h3>
+        <div class="tile-grid">
+          {#each artistDetail.albums as al}
+            <div class="tile" onclick={() => navigate({ kind: 'album', id: al.id })}>
+              <div class="art square">
+                {#if al.art_id}<img src={artUrl(al.art_id)} alt={al.title} loading="lazy" />{:else}<div class="art-ph"><Icon name="music" size={24} /></div>{/if}
+              </div>
+              <div class="tile-title">{al.title}</div>
+              <div class="tile-sub tabular">{al.year ?? ''}</div>
+            </div>
+          {/each}
+        </div>
+      </section>
+
+    {:else if currentScreen.kind === 'artist_tracks'}
+      <section in:fly={{ y: 12, duration: 220 }}>
+        <h2>{currentScreen.name || artistDetail?.artist.name || artistAllTracks[0]?.artist_name || 'Artist'} — All Tracks</h2>
+        <div class="action-bar compact-bar">
+          <div class="bulk-buttons">
+            <button class="circle-btn primary" aria-label="Play" title="Play" onclick={() => bulkPlay(false)}>
+              <Icon name="play" size={18} />
+            </button>
+            <button class="circle-btn" aria-label="Shuffle" title="Shuffle" onclick={() => bulkPlay(true)}>
+              <Icon name="shuffle" size={17} />
+            </button>
+            <button class="action-pill" onclick={bulkAddQueue}>
+              <Icon name="queue-add" size={16} />
+              <span>Add to queue</span>
+            </button>
+            {#if uiConfig?.features.playlists}
+              <button class="action-pill" onclick={bulkAddPlaylist}>
+                <Icon name="playlist-add" size={16} />
+                <span>Add to playlist</span>
+              </button>
+            {/if}
+          </div>
+          {#if artistAllTracks.length}
+            <label class="select-all-control">
+              <span>{selectedFrom(artistAllTracks).length ? `${selectedFrom(artistAllTracks).length} selected` : 'Select all'}</span>
+              <input
+                type="checkbox"
+                class="track-select-cb"
+                checked={allTracksSelected(artistAllTracks)}
+                indeterminate={someTracksSelected(artistAllTracks)}
+                onchange={() => toggleSelectAll(artistAllTracks)}
+              />
+            </label>
+          {/if}
+        </div>
+        {#each artistAllTracks as tr, idx}
+          <TrackRow
+            track={tr}
+            isPlayingTrack={currentTrack?.id === tr.id}
+            {isPlaying}
+            subLine={tr.album_title}
+            showFavorite={Boolean(uiConfig?.features.favorites)}
+            selected={selectedTrackIds.has(tr.id)}
+            onPlay={() => startQueue(artistAllTracks, idx)}
+            onToggleFavorite={() => toggleFavorite('track', tr.id, tr.is_favorite)}
+            onToggleSelect={() => toggleTrackSelect(tr.id)}
+            onOpenMenu={(e) => openMenu(e, 'track', tr)}
+          />
+        {/each}
+      </section>
+
+    {:else if (currentScreen.kind === 'playlist' || currentScreen.kind === 'shared_playlist') && playlistDetail}
+      <section in:fly={{ y: 12, duration: 220 }}>
+        <div class="detail-header">
+          <div class="art detail-art">
+            {#if playlistDetail.playlist.art_id}<img src={artUrl(playlistDetail.playlist.art_id, false)} alt="" />{:else}<div class="art-ph"><Icon name="playlist" size={24} /></div>{/if}
+          </div>
+          <div class="detail-info">
+            <h1>{playlistDetail.playlist.title}</h1>
+            <p class="detail-sub tabular">
+              {#if !playlistDetail.playlist.is_owner}
+                Shared by {playlistDetail.playlist.owner_username} ·
+              {/if}
+              {playlistDetail.playlist.track_count} tracks · {formatDuration(playlistDetail.playlist.total_duration_ms)}
+            </p>
+            <div class="bulk-buttons">
+              <button class="circle-btn primary" aria-label="Play playlist" title="Play" onclick={() => bulkPlay(false)}>
+                <Icon name="play" size={18} />
+              </button>
+              <button class="circle-btn" aria-label="Shuffle playlist" title="Shuffle" onclick={() => bulkPlay(true)}>
+                <Icon name="shuffle" size={17} />
+              </button>
+              <button class="action-pill" onclick={bulkAddQueue}>
+                <Icon name="queue-add" size={16} />
+                <span>Add to queue</span>
+              </button>
+              {#if uiConfig?.features.playlists}
+                <button class="action-pill" onclick={bulkAddPlaylist}>
+                  <Icon name="playlist-add" size={16} />
+                  <span>Add to playlist</span>
+                </button>
+              {/if}
+              {#if playlistDetail.playlist.is_owner}
+                <button
+                  class="action-pill"
+                  onclick={() => openShareModal(playlistDetail!.playlist)}
+                >
+                  <Icon name="share" size={15} />
+                  <span>Share</span>
+                </button>
+                <button
+                  class="action-pill"
+                  onclick={() => openArtModal('playlist', playlistDetail!.playlist.id, playlistDetail!.playlist.art_id)}
+                >
+                  <Icon name="image" size={15} />
+                  <span>Modify Art</span>
+                </button>
+                <button class="action-pill danger" onclick={async () => {
+                  if (!confirm('Delete this playlist?')) return;
+                  await api.deletePlaylist(playlistDetail!.playlist.id);
+                  goBack();
+                  await loadTabData();
+                }}>
+                  <Icon name="trash" size={15} />
+                  <span>Delete</span>
+                </button>
+              {/if}
+            </div>
+          </div>
+        </div>
+        {#if playlistDetail.tracks.length}
+          <div class="select-all-bar">
+            <label class="select-all-control">
+              <span>{selectedFrom(playlistDetail.tracks).length ? `${selectedFrom(playlistDetail.tracks).length} selected` : 'Select all'}</span>
+              <input
+                type="checkbox"
+                class="track-select-cb"
+                checked={allTracksSelected(playlistDetail.tracks)}
+                indeterminate={someTracksSelected(playlistDetail.tracks)}
+                onchange={() => toggleSelectAll(playlistDetail!.tracks)}
+              />
+            </label>
+          </div>
+        {/if}
+        {#each playlistDetail.tracks as tr, idx}
+          <TrackRow
+            track={tr}
+            isPlayingTrack={currentTrack?.id === tr.id}
+            {isPlaying}
+            subLine={`${tr.artist_name} | ${tr.album_title}`}
+            showTech={false}
+            showFavorite={Boolean(uiConfig?.features.favorites)}
+            selected={selectedTrackIds.has(tr.id)}
+            onPlay={() => startQueue(playlistDetail!.tracks, idx)}
+            onToggleFavorite={() => toggleFavorite('track', tr.id, tr.is_favorite)}
+            onToggleSelect={() => toggleTrackSelect(tr.id)}
+            onOpenMenu={(e) => openMenu(e, 'track', tr)}
+            onRemove={playlistDetail.playlist.is_owner ? async () => {
+              await api.removePlaylistTrack(playlistDetail!.playlist.id, tr.entry_id);
+              playlistDetail = await api.playlist(playlistDetail!.playlist.id);
+            } : undefined}
+          />
+        {/each}
+      </section>
+
+    {:else if currentScreen.kind === 'duplicates'}
+      <section in:fly={{ y: 12, duration: 220 }}>
+        <h2>Duplicate Groups</h2>
+        {#if !duplicates.length}
+          <p class="detail-sub">No active duplicate groups detected.</p>
+        {/if}
+        {#each duplicates as grp}
+          <div class="dup-card">
+            <div class="dup-head">
+              <strong>Group #{grp.id} ({grp.status}) — {(grp.similarity_score * 100).toFixed(0)}% title match</strong>
+              <div class="bulk-buttons">
+                <button class="pill-btn" onclick={async () => {
+                  await api.dismissDuplicate(grp.id);
+                  duplicates = await api.duplicates();
+                }}>Dismiss</button>
+                <button class="pill-btn primary" onclick={async () => {
+                  await api.pruneDuplicate(grp.id, grp.winner_track_id ?? undefined);
+                  duplicates = await api.duplicates();
+                  showToast('Duplicates moved to Trash & replaced with .upnplay');
+                }}>Prune</button>
+              </div>
+            </div>
+            {#each grp.members as m}
+              <label class="dup-member">
+                <input type="radio" name={`winner-${grp.id}`} checked={grp.winner_track_id === m.track_id} onchange={() => (grp.winner_track_id = m.track_id)} />
+                <div>
+                  <div><strong>{m.title}</strong> — {m.album} ({m.codec.toUpperCase()} {m.bitrate_kbps ? `${m.bitrate_kbps}kbps` : ''})</div>
+                  <div class="row-sub tabular">Tier {m.quality_tier} · Meta {m.metadata_score} · {m.media_folder_id}/{m.relative_path}</div>
+                </div>
+              </label>
+            {/each}
+          </div>
+        {/each}
+      </section>
+    {/if}
+  </main>
+
+  <!-- Persistent Mini-Player Bar -->
+  {#if currentTrack}
+    <footer
+      class="player-bar"
+      class:seeking={isSeeking}
+      bind:this={playerBarEl}
+      onpointerdown={onPlayerBarPointerDown}
+      onpointermove={onPlayerBarPointerMove}
+      onpointerup={onPlayerBarPointerUp}
+      onpointercancel={onPlayerBarPointerCancel}
+      transition:fly={{ y: 40, duration: 220 }}
+    >
+      <div class="player-progress-bg" style={`width: ${progressPct}%`} aria-hidden="true"></div>
+
+      <div class="player-info">
+        <div class="art thumb">
+          {#if currentTrack.art_id}<img src={artUrl(currentTrack.art_id)} alt="" />{:else}<div class="art-ph"><Icon name="music" size={24} /></div>{/if}
+        </div>
+        <div class="row-meta">
+          <div class="player-title-row">
+            <span class="player-title">{currentTrack.title}</span>
+            <span class="player-timer tabular">{formatDuration(displayedTime * 1000)} / {formatDuration(effectiveDuration * 1000)}</span>
+          </div>
+          <div class="row-sub">{currentTrack.artist_name}</div>
+        </div>
+      </div>
+
+      <div class="player-controls">
+        <button class="circle-btn sm" aria-label="Previous" onclick={() => stepTrack(-1)}>
+          <Icon name="prev" size={15} />
+        </button>
+        <button class="circle-btn primary" aria-label={isPlaying ? 'Pause' : 'Play'} onclick={togglePlayPause}>
+          <Icon name={isPlaying ? 'pause' : 'play'} size={18} />
+        </button>
+        <button class="circle-btn sm" aria-label="Next" onclick={() => stepTrack(1)}>
+          <Icon name="next" size={15} />
+        </button>
+      </div>
+
+      <div class="player-extra">
+        <div class="player-vol-wrap">
+          <Icon name="volume" size={14} />
+          <input class="player-vol" type="range" min="0" max="100" value={volume} aria-label="Volume" oninput={onVolume} />
+        </div>
+        <div class="player-extra-btns">
+          {#if uiConfig?.features.upnp_control_point}
+            <div class="menu-anchor">
+              <button
+                class="circle-btn sm"
+                class:active={activeRendererId !== null}
+                aria-label="Cast"
+                title={activeRendererId ? (renderers.find((r) => r.id === activeRendererId)?.friendly_name ?? 'Casting') : 'Cast to UPnP Renderer'}
+                onclick={async (e) => {
+                  e.stopPropagation();
+                  renderers = await api.renderers();
+                  showCastPicker = !showCastPicker;
+                }}
+              >
+                <Icon name="cast" size={15} />
+              </button>
+              {#if showCastPicker}
+                <div class="popover up" onclick={(e) => e.stopPropagation()}>
+                  <div class="popover-label">Playback Target</div>
+                  <button class:active={activeRendererId === null} onclick={() => { activeRendererId = null; showCastPicker = false; }}>
+                    This Browser
+                  </button>
+                  {#each renderers as r}
+                    <button class:active={activeRendererId === r.id} onclick={() => { activeRendererId = r.id; showCastPicker = false; showToast(`Casting to ${r.friendly_name}`); }}>
+                      {r.friendly_name}
+                    </button>
+                  {/each}
+                </div>
+              {/if}
+            </div>
+          {/if}
+          <button
+            class="circle-btn sm"
+            class:active={showQueueDrawer}
+            aria-label="Queue"
+            title="Queue"
+            onclick={() => (showQueueDrawer = !showQueueDrawer)}
+          >
+            <Icon name="queue" size={15} />
+          </button>
+        </div>
+      </div>
+    </footer>
+  {/if}
+
+  <!-- Queue Drawer -->
+  {#if showQueueDrawer}
+    <div class="modal-backdrop" onclick={() => (showQueueDrawer = false)}>
+      <div class="drawer" transition:fly={{ y: 60, duration: 220 }} onclick={(e) => e.stopPropagation()}>
+        <div class="section-row">
+          <h3>Queue ({queue.length})</h3>
+          <div class="vol-wrap">
+            <Icon name="volume" size={16} />
+            <input type="range" min="0" max="100" value={volume} oninput={onVolume} />
+          </div>
+          <button class="circle-btn sm" aria-label="Close queue" onclick={() => (showQueueDrawer = false)}>
+            <Icon name="close" size={15} />
+          </button>
+        </div>
+        {#each queue as t, i}
+          <div class="row compact" class:playing={i === queueIndex} onclick={() => startQueue(queue, i)}>
+            <div class="track-num tabular">{i + 1}</div>
+            <div class="row-meta">
+              <div class="row-title">{t.title}</div>
+              <div class="row-sub">{t.artist_name}</div>
+            </div>
+          </div>
+        {/each}
+      </div>
+    </div>
+  {/if}
+
+  <!-- Context Menu -->
+  {#if contextMenu}
+    <div class="popover floating" style={`left:${contextMenu.x}px;top:${contextMenu.y}px`} onclick={(e) => e.stopPropagation()}>
+      {#if contextMenu.kind === 'track'}
+        <button onclick={() => { queue.splice(queueIndex + 1, 0, contextMenu!.item); queue = [...queue]; contextMenu = null; showToast('Playing next'); }}>Play next</button>
+        <button onclick={() => { queue = [...queue, contextMenu!.item]; contextMenu = null; showToast('Added to end of queue'); }}>Play last</button>
+        {#if uiConfig?.features.favorites}
+          <button onclick={() => { toggleFavorite('track', contextMenu!.item.id, contextMenu!.item.is_favorite); contextMenu = null; }}>
+            {contextMenu.item.is_favorite ? 'Remove favorite' : 'Add to favorites'}
+          </button>
+        {/if}
+        {#if uiConfig?.features.playlists}
+          <button onclick={async () => { playlistModalTrackIds = [contextMenu!.item.id]; playlists = await api.playlists(); showPlaylistModal = true; contextMenu = null; }}>Add to playlist</button>
+        {/if}
+        {#if contextMenu.item.artist_id}
+          <button onclick={() => { navigate({ kind: 'artist', id: contextMenu!.item.artist_id }); }}>View Artist</button>
+        {/if}
+        {#if contextMenu.item.album_id}
+          <button onclick={() => { navigate({ kind: 'album', id: contextMenu!.item.album_id }); }}>View Album</button>
+        {/if}
+      {/if}
+
+      {#if contextMenu.kind === 'playlist' && contextMenu.item.is_owner}
+        <button onclick={() => { openShareModal(contextMenu!.item); contextMenu = null; }}>
+          <Icon name="share" size={15} />
+          <span>Share</span>
+        </button>
+        <button onclick={() => { openArtModal('playlist', contextMenu!.item.id, contextMenu!.item.art_id ?? null); contextMenu = null; }}>
+          <Icon name="image" size={15} />
+          <span>Modify Art</span>
+        </button>
+      {/if}
+
+      {#if uiConfig?.is_admin && contextMenu.kind !== 'playlist'}
+        {#if contextMenu.kind === 'track'}<hr />{/if}
+        <button onclick={() => {
+          openEditModal(contextMenu!.kind as any, contextMenu!.item);
+          contextMenu = null;
+        }}>
+          <Icon name="edit" size={15} />
+          <span>Edit metadata</span>
+        </button>
+        <button onclick={() => { openArtModal(contextMenu!.kind as any, contextMenu!.item.id, contextMenu!.item.art_id ?? null); contextMenu = null; }}>
+          <Icon name="image" size={15} />
+          <span>Modify Art</span>
+        </button>
+        {#if contextMenu.kind === 'album' || contextMenu.kind === 'artist'}
+          <button onclick={() => { triggerEntityRescan(contextMenu!.kind as 'album' | 'artist', contextMenu!.item.id); contextMenu = null; }}>
+            <Icon name="refresh" size={15} />
+            <span>Re-scan</span>
+          </button>
+        {/if}
+        {#if contextMenu.kind === 'track' || contextMenu.kind === 'album'}
+          <button onclick={() => { encodingModal = { kind: contextMenu!.kind as any, id: contextMenu!.item.id, encoding: 'koi8-r' }; contextMenu = null; }}>
+            <Icon name="charset" size={15} />
+            <span>Re-scan encoding</span>
+          </button>
+        {/if}
+        {#if uiConfig.features.tag_writeback}
+          <button onclick={() => { triggerWriteTags(contextMenu!.kind as any, contextMenu!.item.id); contextMenu = null; }}>
+            <Icon name="save" size={15} />
+            <span>Write tags to file</span>
+          </button>
+        {/if}
+      {/if}
+    </div>
+  {/if}
+
+  <!-- Sign In Modal -->
+  {#if showLoginModal}
+    <div class="modal-backdrop" onclick={() => (showLoginModal = false)}>
+      <form class="modal" onclick={(e) => e.stopPropagation()} onsubmit={handleLogin}>
+        <div class="modal-header">
+          <h3>Sign In</h3>
+          <button type="button" class="circle-btn sm" aria-label="Close" onclick={() => (showLoginModal = false)}>
+            <Icon name="close" size={15} />
+          </button>
+        </div>
+        <input placeholder="Username" bind:value={loginUser} required />
+        <input type="password" placeholder="Password" bind:value={loginPass} required />
+        <div class="modal-actions">
+          <button type="button" class="pill-btn" onclick={() => (showLoginModal = false)}>Cancel</button>
+          <button type="submit" class="pill-btn primary">Sign In</button>
+        </div>
+      </form>
+    </div>
+  {/if}
+
+  <!-- Share Playlist Modal -->
+  {#if shareModal}
+    <div class="modal-backdrop" onclick={() => (shareModal = null)}>
+      <div class="modal" onclick={(e) => e.stopPropagation()}>
+        <div class="modal-header">
+          <h3>Share "{shareModal.title}"</h3>
+          <button type="button" class="circle-btn sm" aria-label="Close" onclick={() => (shareModal = null)}>
+            <Icon name="close" size={15} />
+          </button>
+        </div>
+        {#if shareModal.loading}
+          <p class="detail-sub">Generating secret link…</p>
+        {:else if shareModal.token}
+          <p class="detail-sub">Anyone with this secret link can view and play this playlist.</p>
+          <input
+            readonly
+            value={`${window.location.origin}/playlists/shared/${encodeURIComponent(shareModal.token)}`}
+            onclick={(e) => (e.currentTarget as HTMLInputElement).select()}
+          />
+          <div class="modal-actions">
+            <button type="button" class="pill-btn danger" onclick={revokeShareLink}>Revoke</button>
+            <button type="button" class="pill-btn" onclick={regenerateShareLink}>Regenerate</button>
+            <button type="button" class="pill-btn primary" onclick={() => copyShareLink(shareModal!.token!)}>Copy link</button>
+          </div>
+        {/if}
+      </div>
+    </div>
+  {/if}
+
+  <!-- Add to Playlist Modal -->
+  {#if showPlaylistModal}
+    <div class="modal-backdrop" onclick={() => (showPlaylistModal = false)}>
+      <div class="modal" onclick={(e) => e.stopPropagation()}>
+        <div class="modal-header">
+          <h3>Add to Playlist</h3>
+          <button type="button" class="circle-btn sm" aria-label="Close" onclick={() => (showPlaylistModal = false)}>
+            <Icon name="close" size={15} />
+          </button>
+        </div>
+        {#if playlists.length}
+          <div class="playlist-picker-list">
+            {#each playlists as pl}
+              <button class="pill-btn full" onclick={async () => {
+                await api.addPlaylistTracks(pl.id, playlistModalTrackIds);
+                showPlaylistModal = false;
+                showToast(`Added to ${pl.title}`);
+              }}>{pl.title}</button>
+            {/each}
+          </div>
+          <hr class="modal-sep" />
+        {/if}
+        <form class="modal-form" onsubmit={async (e) => {
+          e.preventDefault();
+          if (!newPlaylistTitle.trim()) return;
+          const { id } = await api.createPlaylist(newPlaylistTitle);
+          await api.addPlaylistTracks(id, playlistModalTrackIds);
+          newPlaylistTitle = '';
+          showPlaylistModal = false;
+          showToast('Created playlist');
+          await loadTabData();
+        }}>
+          <input placeholder="New playlist title..." bind:value={newPlaylistTitle} />
+          <button type="submit" class="pill-btn primary full">Create & Add</button>
+        </form>
+      </div>
+    </div>
+  {/if}
+
+  <!-- Edit Metadata Modal -->
+  {#if editModal}
+    <div class="modal-backdrop" onclick={() => (editModal = null)}>
+      <form class="modal" onclick={(e) => e.stopPropagation()} onsubmit={submitEdit}>
+        <div class="modal-header">
+          <h3>Edit {editModal.kind}</h3>
+          <button type="button" class="circle-btn sm" aria-label="Close" onclick={() => (editModal = null)}>
+            <Icon name="close" size={15} />
+          </button>
+        </div>
+        <input placeholder={editModal.kind === 'artist' ? 'Artist name' : 'Title'} bind:value={editModal.title} required />
+        {#if editModal.kind === 'album'}
+          <input placeholder="Album artist" bind:value={editModal.artist} />
+          <input placeholder="Year" bind:value={editModal.year} />
+        {:else if editModal.kind === 'track'}
+          <input placeholder="Artist" bind:value={editModal.artist} />
+          <input placeholder="Album" bind:value={editModal.album} />
+          <input placeholder="Year" bind:value={editModal.year} />
+          <div class="modal-row">
+            <input placeholder="Disc #" bind:value={editModal.disc_number} />
+            <input placeholder="Track #" bind:value={editModal.track_number} />
+          </div>
+          <input placeholder="Disc subtitle (e.g. Music for Loving)" bind:value={editModal.disc_subtitle} />
+        {/if}
+        {#if adminPlugins.some((p) => (p.inputs?.[editModal!.kind]?.length ?? 0) > 0)}
+          <hr class="modal-sep" />
+          <div class="plugin-inputs-section">
+            <div class="plugin-section-title">External Providers</div>
+            {#each adminPlugins.filter((p) => (p.inputs?.[editModal!.kind]?.length ?? 0) > 0) as plugin}
+              <div class="plugin-group">
+                <div class="plugin-group-header">
+                  <span>{plugin.display_name || plugin.name}</span>
+                  {#if editModal.pluginPermalinks[plugin.name]}
+                    <a
+                      class="plugin-link"
+                      href={editModal.pluginPermalinks[plugin.name]!}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      Open ↗
+                    </a>
+                  {/if}
+                </div>
+                {#each plugin.inputs?.[editModal.kind] ?? [] as field}
+                  {@const resolvedVal = editModal.pluginResolved[plugin.name]?.[field.key]}
+                  <label class="plugin-field">
+                    <span class="plugin-field-label">{field.label}</span>
+                    <input
+                      type={field.kind === 'url' ? 'url' : 'text'}
+                      placeholder={field.placeholder ?? ''}
+                      value={editModal.pluginInputs[plugin.name]?.[field.key] ?? ''}
+                      oninput={(ev) => {
+                        if (!editModal) return;
+                        if (!editModal.pluginInputs[plugin.name]) editModal.pluginInputs[plugin.name] = {};
+                        editModal.pluginInputs[plugin.name][field.key] = (ev.currentTarget as HTMLInputElement).value;
+                      }}
+                    />
+                    {#if resolvedVal && !(editModal.pluginInputs[plugin.name]?.[field.key] ?? '').trim()}
+                      <span class="plugin-field-hint">Auto-matched: {resolvedVal}</span>
+                    {:else if field.help}
+                      <span class="plugin-field-hint">{field.help}</span>
+                    {/if}
+                  </label>
+                {/each}
+              </div>
+            {/each}
+          </div>
+        {/if}
+
+        <div class="modal-actions">
+          <button type="button" class="pill-btn" onclick={() => (editModal = null)}>Cancel</button>
+          <button type="submit" class="pill-btn primary">Save to SQLite</button>
+        </div>
+      </form>
+    </div>
+  {/if}
+
+  <!-- Modify Art Modal -->
+  {#if artModal}
+    {@const artPlugins = artCapablePlugins(artModal.kind)}
+    <div class="modal-backdrop" onclick={closeArtModal}>
+      <form class="modal" onclick={(e) => e.stopPropagation()} onsubmit={saveArtModal}>
+        <div class="modal-header">
+          <h3>Modify Art</h3>
+          <button type="button" class="circle-btn sm" aria-label="Close" onclick={closeArtModal}>
+            <Icon name="close" size={15} />
+          </button>
+        </div>
+
+        <div class="art-preview-box" class:circle={artModal.kind === 'artist'}>
+          {#if artModal.previewUrl}
+            <img
+              src={artModal.previewUrl}
+              alt="Art preview"
+              onerror={() => {
+                if (artModal) artModal.error = 'Could not load preview image.';
+              }}
+            />
+          {:else}
+            <div class="art-ph">
+              <Icon name={artModal.kind === 'artist' ? 'artist' : 'music'} size={36} />
+            </div>
+          {/if}
+        </div>
+
+        {#if artModal.error}
+          <div class="modal-error">{artModal.error}</div>
+        {/if}
+
+        <label class="art-option">
+          <span class="plugin-field-label">Upload file</span>
+          <input type="file" accept="image/*" onchange={onArtFilePicked} />
+        </label>
+
+        <label class="art-option">
+          <span class="plugin-field-label">Paste image URL</span>
+          <input
+            type="url"
+            placeholder="https://..."
+            value={artModal.urlInput}
+            oninput={(ev) => onArtUrlInput((ev.currentTarget as HTMLInputElement).value)}
+          />
+        </label>
+
+        {#if artModal.kind !== 'artist'}
+          <label class="art-option">
+            <span class="plugin-field-label">Existing images (tags &amp; directory)</span>
+            <select
+              value={artModal.selectedCandidate}
+              disabled={artModal.candidates.length === 0}
+              onchange={(ev) => onArtCandidateSelected((ev.currentTarget as HTMLSelectElement).value)}
+            >
+              <option value="">
+                {artModal.candidates.length ? 'Select an existing image...' : 'No embedded or folder images found'}
+              </option>
+              {#each artModal.candidates as c}
+                <option value={c.id}>{c.label}</option>
+              {/each}
+            </select>
+          </label>
+        {/if}
+
+        {#if uiConfig?.features.plugins && artPlugins.length > 0}
+          <div class="art-option">
+            <span class="plugin-field-label">Query plugin for art</span>
+            <div class="art-plugin-row">
+              <select bind:value={artModal.selectedPlugin}>
+                {#each artPlugins as p}
+                  <option value={p.name}>{p.display_name || p.name}</option>
+                {/each}
+              </select>
+              <button
+                type="button"
+                class="pill-btn"
+                disabled={artModal.queryingPlugin || !artModal.selectedPlugin}
+                onclick={queryArtFromPlugin}
+              >
+                {artModal.queryingPlugin ? 'Querying...' : 'Query'}
+              </button>
+            </div>
+          </div>
+        {/if}
+
+        <div class="modal-actions">
+          <button type="button" class="pill-btn" onclick={closeArtModal}>Cancel</button>
+          <button
+            type="submit"
+            class="pill-btn primary"
+            disabled={!artModal.pendingSource || artModal.saving}
+          >
+            {artModal.saving ? 'Saving...' : 'Save'}
+          </button>
+        </div>
+      </form>
+    </div>
+  {/if}
+
+  <!-- Re-scan Encoding Modal -->
+  {#if encodingModal}
+    <div class="modal-backdrop" onclick={() => (encodingModal = null)}>
+      <form class="modal" onclick={(e) => e.stopPropagation()} onsubmit={submitEncoding}>
+        <div class="modal-header">
+          <h3>Re-scan Tag Encoding</h3>
+          <button type="button" class="circle-btn sm" aria-label="Close" onclick={() => (encodingModal = null)}>
+            <Icon name="close" size={15} />
+          </button>
+        </div>
+        <select bind:value={encodingModal.encoding}>
+          <option value="koi8-r">KOI8-R (Cyrillic)</option>
+          <option value="windows-1251">Windows-1251 (Cyrillic)</option>
+          <option value="shift_jis">Shift-JIS (Japanese)</option>
+          <option value="gbk">GBK (Chinese)</option>
+          <option value="iso-8859-2">ISO-8859-2 (Central European)</option>
+        </select>
+        <div class="modal-actions">
+          <button type="button" class="pill-btn" onclick={() => (encodingModal = null)}>Cancel</button>
+          <button type="submit" class="pill-btn primary">Re-scan</button>
+        </div>
+      </form>
+    </div>
+  {/if}
+
+  {#if toastMsg}
+    <div class="toast" transition:fly={{ y: 20, duration: 180 }}>{toastMsg}</div>
+  {/if}
+</div>
+
+<style>
+  .shell {
+    min-height: 100vh;
+    padding-bottom: 92px;
+    max-width: 1120px;
+    margin: 0 auto;
+  }
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 12px 16px;
+    background: var(--bg-canvas);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .topbar-left, .topbar-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .brand {
+    background: none;
+    border: none;
+    font-size: 1.25rem;
+    font-weight: 700;
+    cursor: pointer;
+    letter-spacing: -0.02em;
+  }
+  .search-wrap {
+    flex: 1;
+  }
+  .search-wrap input {
+    width: 100%;
+    padding: 8px 14px;
+    border-radius: 9999px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    outline: none;
+  }
+  .search-wrap input:focus {
+    border-color: var(--accent);
+  }
+  .status-banner {
+    background: var(--accent-soft);
+    color: var(--accent);
+    padding: 6px 16px;
+    font-size: 0.85rem;
+    font-weight: 600;
+  }
+  .tabs {
+    display: flex;
+    gap: 6px;
+    padding: 10px 16px 0;
+    overflow-x: auto;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .tabs button {
+    background: none;
+    border: none;
+    padding: 8px 14px 10px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    border-bottom: 2px solid transparent;
+    cursor: pointer;
+    transition: color 160ms ease, border-color 160ms ease;
+  }
+  .tabs button.active {
+    color: var(--accent);
+    border-bottom-color: var(--accent);
+  }
+  .action-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 12px 16px;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .action-bar.compact-bar {
+    padding: 4px 0 12px;
+  }
+  .select-all-bar {
+    display: flex;
+    justify-content: flex-end;
+    padding: 4px 10px 6px;
+  }
+  .section-row-right {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .select-all-control {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 0.82rem;
+    color: var(--text-secondary);
+    cursor: pointer;
+    user-select: none;
+  }
+  :global(.action-pill:disabled) {
+    opacity: 0.45;
+    cursor: not-allowed;
+    pointer-events: none;
+  }
+  .bulk-buttons, .sort-controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .sort-controls select {
+    height: 34px;
+    padding: 0 34px 0 14px;
+    border-radius: 9999px;
+    border: 1px solid var(--border-subtle);
+    background-color: var(--bg-surface);
+    background-position: right 10px center;
+  }
+  .content {
+    padding: 8px 16px 24px;
+  }
+  .tile-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px;
+  }
+  @media (min-width: 700px) {
+    .tile-grid {
+      grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
+    }
+  }
+  .tile {
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+  }
+  .tile.centered {
+    text-align: center;
+    align-items: center;
+  }
+  .art {
+    position: relative;
+    background: var(--bg-surface-alt);
+    border: 1px solid var(--border-subtle);
+    overflow: visible;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 0;
+  }
+  .art img {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+    border-radius: inherit;
+  }
+  .art.circle .tile-menu-btn {
+    top: 4px;
+    right: 4px;
+  }
+  .art.square {
+    width: 100%;
+    aspect-ratio: 1;
+    border-radius: 14px;
+  }
+  .art.circle {
+    width: 100%;
+    aspect-ratio: 1;
+    border-radius: 9999px;
+  }
+  .art.thumb {
+    width: 50px;
+    height: 50px;
+    border-radius: 10px;
+    flex-shrink: 0;
+  }
+  .art.thumb.circle {
+    border-radius: 9999px;
+  }
+  .art.detail-art {
+    width: 150px;
+    height: 150px;
+    border-radius: 16px;
+    flex-shrink: 0;
+  }
+  .art-ph {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-secondary);
+  }
+  .tile-menu-btn {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    width: 30px;
+    height: 30px;
+    border-radius: 9999px;
+    border: none;
+    background: rgba(24, 21, 18, 0.58);
+    color: #fff;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+  .tile-title {
+    font-size: 1.15rem;
+    font-weight: 700;
+    margin-top: 4px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 100%;
+  }
+  .tile-sub {
+    font-size: 0.85rem;
+    font-weight: 300;
+    color: var(--text-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 100%;
+  }
+  .row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 8px 10px;
+    border-radius: 12px;
+    cursor: pointer;
+    transition: background-color 150ms ease;
+  }
+  .row:hover {
+    background: var(--bg-hover);
+  }
+  .row.playing {
+    background: var(--accent-soft);
+  }
+  .row-meta {
+    flex: 1;
+    min-width: 0;
+  }
+  .row-title {
+    font-size: 1.05rem;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .row-sub {
+    font-size: 0.82rem;
+    font-weight: 300;
+    color: var(--text-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .track-num {
+    width: 28px;
+    text-align: center;
+    color: var(--text-secondary);
+    font-weight: 600;
+  }
+  .dup-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 3px 6px;
+    border-radius: 9999px;
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .detail-header {
+    display: flex;
+    gap: 18px;
+    align-items: center;
+    margin-bottom: 18px;
+    flex-wrap: wrap;
+  }
+  .detail-info h1 {
+    margin: 0 0 4px;
+    font-size: 1.7rem;
+  }
+  .detail-sub {
+    margin: 0 0 12px;
+    color: var(--text-secondary);
+    font-weight: 300;
+  }
+  .disc-section.multi-disc + .disc-section.multi-disc {
+    margin-top: 24px;
+  }
+  .disc-header {
+    margin: 16px 0 8px;
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--border);
+    font-size: 0.9rem;
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+  .section-heading {
+    margin: 20px 0 8px;
+    font-size: 1rem;
+    color: var(--text-secondary);
+  }
+  .section-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .pill-btn {
+    padding: 6px 14px;
+    border-radius: 9999px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    cursor: pointer;
+    font-weight: 600;
+  }
+  .pill-btn.primary {
+    background: var(--accent);
+    color: var(--accent-fg);
+    border-color: transparent;
+  }
+  .pill-btn.full {
+    width: 100%;
+    box-sizing: border-box;
+  }
+  .player-bar {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 30;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+    align-items: center;
+    gap: 12px;
+    padding: 10px 16px;
+    background: var(--bg-surface);
+    border-top: 1px solid var(--border-subtle);
+    box-shadow: var(--shadow-soft);
+    cursor: pointer;
+    user-select: none;
+    touch-action: none;
+  }
+  .player-bar.seeking {
+    cursor: grabbing;
+  }
+  .player-progress-bg {
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    background: var(--accent-soft);
+    pointer-events: none;
+    z-index: 0;
+    transition: width 120ms linear;
+  }
+  .player-bar.seeking .player-progress-bg {
+    transition: none;
+  }
+  .player-info,
+  .player-controls,
+  .player-extra {
+    position: relative;
+    z-index: 1;
+  }
+  .player-info {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+  .player-title-row {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    min-width: 0;
+  }
+  .player-title {
+    font-size: 1rem;
+    font-weight: 700;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+  }
+  .player-timer {
+    font-size: 0.78rem;
+    font-weight: 500;
+    color: var(--text-secondary);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .player-controls {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+  }
+  .player-extra {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    justify-content: center;
+    gap: 5px;
+  }
+  .player-vol-wrap {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--text-secondary);
+  }
+  .player-vol {
+    width: 84px;
+    height: 4px;
+    margin: 0;
+    accent-color: var(--accent);
+    cursor: pointer;
+  }
+  .player-extra-btns {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  @media (max-width: 680px) {
+    .player-bar {
+      grid-template-columns: minmax(0, 1fr) auto;
+    }
+    .player-extra {
+      display: none;
+    }
+  }
+  .menu-anchor {
+    position: relative;
+  }
+  .popover {
+    position: absolute;
+    right: 0;
+    top: 46px;
+    min-width: 200px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: 14px;
+    box-shadow: var(--shadow-soft);
+    padding: 6px;
+    z-index: 40;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .popover.up {
+    top: auto;
+    bottom: 46px;
+  }
+  .popover.floating {
+    position: fixed;
+    right: auto;
+  }
+  .popover button {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    background: none;
+    border: none;
+    text-align: left;
+    padding: 8px 10px;
+    border-radius: 8px;
+    cursor: pointer;
+  }
+  .popover button:hover, .popover button.active {
+    background: var(--bg-hover);
+  }
+  .popover hr {
+    border: none;
+    border-top: 1px solid var(--border-subtle);
+    margin: 4px 0;
+  }
+  .popover-label {
+    font-size: 0.75rem;
+    color: var(--text-secondary);
+    padding: 4px 10px;
+  }
+  .theme-row {
+    display: flex;
+    gap: 4px;
+    padding: 2px 6px;
+  }
+  .theme-row button {
+    flex: 1;
+    text-align: center;
+    text-transform: capitalize;
+    font-size: 0.8rem;
+  }
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(24, 21, 18, 0.45);
+    z-index: 50;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+  }
+  .modal, .drawer {
+    width: 100%;
+    max-width: 420px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: 18px;
+    padding: 16px 18px 18px;
+    box-shadow: var(--shadow-soft);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    max-height: 80vh;
+    overflow-y: auto;
+    box-sizing: border-box;
+  }
+  .modal-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 2px;
+  }
+  .modal-header h3 {
+    margin: 0;
+    font-size: 1.05rem;
+    font-weight: 700;
+  }
+  .playlist-picker-list,
+  .modal-form {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    width: 100%;
+  }
+  .modal-sep {
+    border: none;
+    border-top: 1px solid var(--border-subtle);
+    margin: 2px 0;
+    width: 100%;
+  }
+  .modal input, .modal select {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 9px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--border-subtle);
+    background-color: var(--bg-canvas);
+  }
+  .modal select {
+    padding-right: 34px;
+    background-position: right 10px center;
+  }
+  .modal-row {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+  .modal-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 6px;
+  }
+  .art-preview-box {
+    position: relative;
+    width: 180px;
+    height: 180px;
+    margin: 0 auto 4px;
+    border-radius: 14px;
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    flex-shrink: 0;
+  }
+  .art-preview-box.circle {
+    border-radius: 9999px;
+  }
+  .art-preview-box img {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+  .art-option {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .art-plugin-row {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+  }
+  .art-plugin-row select {
+    flex: 1;
+    min-width: 0;
+  }
+  .modal-error {
+    font-size: 0.8rem;
+    color: #dc2626;
+    text-align: center;
+  }
+  .plugin-inputs-section {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .plugin-section-title {
+    font-size: 0.78rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-secondary);
+  }
+  .plugin-group {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 12px;
+    border-radius: 12px;
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-subtle);
+  }
+  .plugin-group-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 0.85rem;
+    font-weight: 600;
+  }
+  .plugin-link {
+    font-size: 0.75rem;
+    font-weight: 500;
+    color: var(--accent);
+    text-decoration: none;
+  }
+  .plugin-link:hover {
+    text-decoration: underline;
+  }
+  .plugin-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .plugin-field-label {
+    font-size: 0.78rem;
+    color: var(--text-secondary);
+  }
+  .plugin-field-hint {
+    font-size: 0.72rem;
+    color: var(--text-secondary);
+    opacity: 0.85;
+  }
+  .enriched-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin: 0 0 18px;
+    padding: 12px 14px;
+    border-radius: 14px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+  }
+  .enriched-sub {
+    font-size: 0.85rem;
+    color: var(--text-secondary);
+  }
+  .genre-chips,
+  .permalink-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .genre-chip {
+    font-size: 0.75rem;
+    padding: 3px 10px;
+    border-radius: 9999px;
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+  }
+  .enriched-text {
+    margin: 0;
+    font-size: 0.88rem;
+    line-height: 1.5;
+    color: var(--text-primary);
+    white-space: pre-line;
+  }
+  .permalink-chip {
+    font-size: 0.75rem;
+    font-weight: 600;
+    text-transform: capitalize;
+    padding: 3px 10px;
+    border-radius: 9999px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    text-decoration: none;
+  }
+  .permalink-chip:hover {
+    text-decoration: underline;
+  }
+  .dup-card {
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: 14px;
+    padding: 14px;
+    margin-bottom: 12px;
+  }
+  .dup-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 10px;
+    flex-wrap: wrap;
+  }
+  .dup-member {
+    display: flex;
+    gap: 10px;
+    align-items: center;
+    padding: 6px 0;
+  }
+  .vol-wrap {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .toast {
+    position: fixed;
+    bottom: 84px;
+    left: 50%;
+    transform: translateX(-50%);
+    background: var(--text-primary);
+    color: var(--bg-canvas);
+    padding: 8px 16px;
+    border-radius: 9999px;
+    font-size: 0.85rem;
+    font-weight: 600;
+    z-index: 60;
+    box-shadow: var(--shadow-soft);
+  }
+  .breadcrumbs {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px;
+    padding: 4px 6px 10px;
+    font-size: 0.9rem;
+    color: var(--text-secondary);
+  }
+  .crumb-btn {
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    padding: 3px 6px;
+    border-radius: 6px;
+    cursor: pointer;
+    font: inherit;
+  }
+  .crumb-btn:hover {
+    color: var(--text-primary);
+    background: var(--bg-hover);
+  }
+  .crumb-current {
+    color: var(--text-primary);
+    font-weight: 600;
+    padding: 3px 6px;
+  }
+  .crumb-sep {
+    display: inline-flex;
+    align-items: center;
+    opacity: 0.55;
+  }
+  .dir-row {
+    border-bottom: 1px solid var(--border-subtle);
+    border-radius: 10px;
+  }
+  .dir-icon-wrap {
+    width: 50px;
+    height: 50px;
+    border-radius: 10px;
+    background: var(--bg-surface-alt);
+    border: 1px solid var(--border-subtle);
+    color: var(--accent);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .dir-chevron {
+    width: 32px;
+    height: 32px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-secondary);
+    opacity: 0.7;
+    flex-shrink: 0;
+  }
+  .empty-state {
+    padding: 32px 16px;
+    text-align: center;
+    color: var(--text-secondary);
+    font-size: 0.95rem;
+  }
+</style>

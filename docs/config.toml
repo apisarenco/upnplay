@@ -1,0 +1,17 @@
+base_url = "https://upnplay.local"
+title = "UPnPlay Documentation"
+description = "Rust-based, music-focused UPnP/DLNA server and web streaming application"
+compile_sass = false
+build_search_index = true
+generate_feeds = false
+
+[markdown]
+smart_punctuation = false
+
+[markdown.highlighting]
+style = "inline"
+theme = "gruvbox-dark-medium"
+
+[extra]
+repo_name = "UPnPlay"
+version = "0.1.0"

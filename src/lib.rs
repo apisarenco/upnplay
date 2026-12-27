@@ -1,0 +1,11 @@
+pub mod api;
+pub mod art;
+pub mod auth;
+pub mod config;
+pub mod db;
+pub mod dedup;
+pub mod jobs;
+pub mod plugins;
+pub mod scanner;
+pub mod signals;
+pub mod upnp;

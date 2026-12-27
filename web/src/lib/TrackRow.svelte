@@ -1,0 +1,229 @@
+<script lang="ts">
+  import { artUrl, formatTech, type TrackDto } from './api';
+  import Icon from './Icon.svelte';
+
+  let {
+    track,
+    isPlayingTrack = false,
+    isPlaying = false,
+    compact = false,
+    trackNumber = null,
+    subLine = null,
+    showTech = true,
+    showFavorite = true,
+    selected = false,
+    onPlay,
+    onToggleFavorite,
+    onToggleSelect = null,
+    onOpenMenu,
+    onRemove = null,
+  }: {
+    track: TrackDto;
+    isPlayingTrack?: boolean;
+    isPlaying?: boolean;
+    compact?: boolean;
+    trackNumber?: number | null;
+    subLine?: string | null;
+    showTech?: boolean;
+    showFavorite?: boolean;
+    selected?: boolean;
+    onPlay: () => void;
+    onToggleFavorite: (e: MouseEvent) => void;
+    onToggleSelect?: (() => void) | null;
+    onOpenMenu: (e: MouseEvent) => void;
+    onRemove?: ((e: MouseEvent) => void) | null;
+  } = $props();
+</script>
+
+<div class="row" class:compact class:playing={isPlayingTrack} class:selected onclick={onPlay}>
+  {#if trackNumber !== null}
+    <div class="track-num tabular">{trackNumber}</div>
+  {:else}
+    <div class="art thumb">
+      {#if track.art_id}
+        <img src={artUrl(track.art_id)} alt="" loading="lazy" />
+      {:else}
+        <div class="art-ph"><Icon name="music" size={20} /></div>
+      {/if}
+    </div>
+  {/if}
+
+  <div class="row-meta">
+    <div class="row-title">
+      <span class="playing-title-wrap">
+        {#if isPlayingTrack && isPlaying}
+          <span class="eq-bars-bg">
+            {#each [1, 2, 3, 4, 5, 6] as _}<span class="eq-bar"></span>{/each}
+          </span>
+        {/if}
+        <span class="title-text">{track.title}</span>
+      </span>
+      {#if track.has_duplicates}
+        <span class="dup-badge" title="Duplicate detected"><Icon name="copy" size={12} /></span>
+      {/if}
+    </div>
+    {#if subLine}
+      <div class="row-sub">{subLine}</div>
+    {/if}
+    {#if showTech}
+      <div class="row-sub tabular">{formatTech(track)}</div>
+    {/if}
+  </div>
+
+  <div class="row-actions">
+    {#if showFavorite}
+      <button
+        class="circle-btn sm fav-btn"
+        class:favorited={track.is_favorite}
+        aria-label={track.is_favorite ? 'Remove from favorites' : 'Add to favorites'}
+        title={track.is_favorite ? 'Remove from favorites' : 'Add to favorites'}
+        onclick={(e) => {
+          e.stopPropagation();
+          onToggleFavorite(e);
+        }}
+      >
+        <Icon name="heart" size={15} filled={track.is_favorite} />
+      </button>
+    {/if}
+    {#if onToggleSelect}
+      <input
+        type="checkbox"
+        class="track-select-cb"
+        checked={selected}
+        aria-label={`Select ${track.title}`}
+        title={selected ? 'Deselect track' : 'Select track'}
+        onclick={(e) => e.stopPropagation()}
+        onchange={() => onToggleSelect?.()}
+      />
+    {/if}
+    <button
+      class="circle-btn sm"
+      aria-label="Track options"
+      title="More options"
+      onclick={onOpenMenu}
+    >
+      <Icon name="more" size={16} />
+    </button>
+    {#if onRemove}
+      <button
+        class="circle-btn sm"
+        aria-label="Remove from playlist"
+        title="Remove from playlist"
+        onclick={(e) => {
+          e.stopPropagation();
+          onRemove(e);
+        }}
+      >
+        <Icon name="close" size={15} />
+      </button>
+    {/if}
+  </div>
+</div>
+
+<style>
+  .row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 8px 10px;
+    border-radius: 12px;
+    cursor: pointer;
+    transition: background-color 150ms ease;
+  }
+  .row:hover {
+    background: var(--bg-hover);
+  }
+  .row.playing {
+    background: var(--accent-soft);
+  }
+  .row.selected:not(.playing) {
+    background: var(--bg-hover);
+  }
+  .art {
+    position: relative;
+    background: var(--bg-surface-alt);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .art.thumb {
+    width: 50px;
+    height: 50px;
+    border-radius: 10px;
+    flex-shrink: 0;
+  }
+  .art img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+    border-radius: inherit;
+  }
+  .art-ph {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-secondary);
+  }
+  .track-num {
+    width: 28px;
+    text-align: center;
+    color: var(--text-secondary);
+    font-weight: 600;
+    flex-shrink: 0;
+  }
+  .row-meta {
+    flex: 1;
+    min-width: 0;
+  }
+  .row-title {
+    font-size: 1.05rem;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .title-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .row-sub {
+    font-size: 0.82rem;
+    font-weight: 300;
+    color: var(--text-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .dup-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 3px 6px;
+    border-radius: 9999px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    flex-shrink: 0;
+  }
+  .row-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .fav-btn {
+    border-color: transparent;
+    background: transparent;
+    color: var(--text-secondary);
+  }
+  .fav-btn:hover {
+    background: var(--bg-hover);
+    border-color: transparent;
+    color: #dc2626;
+  }
+  .fav-btn.favorited {
+    color: #dc2626;
+  }
+</style>

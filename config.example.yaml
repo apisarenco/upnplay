@@ -1,0 +1,111 @@
+server:
+  listen_ip: "0.0.0.0"
+  http_port: 8080
+  ssdp_interface: "eth0"
+  friendly_name: "UPnPlay"
+  # icon_path: "./icon.png" # Optional server icon (PNG/JPEG/WebP) displayed in UPnP clients like WiiM
+  # udn: "uuid:..." # Auto-generated and persisted in SQLite if omitted
+
+paths:
+  db_path: "./data/upnplay.sqlite"
+  art_cache_dir: "./data/art-cache"
+  trash_dir: "./data/trash"
+  plugins_dir: "./data/plugins"
+  media_folders:
+    - id: "main"
+      path: "./media"
+
+# Granular feature toggles. Setting all optional flags to false yields a
+# barebones Artist -> Album -> Track browser and local audio player.
+features:
+  upnp_media_server: true
+  upnp_control_point: true
+  playlists: true
+  favorites: true
+  search: true
+  stream_counts: true
+  transcoding: false
+  deduplication: true
+  plugins: true
+  inotify: true
+  admin_ui: true
+  tag_writeback: true
+
+ui:
+  default_theme: "system" # system | light | dark
+  default_view: "tiles"   # tiles | rows
+  tabs:
+    - "albums"
+    - "artists"
+    - "tracks"
+    - "files"
+    - "playlists"
+    - "favorites"
+
+# Multi-user configuration.
+# Roles: "admin" (can edit media/art, rescan, manage duplicates) or "user".
+# Each user can optionally restrict browsing with include_paths / exclude_paths
+# (relative path under a media folder, "<folder_id>:<rel_path>", or full path).
+users:
+  - username: "admin"
+    # Accepts EITHER a standard PHC Argon2 salt+hash (auto-detected by "$argon2" prefix;
+    # generate one with `upnplay --hash-password`) OR a cleartext password
+    # (constant-time verified; logs a startup warning recommending Argon2).
+    password: "changeme"
+    role: "admin"
+    include_paths: []
+    exclude_paths: []
+  # - username: "partner"
+  #   password: "changeme"
+  #   role: "user"
+  #   include_paths:
+  #     - "partner"
+  #   exclude_paths: []
+  #   # Optional per-user tabs (defaults to ui.tabs if omitted)
+  #   tabs:
+  #     - "artists"
+  #     - "tracks"
+  #     - "playlists"
+  #     - "favorites"
+
+# Anonymous user profile (applies to logged-out web visitors AND UPnP/DLNA clients).
+anonymous:
+  include_paths: []
+  exclude_paths: []
+  # tabs: ["albums", "artists", "tracks", "files", "playlists", "favorites"]
+
+scanning:
+  daily_scan_cron: "0 0 3 * * *" # sec min hour dom month dow
+  inotify_debounce_ms: 1500
+  plugin_timeout_secs: 30
+  plugin_max_concurrency: 4
+  job_concurrency: 4
+  plugin_auto_mode: "full" # full_override | full | exact (default for plugins without auto_mode)
+
+deduplication:
+  duration_tolerance_secs: 2
+  title_similarity_threshold: 0.85
+  quality_tiers:
+    - "lossless_compressed_cd"
+    - "lossless_compressed_hires"
+    - "lossless_uncompressed"
+    - "lossy"
+
+# Per-plugin configuration (keyed by plugin `name` reported by `--json --info`).
+# Each plugin receives ONLY its own block via `plugin_config` on stdin.
+plugins:
+  discogs:
+    enabled: true
+    # Auto enrichment mode:
+    #   full_override — query even when art exists from tags/files (never overwrites admin overrides)
+    #   full          — query only when art or metadata is missing; keeps local tag/folder art
+    #   exact         — query only entries with an explicit platform ID saved for this plugin
+    auto_mode: "full"
+    # Free Personal Access Token from https://www.discogs.com/settings/developers
+    token: ""
+  # musicbrainz:
+  #   enabled: true
+  #   contact: "https://github.com/apisarenco/upnplay"
+  # fanarttv:
+  #   enabled: true
+  #   api_key: ""

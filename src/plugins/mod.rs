@@ -1,0 +1,1097 @@
+use crate::art::store_art_asset;
+use crate::config::{AppConfig, PluginAutoMode};
+use crate::db::Database;
+use crate::scanner::hash::xxhash64_bytes;
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
+use tokio::sync::Semaphore;
+use tracing::{debug, info, warn};
+
+pub const BUNDLED_PLUGINS_DIR: &str = "/usr/local/share/upnplay/plugins";
+const MAX_REMOTE_ART_BYTES: usize = 15 * 1024 * 1024;
+
+fn default_field_kind() -> String {
+    "text".to_string()
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct PluginInputField {
+    pub key: String,
+    pub label: String,
+    #[serde(default = "default_field_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub placeholder: Option<String>,
+    #[serde(default)]
+    pub help: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct PluginInfo {
+    pub name: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub version: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub provides: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    pub inputs: HashMap<String, Vec<PluginInputField>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LoadedPlugin {
+    pub path: PathBuf,
+    pub info: PluginInfo,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct PluginEntityMetadata {
+    pub bio: Option<String>,
+    pub description: Option<String>,
+    pub country: Option<String>,
+    pub active_years: Option<String>,
+    pub label: Option<String>,
+    pub release_date: Option<String>,
+    #[serde(default)]
+    pub genres: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct PluginQueryResponse {
+    pub matched: Option<bool>,
+    pub cacheable: Option<bool>,
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub year: Option<i32>,
+    pub art_path: Option<String>,
+    pub art_url: Option<String>,
+    pub art_mime: Option<String>,
+    pub permalink: Option<String>,
+    #[serde(default)]
+    pub resolved_inputs: serde_json::Value,
+    #[serde(default)]
+    pub metadata: Option<PluginEntityMetadata>,
+}
+
+/// Discovers executable plugins in a single directory by invoking `--json --info`.
+pub async fn discover_plugins(plugins_dir: &Path, timeout_secs: u64) -> Vec<LoadedPlugin> {
+    let mut loaded = Vec::new();
+    let Ok(entries) = std::fs::read_dir(plugins_dir) else {
+        return loaded;
+    };
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() || !is_executable(&path) {
+            continue;
+        }
+        match query_plugin_info(&path, timeout_secs).await {
+            Ok(info) => {
+                info!(
+                    plugin = %info.name,
+                    version = %info.version,
+                    capabilities = ?info.capabilities,
+                    "discovered scanner plugin"
+                );
+                loaded.push(LoadedPlugin { path, info });
+            }
+            Err(e) => {
+                warn!(path = %path.display(), error = %e, "skipping invalid plugin");
+            }
+        }
+    }
+    loaded.sort_by(|a, b| a.info.name.cmp(&b.info.name));
+    loaded
+}
+
+/// Discovers bundled plugins (`/usr/local/share/upnplay/plugins`) plus user plugins in
+/// `cfg.paths.plugins_dir`. User plugins override bundled ones with the same `name`.
+/// Plugins with `plugins.<name>.enabled: false` in `config.yaml` are excluded.
+pub async fn discover_all_plugins(cfg: &AppConfig) -> Vec<LoadedPlugin> {
+    let timeout = cfg.scanning.plugin_timeout_secs;
+    let mut by_name: HashMap<String, LoadedPlugin> = HashMap::new();
+
+    let bundled = Path::new(BUNDLED_PLUGINS_DIR);
+    if bundled.is_dir() && bundled != cfg.paths.plugins_dir.as_path() {
+        for p in discover_plugins(bundled, timeout).await {
+            by_name.insert(p.info.name.clone(), p);
+        }
+    }
+
+    for p in discover_plugins(&cfg.paths.plugins_dir, timeout).await {
+        by_name.insert(p.info.name.clone(), p);
+    }
+
+    let mut plugins: Vec<LoadedPlugin> = by_name
+        .into_values()
+        .filter(|p| cfg.is_plugin_enabled(&p.info.name))
+        .collect();
+    plugins.sort_by(|a, b| a.info.name.cmp(&b.info.name));
+    plugins
+}
+
+#[cfg(unix)]
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|m| m.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable(path: &Path) -> bool {
+    path.is_file()
+}
+
+pub async fn query_plugin_info(path: &Path, timeout_secs: u64) -> Result<PluginInfo> {
+    let fut = Command::new(path)
+        .args(["--json", "--info"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output();
+
+    let output = tokio::time::timeout(Duration::from_secs(timeout_secs), fut)
+        .await
+        .context("plugin --info timed out")??;
+
+    if !output.status.success() {
+        anyhow::bail!(
+            "plugin --info exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let info: PluginInfo =
+        serde_json::from_slice(&output.stdout).context("invalid JSON from plugin --info")?;
+    Ok(info)
+}
+
+/// Executes `<plugin> --json --query`, passing JSON via `stdin` and reading JSON from `stdout`.
+pub async fn run_plugin_query(
+    path: &Path,
+    payload: &serde_json::Value,
+    timeout_secs: u64,
+) -> Result<PluginQueryResponse> {
+    let input_bytes = serde_json::to_vec(payload)?;
+    let mut child = Command::new(path)
+        .args(["--json", "--query"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("failed to spawn plugin {}", path.display()))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(&input_bytes).await?;
+        drop(stdin);
+    }
+
+    let output = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output())
+        .await
+        .context("plugin --query timed out")??;
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !stderr.trim().is_empty() {
+        warn!(plugin = %path.display(), stderr = %stderr.trim(), "plugin stderr");
+    }
+
+    if !output.status.success() {
+        anyhow::bail!("plugin --query failed ({}): {}", output.status, stderr.trim());
+    }
+
+    let parsed: PluginQueryResponse =
+        serde_json::from_slice(&output.stdout).context("invalid JSON from plugin --query")?;
+    Ok(parsed)
+}
+
+/// Runs metadata enrichment across all discovered plugins for entities that have missing
+/// information (art or metadata) obtainable from plugins. Unchanged entities already
+/// queried by a plugin are served from `plugin_cache` without making external calls.
+pub async fn run_enrichment_pass(db: &Database, cfg: &AppConfig) -> Result<usize> {
+    if !cfg.features.plugins {
+        return Ok(0);
+    }
+    let plugins = discover_all_plugins(cfg).await;
+    if plugins.is_empty() {
+        return Ok(0);
+    }
+
+    let album_ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM albums")
+        .fetch_all(&db.read)
+        .await?;
+    let track_ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT t.id FROM tracks t JOIN media_files mf ON mf.id = t.media_file_id
+         WHERE mf.missing = 0 AND mf.is_placeholder = 0",
+    )
+    .fetch_all(&db.read)
+    .await?;
+    let artist_ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM artists")
+        .fetch_all(&db.read)
+        .await?;
+
+    info!(
+        plugins = plugins.len(),
+        albums = album_ids.len(),
+        artists = artist_ids.len(),
+        "running automatic plugin enrichment pass"
+    );
+
+    run_enrichment_inner(db, cfg, &plugins, &album_ids, &track_ids, &artist_ids, false).await
+}
+
+/// Runs targeted plugin enrichment for a specific set of albums, tracks, and artists
+/// (clearing their `plugin_cache` entries first so plugins are freshly triggered).
+pub async fn run_enrichment_for_entities(
+    db: &Database,
+    cfg: &AppConfig,
+    album_ids: &[i64],
+    track_ids: &[i64],
+    artist_ids: &[i64],
+) -> Result<usize> {
+    if !cfg.features.plugins {
+        return Ok(0);
+    }
+    let plugins = discover_all_plugins(cfg).await;
+    if plugins.is_empty() {
+        return Ok(0);
+    }
+
+    run_enrichment_inner(db, cfg, &plugins, album_ids, track_ids, artist_ids, true).await
+}
+
+/// Queries a single named plugin for one entity (`album`, `artist`, or `track`)
+/// WITHOUT mutating `albums`/`artists`/`plugin_cache` — used for live preview in Modify Art.
+pub async fn query_single_plugin_for_entity(
+    db: &Database,
+    cfg: &AppConfig,
+    plugin_name: &str,
+    scope: &str,
+    entity_id: i64,
+) -> Result<Option<PluginQueryResponse>> {
+    if !cfg.features.plugins {
+        return Ok(None);
+    }
+    let plugins = discover_all_plugins(cfg).await;
+    let Some(plugin) = plugins.into_iter().find(|p| p.info.name == plugin_name) else {
+        return Ok(None);
+    };
+
+    let mut payload = match scope {
+        "album" => {
+            let row: Option<(String, Option<i32>, Option<String>)> = sqlx::query_as(
+                "SELECT COALESCE(al.override_title, al.cached_title),
+                        COALESCE(al.override_year, al.cached_year),
+                        COALESCE(ar.override_name, ar.cached_name)
+                 FROM albums al LEFT JOIN artists ar ON ar.id = al.album_artist_id
+                 WHERE al.id = ?",
+            )
+            .bind(entity_id)
+            .fetch_optional(&db.read)
+            .await?;
+            let Some((title, year, artist_name)) = row else {
+                return Ok(None);
+            };
+            let tracklist: Vec<(Option<i32>, String, i64)> = sqlx::query_as(
+                "SELECT COALESCE(t.override_track_number, t.cached_track_number),
+                        COALESCE(t.override_title, t.cached_title),
+                        mf.duration_ms
+                 FROM tracks t JOIN media_files mf ON mf.id = t.media_file_id
+                 WHERE t.album_id = ? AND mf.missing = 0
+                 ORDER BY COALESCE(t.override_disc_number, t.cached_disc_number, 1),
+                          COALESCE(t.override_track_number, t.cached_track_number, 9999)",
+            )
+            .bind(entity_id)
+            .fetch_all(&db.read)
+            .await?;
+            serde_json::json!({
+                "scope": "album",
+                "album_id": entity_id,
+                "title": title,
+                "artist": artist_name,
+                "year": year,
+                "track_count": tracklist.len(),
+                "tracks": tracklist.iter().map(|(n, t, d)| serde_json::json!({
+                    "track_number": n, "title": t, "duration_ms": d
+                })).collect::<Vec<_>>()
+            })
+        }
+        "artist" => {
+            let row: Option<(String,)> = sqlx::query_as(
+                "SELECT COALESCE(override_name, cached_name) FROM artists WHERE id = ?",
+            )
+            .bind(entity_id)
+            .fetch_optional(&db.read)
+            .await?;
+            let Some((name,)) = row else {
+                return Ok(None);
+            };
+            serde_json::json!({
+                "scope": "artist",
+                "artist_id": entity_id,
+                "name": name,
+            })
+        }
+        "track" => {
+            let row: Option<(String, String, String, String, i64)> = sqlx::query_as(
+                "SELECT COALESCE(t.override_title, t.cached_title),
+                        COALESCE(t.override_artist, t.cached_artist),
+                        COALESCE(t.override_album, t.cached_album),
+                        mf.relative_path, mf.duration_ms
+                 FROM tracks t JOIN media_files mf ON mf.id = t.media_file_id
+                 WHERE t.id = ? AND mf.missing = 0",
+            )
+            .bind(entity_id)
+            .fetch_optional(&db.read)
+            .await?;
+            let Some((title, artist, album, rel_path, duration_ms)) = row else {
+                return Ok(None);
+            };
+            serde_json::json!({
+                "scope": "track",
+                "track_id": entity_id,
+                "title": title,
+                "artist": artist,
+                "album": album,
+                "relative_path": rel_path,
+                "duration_ms": duration_ms,
+            })
+        }
+        _ => return Ok(None),
+    };
+
+    let plugin_input = load_plugin_input(db, scope, entity_id, &plugin.info.name).await;
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("plugin_input".to_string(), plugin_input);
+        obj.insert(
+            "plugin_config".to_string(),
+            cfg.plugin_config(&plugin.info.name),
+        );
+    }
+
+    let resp = run_plugin_query(&plugin.path, &payload, cfg.scanning.plugin_timeout_secs).await?;
+    Ok(Some(resp))
+}
+
+async fn run_enrichment_inner(
+    db: &Database,
+    cfg: &AppConfig,
+    plugins: &[LoadedPlugin],
+    album_ids: &[i64],
+    track_ids: &[i64],
+    artist_ids: &[i64],
+    clear_cache: bool,
+) -> Result<usize> {
+    let sem = Arc::new(Semaphore::new(cfg.scanning.plugin_max_concurrency.max(1)));
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .user_agent("UPnPlay/0.1.0")
+        .build()?;
+    let mut enriched = 0usize;
+
+    // 1. Albums first (release-level disambiguation with full tracklist)
+    let album_plugins: Vec<_> = plugins
+        .iter()
+        .filter(|p| p.info.capabilities.iter().any(|c| c == "album"))
+        .cloned()
+        .collect();
+    if !album_plugins.is_empty() {
+        for &album_id in album_ids {
+            if clear_cache {
+                let _ = sqlx::query(
+                    "DELETE FROM plugin_cache WHERE entity_type = 'album' AND entity_id = ?",
+                )
+                .bind(album_id)
+                .execute(&db.write)
+                .await;
+            }
+            let row: Option<(String, Option<i32>, Option<String>)> = sqlx::query_as(
+                "SELECT COALESCE(al.override_title, al.cached_title),
+                        COALESCE(al.override_year, al.cached_year),
+                        COALESCE(ar.override_name, ar.cached_name)
+                 FROM albums al LEFT JOIN artists ar ON ar.id = al.album_artist_id
+                 WHERE al.id = ?",
+            )
+            .bind(album_id)
+            .fetch_optional(&db.read)
+            .await?;
+
+            let Some((title, year, artist_name)) = row else {
+                continue;
+            };
+
+            let tracklist: Vec<(Option<i32>, String, i64)> = sqlx::query_as(
+                "SELECT COALESCE(t.override_track_number, t.cached_track_number),
+                        COALESCE(t.override_title, t.cached_title),
+                        mf.duration_ms
+                 FROM tracks t JOIN media_files mf ON mf.id = t.media_file_id
+                 WHERE t.album_id = ? AND mf.missing = 0
+                 ORDER BY COALESCE(t.override_disc_number, t.cached_disc_number, 1),
+                          COALESCE(t.override_track_number, t.cached_track_number, 9999)",
+            )
+            .bind(album_id)
+            .fetch_all(&db.read)
+            .await?;
+
+            let base_payload = serde_json::json!({
+                "scope": "album",
+                "album_id": album_id,
+                "title": title,
+                "artist": artist_name,
+                "year": year,
+                "track_count": tracklist.len(),
+                "tracks": tracklist.iter().map(|(n, t, d)| serde_json::json!({
+                    "track_number": n, "title": t, "duration_ms": d
+                })).collect::<Vec<_>>()
+            });
+
+            for plugin in &album_plugins {
+                if !clear_cache
+                    && !should_auto_run_plugin(db, cfg, plugin, "album", album_id).await
+                {
+                    continue;
+                }
+                let _permit = sem.clone().acquire_owned().await?;
+                match query_with_cache(db, cfg, plugin, "album", album_id, &base_payload).await {
+                    Ok(Some(resp)) => {
+                        if apply_plugin_response(db, cfg, &http, plugin, "album", album_id, &resp)
+                            .await
+                            .is_ok()
+                        {
+                            enriched += 1;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        warn!(plugin = %plugin.info.name, album_id, error = %e, "album plugin query failed");
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Tracks second
+    let track_plugins: Vec<_> = plugins
+        .iter()
+        .filter(|p| p.info.capabilities.iter().any(|c| c == "track" || c == "file"))
+        .cloned()
+        .collect();
+    if !track_plugins.is_empty() {
+        for &track_id in track_ids {
+            if clear_cache {
+                let _ = sqlx::query(
+                    "DELETE FROM plugin_cache WHERE entity_type = 'track' AND entity_id = ?",
+                )
+                .bind(track_id)
+                .execute(&db.write)
+                .await;
+            }
+            let row: Option<(String, String, String, String, i64)> = sqlx::query_as(
+                "SELECT COALESCE(t.override_title, t.cached_title),
+                        COALESCE(t.override_artist, t.cached_artist),
+                        COALESCE(t.override_album, t.cached_album),
+                        mf.relative_path, mf.duration_ms
+                 FROM tracks t JOIN media_files mf ON mf.id = t.media_file_id
+                 WHERE t.id = ? AND mf.missing = 0 AND mf.is_placeholder = 0",
+            )
+            .bind(track_id)
+            .fetch_optional(&db.read)
+            .await?;
+
+            let Some((title, artist, album, rel_path, duration_ms)) = row else {
+                continue;
+            };
+
+            let base_payload = serde_json::json!({
+                "scope": "track",
+                "track_id": track_id,
+                "title": title,
+                "artist": artist,
+                "album": album,
+                "relative_path": rel_path,
+                "duration_ms": duration_ms,
+            });
+
+            for plugin in &track_plugins {
+                if !clear_cache
+                    && !should_auto_run_plugin(db, cfg, plugin, "track", track_id).await
+                {
+                    continue;
+                }
+                let _permit = sem.clone().acquire_owned().await?;
+                match query_with_cache(db, cfg, plugin, "track", track_id, &base_payload).await {
+                    Ok(Some(resp)) => {
+                        if apply_plugin_response(db, cfg, &http, plugin, "track", track_id, &resp)
+                            .await
+                            .is_ok()
+                        {
+                            enriched += 1;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        warn!(plugin = %plugin.info.name, track_id, error = %e, "track plugin query failed");
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Artists
+    let artist_plugins: Vec<_> = plugins
+        .iter()
+        .filter(|p| p.info.capabilities.iter().any(|c| c == "artist"))
+        .cloned()
+        .collect();
+    if !artist_plugins.is_empty() {
+        for &artist_id in artist_ids {
+            if clear_cache {
+                let _ = sqlx::query(
+                    "DELETE FROM plugin_cache WHERE entity_type = 'artist' AND entity_id = ?",
+                )
+                .bind(artist_id)
+                .execute(&db.write)
+                .await;
+            }
+            let row: Option<(String,)> = sqlx::query_as(
+                "SELECT COALESCE(override_name, cached_name) FROM artists WHERE id = ?",
+            )
+            .bind(artist_id)
+            .fetch_optional(&db.read)
+            .await?;
+
+            let Some((name,)) = row else {
+                continue;
+            };
+
+            let base_payload = serde_json::json!({
+                "scope": "artist",
+                "artist_id": artist_id,
+                "name": name,
+            });
+
+            for plugin in &artist_plugins {
+                if !clear_cache
+                    && !should_auto_run_plugin(db, cfg, plugin, "artist", artist_id).await
+                {
+                    continue;
+                }
+                let _permit = sem.clone().acquire_owned().await?;
+                match query_with_cache(db, cfg, plugin, "artist", artist_id, &base_payload).await {
+                    Ok(Some(resp)) => {
+                        if apply_plugin_response(db, cfg, &http, plugin, "artist", artist_id, &resp)
+                            .await
+                            .is_ok()
+                        {
+                            enriched += 1;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        warn!(plugin = %plugin.info.name, artist_id, error = %e, "artist plugin query failed");
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(enriched)
+}
+
+async fn load_plugin_input(
+    db: &Database,
+    scope: &str,
+    entity_id: i64,
+    plugin_name: &str,
+) -> serde_json::Value {
+    let raw: Option<String> = sqlx::query_scalar(
+        "SELECT input_json FROM entity_plugin_data
+         WHERE entity_type = ? AND entity_id = ? AND plugin_name = ?",
+    )
+    .bind(scope)
+    .bind(entity_id)
+    .bind(plugin_name)
+    .fetch_optional(&db.read)
+    .await
+    .ok()
+    .flatten();
+
+    raw.and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| serde_json::json!({}))
+}
+
+async fn query_with_cache(
+    db: &Database,
+    cfg: &AppConfig,
+    plugin: &LoadedPlugin,
+    scope: &str,
+    entity_id: i64,
+    base_payload: &serde_json::Value,
+) -> Result<Option<PluginQueryResponse>> {
+    // Load ONLY this plugin's semistructured input_json from SQLite.
+    let plugin_input = load_plugin_input(db, scope, entity_id, &plugin.info.name).await;
+
+    let mut cache_payload = base_payload.clone();
+    if let Some(obj) = cache_payload.as_object_mut() {
+        obj.insert("plugin_input".to_string(), plugin_input);
+    }
+
+    let input_bytes = serde_json::to_vec(&cache_payload)?;
+    let input_hash = xxhash64_bytes(&input_bytes);
+
+    let cached: Option<(String, String)> = sqlx::query_as(
+        "SELECT plugin_version, input_hash FROM plugin_cache
+         WHERE entity_type = ? AND entity_id = ? AND plugin_name = ?",
+    )
+    .bind(scope)
+    .bind(entity_id)
+    .bind(&plugin.info.name)
+    .fetch_optional(&db.read)
+    .await?;
+
+    if let Some((ver, hash)) = cached
+        && ver == plugin.info.version
+        && hash == input_hash
+    {
+        debug!(plugin = %plugin.info.name, scope, entity_id, "plugin cache hit");
+        return Ok(None);
+    }
+
+    // Attach ONLY this plugin's config block (e.g. API keys) right before execution.
+    // Never hashed into plugin_cache or persisted to SQLite.
+    let mut exec_payload = cache_payload;
+    if let Some(obj) = exec_payload.as_object_mut() {
+        obj.insert(
+            "plugin_config".to_string(),
+            cfg.plugin_config(&plugin.info.name),
+        );
+    }
+
+    let resp = run_plugin_query(&plugin.path, &exec_payload, cfg.scanning.plugin_timeout_secs).await?;
+
+    if resp.cacheable.unwrap_or(true) {
+        let resp_json = serde_json::to_string(&resp)?;
+        sqlx::query(
+            "INSERT INTO plugin_cache (entity_type, entity_id, plugin_name, plugin_version, input_hash, result_json)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT(entity_type, entity_id, plugin_name) DO UPDATE SET
+                plugin_version = excluded.plugin_version,
+                input_hash = excluded.input_hash,
+                result_json = excluded.result_json,
+                updated_at = datetime('now')",
+        )
+        .bind(scope)
+        .bind(entity_id)
+        .bind(&plugin.info.name)
+        .bind(&plugin.info.version)
+        .bind(&input_hash)
+        .bind(&resp_json)
+        .execute(&db.write)
+        .await?;
+    }
+
+    Ok(Some(resp))
+}
+
+async fn fetch_plugin_art(
+    http: &reqwest::Client,
+    resp: &PluginQueryResponse,
+) -> Option<(Vec<u8>, String)> {
+    if let Some(ref art_p) = resp.art_path
+        && let Ok(bytes) = std::fs::read(art_p)
+        && !bytes.is_empty()
+    {
+        let mime = resp
+            .art_mime
+            .clone()
+            .unwrap_or_else(|| "image/jpeg".to_string());
+        return Some((bytes, mime));
+    }
+
+    if let Some(ref url) = resp.art_url
+        && (url.starts_with("https://") || url.starts_with("http://"))
+    {
+        match http.get(url).send().await {
+            Ok(r) if r.status().is_success() => {
+                let mime = r
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.split(';').next().unwrap_or(s).trim().to_string())
+                    .or_else(|| resp.art_mime.clone())
+                    .unwrap_or_else(|| "image/jpeg".to_string());
+                if let Ok(bytes) = r.bytes().await
+                    && !bytes.is_empty()
+                    && bytes.len() <= MAX_REMOTE_ART_BYTES
+                {
+                    return Some((bytes.to_vec(), mime));
+                }
+            }
+            Ok(r) => {
+                warn!(url = %url, status = %r.status(), "failed to download plugin art_url");
+            }
+            Err(e) => {
+                warn!(url = %url, error = %e, "error downloading plugin art_url");
+            }
+        }
+    }
+
+    None
+}
+
+/// Determines whether `plugin` should automatically run for `(scope, entity_id)`
+/// based on its configured `auto_mode` (`full_override`, `full`, or `exact`).
+async fn should_auto_run_plugin(
+    db: &Database,
+    cfg: &AppConfig,
+    plugin: &LoadedPlugin,
+    scope: &str,
+    entity_id: i64,
+) -> bool {
+    match cfg.plugin_auto_mode(&plugin.info.name) {
+        PluginAutoMode::FullOverride => true,
+        PluginAutoMode::Full => plugin_can_fill_missing(db, plugin, scope, entity_id).await,
+        PluginAutoMode::Exact => {
+            has_explicit_plugin_input(db, scope, entity_id, &plugin.info.name).await
+        }
+    }
+}
+
+/// Returns true if an admin has saved at least one non-empty explicit platform ID
+/// for `(scope, entity_id, plugin_name)` in `entity_plugin_data.input_json`.
+async fn has_explicit_plugin_input(
+    db: &Database,
+    scope: &str,
+    entity_id: i64,
+    plugin_name: &str,
+) -> bool {
+    let input = load_plugin_input(db, scope, entity_id, plugin_name).await;
+    input.as_object().is_some_and(|obj| {
+        obj.values().any(|v| match v {
+            serde_json::Value::String(s) => !s.trim().is_empty(),
+            serde_json::Value::Number(_) => true,
+            _ => false,
+        })
+    })
+}
+
+/// Checks whether `plugin` can actually provide something currently missing on `(scope, entity_id)`.
+/// For example, an art-only plugin is skipped when the entity already has art.
+async fn plugin_can_fill_missing(
+    db: &Database,
+    plugin: &LoadedPlugin,
+    scope: &str,
+    entity_id: i64,
+) -> bool {
+    let provides = plugin.info.provides.get(scope);
+    let provides_art = provides
+        .map(|v| v.is_empty() || v.iter().any(|s| s == "art"))
+        .unwrap_or(true);
+    let provides_meta = provides
+        .map(|v| v.is_empty() || v.iter().any(|s| s == "metadata"))
+        .unwrap_or(true);
+
+    match scope {
+        "album" => {
+            let row: Option<(bool, bool)> = sqlx::query_as(
+                "SELECT
+                    (art_id IS NULL AND override_art_id IS NULL),
+                    (label IS NULL OR genres IS NULL OR description IS NULL OR release_date IS NULL OR (cached_year IS NULL AND override_year IS NULL))
+                 FROM albums WHERE id = ?",
+            )
+            .bind(entity_id)
+            .fetch_optional(&db.read)
+            .await
+            .ok()
+            .flatten();
+            let Some((missing_art, missing_meta)) = row else {
+                return false;
+            };
+            (provides_art && missing_art) || (provides_meta && missing_meta)
+        }
+        "artist" => {
+            let row: Option<(bool, bool)> = sqlx::query_as(
+                "SELECT
+                    (art_id IS NULL AND override_art_id IS NULL),
+                    (bio IS NULL OR country IS NULL OR active_years IS NULL OR genres IS NULL)
+                 FROM artists WHERE id = ?",
+            )
+            .bind(entity_id)
+            .fetch_optional(&db.read)
+            .await
+            .ok()
+            .flatten();
+            let Some((missing_art, missing_meta)) = row else {
+                return false;
+            };
+            (provides_art && missing_art) || (provides_meta && missing_meta)
+        }
+        _ => true,
+    }
+}
+
+/// Returns true if the album or artist has an explicit admin-uploaded override art (`override_art_id`).
+async fn entity_has_admin_override_art(db: &Database, scope: &str, entity_id: i64) -> bool {
+    let sql = match scope {
+        "album" => "SELECT 1 FROM albums WHERE id = ? AND override_art_id IS NOT NULL",
+        "artist" => "SELECT 1 FROM artists WHERE id = ? AND override_art_id IS NOT NULL",
+        _ => return false,
+    };
+    sqlx::query_scalar::<_, i64>(sql)
+        .bind(entity_id)
+        .fetch_optional(&db.read)
+        .await
+        .ok()
+        .flatten()
+        .is_some()
+}
+
+/// Returns true if the album or artist already has admin-uploaded, folder, or embedded art.
+async fn entity_has_local_art(db: &Database, scope: &str, entity_id: i64) -> bool {
+    let sql = match scope {
+        "album" => {
+            "SELECT 1 FROM albums al
+             LEFT JOIN art_assets aa ON aa.id = al.art_id
+             WHERE al.id = ?
+               AND (al.override_art_id IS NOT NULL
+                    OR (al.art_id IS NOT NULL AND COALESCE(aa.source, '') IN ('admin', 'folder', 'embedded')))"
+        }
+        "artist" => {
+            "SELECT 1 FROM artists ar
+             LEFT JOIN art_assets aa ON aa.id = ar.art_id
+             WHERE ar.id = ?
+               AND (ar.override_art_id IS NOT NULL
+                    OR (ar.art_id IS NOT NULL AND COALESCE(aa.source, '') IN ('admin', 'folder', 'embedded')))"
+        }
+        _ => return false,
+    };
+
+    sqlx::query_scalar::<_, i64>(sql)
+        .bind(entity_id)
+        .fetch_optional(&db.read)
+        .await
+        .ok()
+        .flatten()
+        .is_some()
+}
+
+async fn apply_plugin_response(
+    db: &Database,
+    cfg: &AppConfig,
+    http: &reqwest::Client,
+    plugin: &LoadedPlugin,
+    scope: &str,
+    entity_id: i64,
+    resp: &PluginQueryResponse,
+) -> Result<()> {
+    if !resp.matched.unwrap_or(true) {
+        return Ok(());
+    }
+
+    // Persist resolved IDs, permalink, and raw metadata per plugin (preserving admin input_json).
+    if matches!(scope, "artist" | "album" | "track") {
+        let resolved_str = if resp.resolved_inputs.is_object() {
+            serde_json::to_string(&resp.resolved_inputs)?
+        } else {
+            "{}".to_string()
+        };
+        let meta_str = resp
+            .metadata
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?
+            .unwrap_or_else(|| "{}".to_string());
+
+        sqlx::query(
+            "INSERT INTO entity_plugin_data (entity_type, entity_id, plugin_name, resolved_json, permalink, metadata_json)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT(entity_type, entity_id, plugin_name) DO UPDATE SET
+                resolved_json = CASE WHEN excluded.resolved_json != '{}' THEN excluded.resolved_json ELSE entity_plugin_data.resolved_json END,
+                permalink = COALESCE(excluded.permalink, entity_plugin_data.permalink),
+                metadata_json = CASE WHEN excluded.metadata_json != '{}' THEN excluded.metadata_json ELSE entity_plugin_data.metadata_json END,
+                updated_at = datetime('now')",
+        )
+        .bind(scope)
+        .bind(entity_id)
+        .bind(&plugin.info.name)
+        .bind(&resolved_str)
+        .bind(&resp.permalink)
+        .bind(&meta_str)
+        .execute(&db.write)
+        .await?;
+    }
+
+    let auto_mode = cfg.plugin_auto_mode(&plugin.info.name);
+    match scope {
+        "album" => {
+            let can_write_art = match auto_mode {
+                PluginAutoMode::FullOverride => {
+                    !entity_has_admin_override_art(db, "album", entity_id).await
+                }
+                PluginAutoMode::Full | PluginAutoMode::Exact => {
+                    !entity_has_local_art(db, "album", entity_id).await
+                }
+            };
+            if can_write_art
+                && let Some((bytes, mime)) = fetch_plugin_art(http, resp).await
+                && let Ok(aid) =
+                    store_art_asset(db, &cfg.paths.art_cache_dir, &bytes, &mime, "plugin").await
+            {
+                let _ = sqlx::query(
+                    "UPDATE albums SET art_id = ?, updated_at = datetime('now')
+                     WHERE id = ? AND override_art_id IS NULL",
+                )
+                .bind(aid)
+                .bind(entity_id)
+                .execute(&db.write)
+                .await;
+            }
+
+            let meta = resp.metadata.as_ref();
+            let genres_json = meta
+                .filter(|m| !m.genres.is_empty())
+                .and_then(|m| serde_json::to_string(&m.genres).ok());
+            let desc = meta.and_then(|m| m.description.as_deref()).filter(|s| !s.trim().is_empty());
+            let label = meta.and_then(|m| m.label.as_deref()).filter(|s| !s.trim().is_empty());
+            let release_date = meta
+                .and_then(|m| m.release_date.as_deref())
+                .filter(|s| !s.trim().is_empty());
+
+            if desc.is_some() || label.is_some() || release_date.is_some() || genres_json.is_some() || resp.year.is_some() {
+                let _ = sqlx::query(
+                    "UPDATE albums SET
+                        description = COALESCE(?, description),
+                        label = COALESCE(?, label),
+                        release_date = COALESCE(?, release_date),
+                        genres = COALESCE(?, genres),
+                        cached_year = COALESCE(cached_year, ?),
+                        updated_at = datetime('now')
+                     WHERE id = ?",
+                )
+                .bind(desc)
+                .bind(label)
+                .bind(release_date)
+                .bind(genres_json)
+                .bind(resp.year)
+                .bind(entity_id)
+                .execute(&db.write)
+                .await;
+            }
+        }
+        "artist" => {
+            let can_write_art = match auto_mode {
+                PluginAutoMode::FullOverride => {
+                    !entity_has_admin_override_art(db, "artist", entity_id).await
+                }
+                PluginAutoMode::Full | PluginAutoMode::Exact => {
+                    !entity_has_local_art(db, "artist", entity_id).await
+                }
+            };
+            if can_write_art
+                && let Some((bytes, mime)) = fetch_plugin_art(http, resp).await
+                && let Ok(aid) =
+                    store_art_asset(db, &cfg.paths.art_cache_dir, &bytes, &mime, "plugin").await
+            {
+                let _ = sqlx::query(
+                    "UPDATE artists SET art_id = ?, updated_at = datetime('now')
+                     WHERE id = ? AND override_art_id IS NULL",
+                )
+                .bind(aid)
+                .bind(entity_id)
+                .execute(&db.write)
+                .await;
+            }
+
+            if let Some(meta) = resp.metadata.as_ref() {
+                let genres_json = (!meta.genres.is_empty())
+                    .then(|| serde_json::to_string(&meta.genres).ok())
+                    .flatten();
+                let bio = meta.bio.as_deref().filter(|s| !s.trim().is_empty());
+                let country = meta.country.as_deref().filter(|s| !s.trim().is_empty());
+                let active_years = meta.active_years.as_deref().filter(|s| !s.trim().is_empty());
+
+                if bio.is_some() || country.is_some() || active_years.is_some() || genres_json.is_some() {
+                    let _ = sqlx::query(
+                        "UPDATE artists SET
+                            bio = COALESCE(?, bio),
+                            country = COALESCE(?, country),
+                            active_years = COALESCE(?, active_years),
+                            genres = COALESCE(?, genres),
+                            updated_at = datetime('now')
+                         WHERE id = ?",
+                    )
+                    .bind(bio)
+                    .bind(country)
+                    .bind(active_years)
+                    .bind(genres_json)
+                    .bind(entity_id)
+                    .execute(&db.write)
+                    .await;
+                }
+            }
+        }
+        "track" => {
+            let _ = sqlx::query(
+                "UPDATE tracks SET plugin_match_count = plugin_match_count + 1 WHERE id = ?",
+            )
+            .bind(entity_id)
+            .execute(&db.write)
+            .await;
+        }
+        _ => {}
+    }
+
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn discovers_and_queries_mock_plugin_with_inputs() {
+        let dir = tempdir().unwrap();
+        let script = dir.path().join("mock-plugin.sh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+if [ "$2" = "--info" ]; then
+  echo '{"name":"mock","display_name":"Mock Provider","version":"1.0.0","capabilities":["album","track"],"inputs":{"album":[{"key":"release_id","label":"Mock Release ID","kind":"id_or_url"}]}}'
+elif [ "$2" = "--query" ]; then
+  cat >/dev/null
+  echo '{"matched":true,"year":1999,"permalink":"https://example.com/1","resolved_inputs":{"release_id":"1"}}'
+fi
+"#,
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        let found = discover_plugins(dir.path(), 5).await;
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].info.name, "mock");
+        assert_eq!(found[0].info.inputs.get("album").unwrap()[0].key, "release_id");
+
+        let resp = run_plugin_query(&script, &serde_json::json!({"scope":"track"}), 5)
+            .await
+            .unwrap();
+        assert_eq!(resp.matched, Some(true));
+        assert_eq!(resp.year, Some(1999));
+        assert_eq!(resp.permalink.as_deref(), Some("https://example.com/1"));
+    }
+}

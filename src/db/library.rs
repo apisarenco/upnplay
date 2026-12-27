@@ -1,0 +1,899 @@
+use crate::api::CurrentUser;
+use crate::db::Database;
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use sqlx::{QueryBuilder, Sqlite};
+
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct ArtistDto {
+    pub id: i64,
+    pub name: String,
+    pub art_id: Option<i64>,
+    pub album_count: i64,
+    pub track_count: i64,
+    pub total_duration_ms: i64,
+    pub stream_count: i64,
+    pub is_favorite: bool,
+}
+
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct AlbumDto {
+    pub id: i64,
+    pub title: String,
+    pub artist_id: Option<i64>,
+    pub artist_name: String,
+    pub year: Option<i32>,
+    pub art_id: Option<i64>,
+    pub track_count: i64,
+    pub total_duration_ms: i64,
+    pub stream_count: i64,
+    pub is_compilation: bool,
+    pub is_favorite: bool,
+}
+
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct TrackDto {
+    pub id: i64,
+    pub title: String,
+    pub artist_id: Option<i64>,
+    pub artist_name: String,
+    pub album_id: Option<i64>,
+    pub album_title: String,
+    pub album_artist: Option<String>,
+    pub year: Option<i32>,
+    pub disc_number: Option<i32>,
+    pub disc_subtitle: Option<String>,
+    pub track_number: Option<i32>,
+    pub duration_ms: i64,
+    pub codec: String,
+    pub sample_rate: Option<i64>,
+    pub bit_depth: Option<i64>,
+    pub bitrate_kbps: Option<i64>,
+    pub art_id: Option<i64>,
+    pub stream_count: i64,
+    pub is_placeholder: bool,
+    pub dangling: bool,
+    pub is_favorite: bool,
+    pub has_duplicates: bool,
+}
+
+#[derive(Debug, Clone, Serialize, sqlx::FromRow)]
+pub struct PlaylistDto {
+    pub id: i64,
+    pub title: String,
+    pub owner_username: String,
+    pub is_owner: bool,
+    pub share_token: Option<String>,
+    pub art_id: Option<i64>,
+    pub track_count: i64,
+    pub total_duration_ms: i64,
+    pub stream_count: i64,
+    pub is_favorite: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PluginPermalinkDto {
+    pub plugin_name: String,
+    pub permalink: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EntityPluginDataDto {
+    pub plugin_name: String,
+    pub input: serde_json::Value,
+    pub resolved: serde_json::Value,
+    pub permalink: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ArtistDetailDto {
+    pub artist: ArtistDto,
+    pub bio: Option<String>,
+    pub country: Option<String>,
+    pub active_years: Option<String>,
+    pub genres: Vec<String>,
+    pub permalinks: Vec<PluginPermalinkDto>,
+    pub top_tracks: Vec<TrackDto>,
+    pub albums: Vec<AlbumDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AlbumDetailDto {
+    pub album: AlbumDto,
+    pub description: Option<String>,
+    pub label: Option<String>,
+    pub release_date: Option<String>,
+    pub genres: Vec<String>,
+    pub permalinks: Vec<PluginPermalinkDto>,
+    pub tracks: Vec<TrackDto>,
+    pub other_albums: Vec<AlbumDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PlaylistTrackEntryDto {
+    pub entry_id: i64,
+    pub position: i64,
+    #[serde(flatten)]
+    pub track: TrackDto,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PlaylistDetailDto {
+    pub playlist: PlaylistDto,
+    pub tracks: Vec<PlaylistTrackEntryDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchResultDto {
+    pub artists: Vec<ArtistDto>,
+    pub albums: Vec<AlbumDto>,
+    pub tracks: Vec<TrackDto>,
+    pub playlists: Vec<PlaylistDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FileDirectoryDto {
+    pub name: String,
+    pub folder_id: String,
+    pub path: String,
+    pub track_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FileBreadcrumbDto {
+    pub name: String,
+    pub folder_id: Option<String>,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FilesListingDto {
+    pub folder_id: Option<String>,
+    pub path: String,
+    pub breadcrumbs: Vec<FileBreadcrumbDto>,
+    pub directories: Vec<FileDirectoryDto>,
+    pub tracks: Vec<TrackDto>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct FileDirRef {
+    pub folder_id: String,
+    #[serde(default)]
+    pub path: String,
+}
+
+fn push_track_select(qb: &mut QueryBuilder<'_, Sqlite>, username: &str) {
+    qb.push(
+        "SELECT
+            t.id,
+            COALESCE(t.override_title, t.cached_title) AS title,
+            t.artist_id,
+            COALESCE(t.override_artist, ar.override_name, t.cached_artist) AS artist_name,
+            t.album_id,
+            COALESCE(t.override_album, al.override_title, t.cached_album) AS album_title,
+            COALESCE(t.override_album_artist, t.cached_album_artist) AS album_artist,
+            COALESCE(t.override_year, al.override_year, t.cached_year) AS year,
+            COALESCE(t.override_disc_number, t.cached_disc_number) AS disc_number,
+            COALESCE(t.override_disc_subtitle, t.cached_disc_subtitle) AS disc_subtitle,
+            COALESCE(t.override_track_number, t.cached_track_number) AS track_number,
+            mf.duration_ms,
+            mf.codec,
+            mf.sample_rate,
+            mf.bit_depth,
+            mf.bitrate_kbps,
+            COALESCE(t.override_art_id, t.art_id, al.override_art_id, al.art_id) AS art_id,
+            t.stream_count,
+            (mf.is_placeholder != 0) AS is_placeholder,
+            (mf.dangling != 0) AS dangling,
+            EXISTS(SELECT 1 FROM favorites f WHERE f.username = ",
+    );
+    qb.push_bind(username.to_string());
+    qb.push(
+        " AND f.entity_type = 'track' AND f.entity_id = t.id) AS is_favorite,
+            EXISTS(
+                SELECT 1 FROM duplicate_members dm
+                JOIN duplicate_groups dg ON dg.id = dm.group_id
+                WHERE dm.track_id = t.id AND dg.status IN ('weak', 'strong')
+            ) AS has_duplicates
+         FROM tracks t
+         JOIN media_files mf ON mf.id = t.media_file_id
+         LEFT JOIN artists ar ON ar.id = t.artist_id
+         LEFT JOIN albums al ON al.id = t.album_id
+         WHERE mf.missing = 0",
+    );
+}
+
+fn push_album_select(qb: &mut QueryBuilder<'_, Sqlite>, username: &str) {
+    qb.push(
+        "SELECT
+            al.id,
+            COALESCE(al.override_title, al.cached_title) AS title,
+            al.album_artist_id AS artist_id,
+            COALESCE(ar.override_name, ar.cached_name, 'Unknown Artist') AS artist_name,
+            COALESCE(al.override_year, al.cached_year) AS year,
+            COALESCE(al.override_art_id, al.art_id) AS art_id,
+            COUNT(t.id) AS track_count,
+            COALESCE(SUM(mf.duration_ms), 0) AS total_duration_ms,
+            COALESCE(SUM(t.stream_count), 0) AS stream_count,
+            (al.is_compilation != 0) AS is_compilation,
+            EXISTS(SELECT 1 FROM favorites f WHERE f.username = ",
+    );
+    qb.push_bind(username.to_string());
+    qb.push(
+        " AND f.entity_type = 'album' AND f.entity_id = al.id) AS is_favorite
+         FROM albums al
+         LEFT JOIN artists ar ON ar.id = al.album_artist_id
+         JOIN tracks t ON t.album_id = al.id
+         JOIN media_files mf ON mf.id = t.media_file_id AND mf.missing = 0
+         WHERE 1 = 1",
+    );
+}
+
+fn push_artist_select(qb: &mut QueryBuilder<'_, Sqlite>, username: &str) {
+    qb.push(
+        "SELECT
+            ar.id,
+            COALESCE(ar.override_name, ar.cached_name) AS name,
+            COALESCE(ar.override_art_id, ar.art_id) AS art_id,
+            COUNT(DISTINCT t.album_id) AS album_count,
+            COUNT(t.id) AS track_count,
+            COALESCE(SUM(mf.duration_ms), 0) AS total_duration_ms,
+            COALESCE(SUM(t.stream_count), 0) AS stream_count,
+            EXISTS(SELECT 1 FROM favorites f WHERE f.username = ",
+    );
+    qb.push_bind(username.to_string());
+    qb.push(
+        " AND f.entity_type = 'artist' AND f.entity_id = ar.id) AS is_favorite
+         FROM artists ar
+         JOIN tracks t ON t.artist_id = ar.id
+         JOIN media_files mf ON mf.id = t.media_file_id AND mf.missing = 0
+         WHERE 1 = 1",
+    );
+}
+
+pub async fn list_albums(
+    db: &Database,
+    user: &CurrentUser,
+    sort: Option<&str>,
+    dir: Option<&str>,
+) -> Result<Vec<AlbumDto>> {
+    let dir_sql = if matches!(dir, Some("desc" | "DESC")) { "DESC" } else { "ASC" };
+    let order = match sort.unwrap_or("title") {
+        "artist" => format!("artist_name COLLATE NOCASE {dir_sql}, title COLLATE NOCASE ASC"),
+        "year" => format!("year {dir_sql}, title COLLATE NOCASE ASC"),
+        "streams" => format!("stream_count {dir_sql}, title COLLATE NOCASE ASC"),
+        "recent" => format!("al.created_at {dir_sql}"),
+        _ => format!("title COLLATE NOCASE {dir_sql}"),
+    };
+
+    let mut qb = QueryBuilder::new("");
+    push_album_select(&mut qb, &user.username);
+    user.path_filter.push_sql(&mut qb, "mf");
+    qb.push(" GROUP BY al.id ORDER BY ");
+    qb.push(order);
+
+    Ok(qb.build_query_as::<AlbumDto>().fetch_all(&db.read).await?)
+}
+
+pub async fn list_artists(
+    db: &Database,
+    user: &CurrentUser,
+    sort: Option<&str>,
+    dir: Option<&str>,
+) -> Result<Vec<ArtistDto>> {
+    let dir_sql = if matches!(dir, Some("desc" | "DESC")) { "DESC" } else { "ASC" };
+    let order = match sort.unwrap_or("name") {
+        "albums" => format!("album_count {dir_sql}, name COLLATE NOCASE ASC"),
+        "tracks" => format!("track_count {dir_sql}, name COLLATE NOCASE ASC"),
+        "streams" => format!("stream_count {dir_sql}, name COLLATE NOCASE ASC"),
+        _ => format!("name COLLATE NOCASE {dir_sql}"),
+    };
+
+    let mut qb = QueryBuilder::new("");
+    push_artist_select(&mut qb, &user.username);
+    user.path_filter.push_sql(&mut qb, "mf");
+    qb.push(" GROUP BY ar.id ORDER BY ");
+    qb.push(order);
+
+    Ok(qb.build_query_as::<ArtistDto>().fetch_all(&db.read).await?)
+}
+
+pub async fn list_tracks(
+    db: &Database,
+    user: &CurrentUser,
+    sort: Option<&str>,
+    dir: Option<&str>,
+) -> Result<Vec<TrackDto>> {
+    let dir_sql = if matches!(dir, Some("desc" | "DESC")) { "DESC" } else { "ASC" };
+    let order = match sort.unwrap_or("title") {
+        "artist" => format!("artist_name COLLATE NOCASE {dir_sql}, album_title COLLATE NOCASE ASC, track_number ASC"),
+        "album" => format!("album_title COLLATE NOCASE {dir_sql}, disc_number ASC, track_number ASC"),
+        "year" => format!("year {dir_sql}, title COLLATE NOCASE ASC"),
+        "duration" => format!("mf.duration_ms {dir_sql}"),
+        "format" => format!("mf.codec {dir_sql}, mf.bitrate_kbps {dir_sql}"),
+        "streams" => format!("t.stream_count {dir_sql}, title COLLATE NOCASE ASC"),
+        _ => format!("title COLLATE NOCASE {dir_sql}"),
+    };
+
+    let mut qb = QueryBuilder::new("");
+    push_track_select(&mut qb, &user.username);
+    user.path_filter.push_sql(&mut qb, "mf");
+    qb.push(" ORDER BY ");
+    qb.push(order);
+
+    Ok(qb.build_query_as::<TrackDto>().fetch_all(&db.read).await?)
+}
+
+pub async fn get_album_detail(
+    db: &Database,
+    user: &CurrentUser,
+    album_id: i64,
+) -> Result<Option<AlbumDetailDto>> {
+    let mut qb = QueryBuilder::new("");
+    push_album_select(&mut qb, &user.username);
+    qb.push(" AND al.id = ");
+    qb.push_bind(album_id);
+    user.path_filter.push_sql(&mut qb, "mf");
+    qb.push(" GROUP BY al.id");
+
+    let album: Option<AlbumDto> = qb.build_query_as().fetch_optional(&db.read).await?;
+    let Some(album) = album else {
+        return Ok(None);
+    };
+
+    let mut tqb = QueryBuilder::new("");
+    push_track_select(&mut tqb, &user.username);
+    tqb.push(" AND t.album_id = ");
+    tqb.push_bind(album_id);
+    user.path_filter.push_sql(&mut tqb, "mf");
+    tqb.push(" ORDER BY COALESCE(disc_number, 1) ASC, COALESCE(track_number, 9999) ASC, title COLLATE NOCASE ASC");
+    let tracks: Vec<TrackDto> = tqb.build_query_as().fetch_all(&db.read).await?;
+
+    let other_albums = if !album.is_compilation
+        && !album.artist_name.eq_ignore_ascii_case("various artists")
+        && let Some(aid) = album.artist_id
+    {
+        let mut oqb = QueryBuilder::new("");
+        push_album_select(&mut oqb, &user.username);
+        oqb.push(" AND al.album_artist_id = ");
+        oqb.push_bind(aid);
+        oqb.push(" AND al.id != ");
+        oqb.push_bind(album_id);
+        user.path_filter.push_sql(&mut oqb, "mf");
+        oqb.push(" GROUP BY al.id ORDER BY year DESC, title COLLATE NOCASE ASC");
+        oqb.build_query_as::<AlbumDto>().fetch_all(&db.read).await?
+    } else {
+        Vec::new()
+    };
+
+    let (description, label, release_date, genres_raw): (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT description, label, release_date, genres FROM albums WHERE id = ?",
+    )
+    .bind(album_id)
+    .fetch_optional(&db.read)
+    .await?
+    .unwrap_or((None, None, None, None));
+
+    let permalinks = get_entity_permalinks(db, "album", album_id).await?;
+
+    Ok(Some(AlbumDetailDto {
+        album,
+        description,
+        label,
+        release_date,
+        genres: parse_genres_json(genres_raw),
+        permalinks,
+        tracks,
+        other_albums,
+    }))
+}
+
+pub async fn get_artist_detail(
+    db: &Database,
+    user: &CurrentUser,
+    artist_id: i64,
+) -> Result<Option<ArtistDetailDto>> {
+    let mut qb = QueryBuilder::new("");
+    push_artist_select(&mut qb, &user.username);
+    qb.push(" AND ar.id = ");
+    qb.push_bind(artist_id);
+    user.path_filter.push_sql(&mut qb, "mf");
+    qb.push(" GROUP BY ar.id");
+
+    let artist: Option<ArtistDto> = qb.build_query_as().fetch_optional(&db.read).await?;
+    let Some(artist) = artist else {
+        return Ok(None);
+    };
+
+    let mut tqb = QueryBuilder::new("");
+    push_track_select(&mut tqb, &user.username);
+    tqb.push(" AND t.artist_id = ");
+    tqb.push_bind(artist_id);
+    user.path_filter.push_sql(&mut tqb, "mf");
+    tqb.push(" ORDER BY t.stream_count DESC, title COLLATE NOCASE ASC LIMIT 5");
+    let top_tracks: Vec<TrackDto> = tqb.build_query_as().fetch_all(&db.read).await?;
+
+    let mut aqb = QueryBuilder::new("");
+    push_album_select(&mut aqb, &user.username);
+    aqb.push(" AND (al.album_artist_id = ");
+    aqb.push_bind(artist_id);
+    aqb.push(" OR t.artist_id = ");
+    aqb.push_bind(artist_id);
+    aqb.push(")");
+    user.path_filter.push_sql(&mut aqb, "mf");
+    aqb.push(" GROUP BY al.id ORDER BY year DESC, title COLLATE NOCASE ASC");
+    let albums: Vec<AlbumDto> = aqb.build_query_as().fetch_all(&db.read).await?;
+
+    let (bio, country, active_years, genres_raw): (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT bio, country, active_years, genres FROM artists WHERE id = ?",
+    )
+    .bind(artist_id)
+    .fetch_optional(&db.read)
+    .await?
+    .unwrap_or((None, None, None, None));
+
+    let permalinks = get_entity_permalinks(db, "artist", artist_id).await?;
+
+    Ok(Some(ArtistDetailDto {
+        artist,
+        bio,
+        country,
+        active_years,
+        genres: parse_genres_json(genres_raw),
+        permalinks,
+        top_tracks,
+        albums,
+    }))
+}
+
+fn parse_genres_json(raw: Option<String>) -> Vec<String> {
+    raw.and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+        .unwrap_or_default()
+}
+
+async fn get_entity_permalinks(
+    db: &Database,
+    entity_type: &str,
+    entity_id: i64,
+) -> Result<Vec<PluginPermalinkDto>> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT plugin_name, permalink FROM entity_plugin_data
+         WHERE entity_type = ? AND entity_id = ? AND permalink IS NOT NULL AND TRIM(permalink) != ''
+         ORDER BY plugin_name ASC",
+    )
+    .bind(entity_type)
+    .bind(entity_id)
+    .fetch_all(&db.read)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(plugin_name, permalink)| PluginPermalinkDto {
+            plugin_name,
+            permalink,
+        })
+        .collect())
+}
+
+pub async fn get_entity_plugin_data(
+    db: &Database,
+    entity_type: &str,
+    entity_id: i64,
+) -> Result<Vec<EntityPluginDataDto>> {
+    let rows: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT plugin_name, input_json, resolved_json, permalink
+         FROM entity_plugin_data
+         WHERE entity_type = ? AND entity_id = ?
+         ORDER BY plugin_name ASC",
+    )
+    .bind(entity_type)
+    .bind(entity_id)
+    .fetch_all(&db.read)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|(plugin_name, input_s, resolved_s, permalink)| EntityPluginDataDto {
+            plugin_name,
+            input: serde_json::from_str(&input_s).unwrap_or_else(|_| serde_json::json!({})),
+            resolved: serde_json::from_str(&resolved_s).unwrap_or_else(|_| serde_json::json!({})),
+            permalink,
+        })
+        .collect())
+}
+
+pub async fn list_artist_tracks(
+    db: &Database,
+    user: &CurrentUser,
+    artist_id: i64,
+    sort: Option<&str>,
+    dir: Option<&str>,
+) -> Result<Vec<TrackDto>> {
+    let dir_sql = if matches!(dir, Some("desc" | "DESC")) { "DESC" } else { "ASC" };
+    let order = match sort.unwrap_or("streams") {
+        "title" => format!("title COLLATE NOCASE {dir_sql}"),
+        "album" => format!("album_title COLLATE NOCASE {dir_sql}, track_number ASC"),
+        "year" => format!("year {dir_sql}, title COLLATE NOCASE ASC"),
+        "duration" => format!("mf.duration_ms {dir_sql}"),
+        _ => format!("t.stream_count {dir_sql}, title COLLATE NOCASE ASC"),
+    };
+
+    let mut qb = QueryBuilder::new("");
+    push_track_select(&mut qb, &user.username);
+    qb.push(" AND t.artist_id = ");
+    qb.push_bind(artist_id);
+    user.path_filter.push_sql(&mut qb, "mf");
+    qb.push(" ORDER BY ");
+    qb.push(order);
+
+    Ok(qb.build_query_as::<TrackDto>().fetch_all(&db.read).await?)
+}
+
+pub async fn list_playlists(
+    db: &Database,
+    user: &CurrentUser,
+    sort: Option<&str>,
+    dir: Option<&str>,
+) -> Result<Vec<PlaylistDto>> {
+    let dir_sql = if matches!(dir, Some("desc" | "DESC")) { "DESC" } else { "ASC" };
+    let order = match sort.unwrap_or("title") {
+        "tracks" => format!("track_count {dir_sql}, p.title COLLATE NOCASE ASC"),
+        "duration" => format!("total_duration_ms {dir_sql}, p.title COLLATE NOCASE ASC"),
+        "streams" => format!("stream_count {dir_sql}, p.title COLLATE NOCASE ASC"),
+        _ => format!("p.title COLLATE NOCASE {dir_sql}"),
+    };
+    let sql = format!(
+        "SELECT
+            p.id,
+            p.title,
+            p.owner_username,
+            1 AS is_owner,
+            p.share_token,
+            COALESCE(p.override_art_id, p.art_id) AS art_id,
+            COUNT(pt.id) AS track_count,
+            COALESCE(SUM(mf.duration_ms), 0) AS total_duration_ms,
+            COALESCE(SUM(t.stream_count), 0) AS stream_count,
+            EXISTS(SELECT 1 FROM favorites f WHERE f.username = ? AND f.entity_type = 'playlist' AND f.entity_id = p.id) AS is_favorite
+         FROM playlists p
+         LEFT JOIN playlist_tracks pt ON pt.playlist_id = p.id
+         LEFT JOIN tracks t ON t.id = pt.track_id
+         LEFT JOIN media_files mf ON mf.id = t.media_file_id AND mf.missing = 0
+         WHERE p.owner_username = ?
+         GROUP BY p.id
+         ORDER BY {order}"
+    );
+    Ok(sqlx::query_as(&sql)
+        .bind(&user.username)
+        .bind(&user.username)
+        .fetch_all(&db.read)
+        .await?)
+}
+
+pub async fn search_library(
+    db: &Database,
+    user: &CurrentUser,
+    query: &str,
+    include_playlists: bool,
+) -> Result<SearchResultDto> {
+    let like = format!("%{}%", query.trim());
+
+    let mut ar_qb = QueryBuilder::new("");
+    push_artist_select(&mut ar_qb, &user.username);
+    ar_qb.push(" AND COALESCE(ar.override_name, ar.cached_name) LIKE ");
+    ar_qb.push_bind(like.clone());
+    ar_qb.push(" COLLATE NOCASE");
+    user.path_filter.push_sql(&mut ar_qb, "mf");
+    ar_qb.push(" GROUP BY ar.id ORDER BY name COLLATE NOCASE ASC LIMIT 20");
+    let artists: Vec<ArtistDto> = ar_qb.build_query_as().fetch_all(&db.read).await?;
+
+    let mut al_qb = QueryBuilder::new("");
+    push_album_select(&mut al_qb, &user.username);
+    al_qb.push(" AND (COALESCE(al.override_title, al.cached_title) LIKE ");
+    al_qb.push_bind(like.clone());
+    al_qb.push(" COLLATE NOCASE OR COALESCE(ar.override_name, ar.cached_name, '') LIKE ");
+    al_qb.push_bind(like.clone());
+    al_qb.push(" COLLATE NOCASE)");
+    user.path_filter.push_sql(&mut al_qb, "mf");
+    al_qb.push(" GROUP BY al.id ORDER BY title COLLATE NOCASE ASC LIMIT 20");
+    let albums: Vec<AlbumDto> = al_qb.build_query_as().fetch_all(&db.read).await?;
+
+    let mut tr_qb = QueryBuilder::new("");
+    push_track_select(&mut tr_qb, &user.username);
+    tr_qb.push(" AND (COALESCE(t.override_title, t.cached_title) LIKE ");
+    tr_qb.push_bind(like.clone());
+    tr_qb.push(" COLLATE NOCASE OR COALESCE(t.override_artist, ar.override_name, t.cached_artist) LIKE ");
+    tr_qb.push_bind(like.clone());
+    tr_qb.push(" COLLATE NOCASE)");
+    user.path_filter.push_sql(&mut tr_qb, "mf");
+    tr_qb.push(" ORDER BY t.stream_count DESC LIMIT 50");
+    let tracks: Vec<TrackDto> = tr_qb.build_query_as().fetch_all(&db.read).await?;
+
+    let playlists = if include_playlists {
+        sqlx::query_as::<_, PlaylistDto>(
+            "SELECT
+                p.id,
+                p.title,
+                p.owner_username,
+                1 AS is_owner,
+                p.share_token,
+                COALESCE(p.override_art_id, p.art_id) AS art_id,
+                COUNT(pt.id) AS track_count,
+                COALESCE(SUM(mf.duration_ms), 0) AS total_duration_ms,
+                COALESCE(SUM(t.stream_count), 0) AS stream_count,
+                EXISTS(SELECT 1 FROM favorites f WHERE f.username = ? AND f.entity_type = 'playlist' AND f.entity_id = p.id) AS is_favorite
+             FROM playlists p
+             LEFT JOIN playlist_tracks pt ON pt.playlist_id = p.id
+             LEFT JOIN tracks t ON t.id = pt.track_id
+             LEFT JOIN media_files mf ON mf.id = t.media_file_id AND mf.missing = 0
+             WHERE p.owner_username = ? AND p.title LIKE ? COLLATE NOCASE
+             GROUP BY p.id
+             LIMIT 20",
+        )
+        .bind(&user.username)
+        .bind(&user.username)
+        .bind(&like)
+        .fetch_all(&db.read)
+        .await?
+    } else {
+        Vec::new()
+    };
+
+    Ok(SearchResultDto {
+        artists,
+        albums,
+        tracks,
+        playlists,
+    })
+}
+
+fn normalize_rel_path(raw: Option<&str>) -> String {
+    raw.unwrap_or("")
+        .replace('\\', "/")
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != "." && *seg != "..")
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn track_order_sql(sort: Option<&str>, dir: Option<&str>) -> String {
+    let dir_sql = if matches!(dir, Some("desc" | "DESC")) { "DESC" } else { "ASC" };
+    match sort.unwrap_or("title") {
+        "artist" => format!("artist_name COLLATE NOCASE {dir_sql}, album_title COLLATE NOCASE ASC, track_number ASC"),
+        "album" => format!("album_title COLLATE NOCASE {dir_sql}, disc_number ASC, track_number ASC"),
+        "year" => format!("year {dir_sql}, title COLLATE NOCASE ASC"),
+        "duration" => format!("mf.duration_ms {dir_sql}"),
+        "format" => format!("mf.codec {dir_sql}, mf.bitrate_kbps {dir_sql}"),
+        "streams" => format!("t.stream_count {dir_sql}, title COLLATE NOCASE ASC"),
+        "filename" => format!("mf.relative_path COLLATE NOCASE {dir_sql}"),
+        _ => format!("title COLLATE NOCASE {dir_sql}"),
+    }
+}
+
+pub async fn list_files(
+    db: &Database,
+    user: &CurrentUser,
+    folder_id: Option<&str>,
+    path: Option<&str>,
+    sort: Option<&str>,
+    dir: Option<&str>,
+) -> Result<FilesListingDto> {
+    let active_folder = folder_id.map(str::trim).filter(|s| !s.is_empty());
+
+    let Some(fid) = active_folder else {
+        // Top level always lists visible media folders for this user.
+        let mut qb = QueryBuilder::new(
+            "SELECT mf.media_folder_id AS name, COUNT(t.id) AS track_count
+             FROM tracks t
+             JOIN media_files mf ON mf.id = t.media_file_id
+             WHERE mf.missing = 0",
+        );
+        user.path_filter.push_sql(&mut qb, "mf");
+        qb.push(" GROUP BY mf.media_folder_id ORDER BY mf.media_folder_id COLLATE NOCASE ASC");
+
+        let rows: Vec<(String, i64)> = qb.build_query_as().fetch_all(&db.read).await?;
+        let directories = rows
+            .into_iter()
+            .map(|(name, track_count)| FileDirectoryDto {
+                folder_id: name.clone(),
+                name,
+                path: String::new(),
+                track_count,
+            })
+            .collect();
+
+        return Ok(FilesListingDto {
+            folder_id: None,
+            path: String::new(),
+            breadcrumbs: vec![FileBreadcrumbDto {
+                name: "Files".to_string(),
+                folder_id: None,
+                path: String::new(),
+            }],
+            directories,
+            tracks: Vec::new(),
+        });
+    };
+
+    let norm_path = normalize_rel_path(path);
+
+    let mut breadcrumbs = vec![
+        FileBreadcrumbDto {
+            name: "Files".to_string(),
+            folder_id: None,
+            path: String::new(),
+        },
+        FileBreadcrumbDto {
+            name: fid.to_string(),
+            folder_id: Some(fid.to_string()),
+            path: String::new(),
+        },
+    ];
+    if !norm_path.is_empty() {
+        let mut accum = String::new();
+        for seg in norm_path.split('/') {
+            if !accum.is_empty() {
+                accum.push('/');
+            }
+            accum.push_str(seg);
+            breadcrumbs.push(FileBreadcrumbDto {
+                name: seg.to_string(),
+                folder_id: Some(fid.to_string()),
+                path: accum.clone(),
+            });
+        }
+    }
+
+    // Immediate subdirectories
+    let dir_rows: Vec<(String, i64)> = if norm_path.is_empty() {
+        let mut dqb = QueryBuilder::new(
+            "SELECT SUBSTR(mf.relative_path, 1, INSTR(mf.relative_path, '/') - 1) AS name,
+                    COUNT(t.id) AS track_count
+             FROM tracks t
+             JOIN media_files mf ON mf.id = t.media_file_id
+             WHERE mf.missing = 0 AND mf.media_folder_id = ",
+        );
+        dqb.push_bind(fid.to_string());
+        dqb.push(" AND INSTR(mf.relative_path, '/') > 0");
+        user.path_filter.push_sql(&mut dqb, "mf");
+        dqb.push(" GROUP BY name ORDER BY name COLLATE NOCASE ASC");
+        dqb.build_query_as().fetch_all(&db.read).await?
+    } else {
+        let prefix = format!("{norm_path}/");
+        let prefix_chars = prefix.chars().count() as i64;
+        let rest_start = prefix_chars + 1;
+        let mut dqb = QueryBuilder::new("SELECT SUBSTR(SUBSTR(mf.relative_path, ");
+        dqb.push_bind(rest_start);
+        dqb.push("), 1, INSTR(SUBSTR(mf.relative_path, ");
+        dqb.push_bind(rest_start);
+        dqb.push(
+            "), '/') - 1) AS name, COUNT(t.id) AS track_count
+             FROM tracks t
+             JOIN media_files mf ON mf.id = t.media_file_id
+             WHERE mf.missing = 0 AND mf.media_folder_id = ",
+        );
+        dqb.push_bind(fid.to_string());
+        dqb.push(" AND SUBSTR(mf.relative_path, 1, ");
+        dqb.push_bind(prefix_chars);
+        dqb.push(") = ");
+        dqb.push_bind(prefix);
+        dqb.push(" AND INSTR(SUBSTR(mf.relative_path, ");
+        dqb.push_bind(rest_start);
+        dqb.push("), '/') > 0");
+        user.path_filter.push_sql(&mut dqb, "mf");
+        dqb.push(" GROUP BY name ORDER BY name COLLATE NOCASE ASC");
+        dqb.build_query_as().fetch_all(&db.read).await?
+    };
+
+    let directories = dir_rows
+        .into_iter()
+        .map(|(name, track_count)| {
+            let child_path = if norm_path.is_empty() {
+                name.clone()
+            } else {
+                format!("{norm_path}/{name}")
+            };
+            FileDirectoryDto {
+                name,
+                folder_id: fid.to_string(),
+                path: child_path,
+                track_count,
+            }
+        })
+        .collect();
+
+    // Immediate tracks only (non-recursive)
+    let mut tqb = QueryBuilder::new("");
+    push_track_select(&mut tqb, &user.username);
+    tqb.push(" AND mf.media_folder_id = ");
+    tqb.push_bind(fid.to_string());
+    if norm_path.is_empty() {
+        tqb.push(" AND INSTR(mf.relative_path, '/') = 0");
+    } else {
+        let prefix = format!("{norm_path}/");
+        let prefix_chars = prefix.chars().count() as i64;
+        let rest_start = prefix_chars + 1;
+        tqb.push(" AND SUBSTR(mf.relative_path, 1, ");
+        tqb.push_bind(prefix_chars);
+        tqb.push(") = ");
+        tqb.push_bind(prefix);
+        tqb.push(" AND INSTR(SUBSTR(mf.relative_path, ");
+        tqb.push_bind(rest_start);
+        tqb.push("), '/') = 0");
+    }
+    user.path_filter.push_sql(&mut tqb, "mf");
+    tqb.push(" ORDER BY ");
+    tqb.push(track_order_sql(sort, dir));
+
+    let tracks: Vec<TrackDto> = tqb.build_query_as().fetch_all(&db.read).await?;
+
+    Ok(FilesListingDto {
+        folder_id: Some(fid.to_string()),
+        path: norm_path,
+        breadcrumbs,
+        directories,
+        tracks,
+    })
+}
+
+pub async fn list_files_tracks_for_dirs(
+    db: &Database,
+    user: &CurrentUser,
+    dirs: &[FileDirRef],
+    sort: Option<&str>,
+    dir: Option<&str>,
+) -> Result<Vec<TrackDto>> {
+    let valid: Vec<(&str, String)> = dirs
+        .iter()
+        .filter_map(|d| {
+            let fid = d.folder_id.trim();
+            if fid.is_empty() {
+                None
+            } else {
+                Some((fid, normalize_rel_path(Some(&d.path))))
+            }
+        })
+        .collect();
+
+    if valid.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut qb = QueryBuilder::new("");
+    push_track_select(&mut qb, &user.username);
+    qb.push(" AND (");
+    for (i, (fid, norm_path)) in valid.into_iter().enumerate() {
+        if i > 0 {
+            qb.push(" OR ");
+        }
+        if norm_path.is_empty() {
+            qb.push("(mf.media_folder_id = ");
+            qb.push_bind(fid.to_string());
+            qb.push(")");
+        } else {
+            let prefix = format!("{norm_path}/");
+            let prefix_chars = prefix.chars().count() as i64;
+            qb.push("(mf.media_folder_id = ");
+            qb.push_bind(fid.to_string());
+            qb.push(" AND SUBSTR(mf.relative_path, 1, ");
+            qb.push_bind(prefix_chars);
+            qb.push(") = ");
+            qb.push_bind(prefix);
+            qb.push(")");
+        }
+    }
+    qb.push(")");
+    user.path_filter.push_sql(&mut qb, "mf");
+    qb.push(" ORDER BY ");
+    qb.push(track_order_sql(sort, dir));
+
+    Ok(qb.build_query_as::<TrackDto>().fetch_all(&db.read).await?)
+}
