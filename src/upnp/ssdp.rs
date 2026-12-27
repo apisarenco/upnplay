@@ -19,7 +19,7 @@ const SERVER_NTS_TARGETS: &[&str] = &[
     "urn:schemas-upnp-org:service:ConnectionManager:1",
 ];
 
-fn create_ssdp_socket() -> std::io::Result<UdpSocket> {
+fn create_ssdp_socket(advertised_ip: Option<Ipv4Addr>) -> std::io::Result<UdpSocket> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     socket.set_reuse_address(true)?;
     #[cfg(unix)]
@@ -28,7 +28,17 @@ fn create_ssdp_socket() -> std::io::Result<UdpSocket> {
     }
     let bind_addr = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, SSDP_PORT);
     socket.bind(&bind_addr.into())?;
-    socket.join_multicast_v4(&SSDP_MULTICAST_ADDR, &Ipv4Addr::UNSPECIFIED)?;
+    let iface = advertised_ip.unwrap_or(Ipv4Addr::UNSPECIFIED);
+    if socket
+        .join_multicast_v4(&SSDP_MULTICAST_ADDR, &iface)
+        .is_err()
+        && iface != Ipv4Addr::UNSPECIFIED
+    {
+        socket.join_multicast_v4(&SSDP_MULTICAST_ADDR, &Ipv4Addr::UNSPECIFIED)?;
+    }
+    if iface != Ipv4Addr::UNSPECIFIED {
+        let _ = socket.set_multicast_if_v4(&iface);
+    }
     socket.set_multicast_loop_v4(true)?;
     socket.set_nonblocking(true)?;
     let std_udp: std::net::UdpSocket = socket.into();
@@ -49,7 +59,9 @@ pub fn spawn_ssdp_service(
             return;
         }
 
-        let socket = match create_ssdp_socket() {
+        let host_ip = resolve_advertised_ip(&cfg.server.listen_ip);
+        let adv_ipv4: Option<Ipv4Addr> = host_ip.parse().ok();
+        let socket = match create_ssdp_socket(adv_ipv4) {
             Ok(s) => Arc::new(s),
             Err(e) => {
                 warn!(error = %e, "failed to bind SSDP multicast socket (239.255.255.250:1900); UPnP discovery disabled");
@@ -58,12 +70,13 @@ pub fn spawn_ssdp_service(
         };
 
         let mcast_dest = SocketAddr::V4(SocketAddrV4::new(SSDP_MULTICAST_ADDR, SSDP_PORT));
-        let host_ip = resolve_advertised_ip(&cfg.server.listen_ip);
         let location = format!("http://{host_ip}:{}/upnp/device.xml", cfg.server.http_port);
 
-        info!(location = %location, udn = %udn, "SSDP service started");
+        info!(location = %location, advertised_ip = %host_ip, udn = %udn, "SSDP service started");
 
         if cfg.features.upnp_media_server {
+            send_alive(&socket, mcast_dest, &location, &udn).await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
             send_alive(&socket, mcast_dest, &location, &udn).await;
         }
         if cfg.features.upnp_control_point {
@@ -71,7 +84,7 @@ pub fn spawn_ssdp_service(
         }
 
         let mut buf = vec![0u8; 4096];
-        let mut announce_tick = tokio::time::interval(Duration::from_secs(600));
+        let mut announce_tick = tokio::time::interval(Duration::from_secs(120));
         announce_tick.tick().await;
         let mut discover_tick = tokio::time::interval(Duration::from_secs(120));
         discover_tick.tick().await;

@@ -166,7 +166,10 @@ pub async fn scan_single_audio_file(
             return Ok(SingleScanOutcome::Skipped);
         }
 
-        let new_hash = xxhash64_file(abs_path)?;
+        let new_hash = {
+            let abs = abs_path.to_path_buf();
+            tokio::task::spawn_blocking(move || xxhash64_file(&abs)).await??
+        };
         if !force_reparse && new_hash == *old_hash {
             sqlx::query(
                 "UPDATE media_files SET mtime_ns = ?, inode = ?, missing = 0, updated_at = datetime('now') WHERE id = ?",
@@ -179,7 +182,11 @@ pub async fn scan_single_audio_file(
             return Ok(SingleScanOutcome::Skipped);
         }
 
-        let parsed = read_tags(abs_path, enc_ovr.as_deref())?;
+        let parsed = {
+            let abs = abs_path.to_path_buf();
+            let enc = enc_ovr.clone();
+            tokio::task::spawn_blocking(move || read_tags(&abs, enc.as_deref())).await??
+        };
         upsert_media_and_track(
             db,
             cfg,
@@ -240,7 +247,10 @@ pub async fn scan_single_audio_file(
         return Ok(SingleScanOutcome::Updated);
     }
 
-    let parsed = read_tags(abs_path, None)?;
+    let parsed_tags = {
+        let abs = abs_path.to_path_buf();
+        tokio::task::spawn_blocking(move || read_tags(&abs, None)).await??
+    };
     upsert_media_and_track(
         db,
         cfg,
@@ -250,7 +260,7 @@ pub async fn scan_single_audio_file(
         abs_path,
         stat,
         &new_hash,
-        &parsed,
+        &parsed_tags,
     )
     .await?;
     Ok(SingleScanOutcome::Updated)
