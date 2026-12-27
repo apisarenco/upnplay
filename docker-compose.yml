@@ -1,0 +1,29 @@
+services:
+  runpnp:
+    build: .
+    container_name: upnplay
+    restart: unless-stopped
+    volumes:
+      - ./config.yaml:/etc/runpnp/config.yaml:ro
+      - ./data:/data
+      # Media is mounted read-write for deduplication Trash moves,
+      # .runpnp placeholder creation, and explicit admin UTF-8 tag write-back.
+      - /path/to/your/music:/media/music:rw
+    # Dedicated virtual LAN IPv4 so UPnP SSDP multicast (239.255.255.250:1900)
+    # reaches LAN devices (e.g. WiiM streamers).
+    # Note: On Linux, the Docker host itself cannot reach a macvlan IP unless a
+    # host macvlan shim interface is configured. Alternatively, remove `networks`
+    # below and set `network_mode: host`.
+    networks:
+      lan_macvlan:
+        ipv4_address: 192.168.1.240
+
+networks:
+  lan_macvlan:
+    driver: macvlan
+    driver_opts:
+      parent: eth0
+    ipam:
+      config:
+        - subnet: 192.168.1.0/24
+          gateway: 192.168.1.1
