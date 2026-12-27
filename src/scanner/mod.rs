@@ -184,8 +184,9 @@ pub async fn scan_single_audio_file(
 
         let parsed = {
             let abs = abs_path.to_path_buf();
+            let rel = rel_path.to_string();
             let enc = enc_ovr.clone();
-            tokio::task::spawn_blocking(move || read_tags(&abs, enc.as_deref())).await??
+            tokio::task::spawn_blocking(move || read_tags(&abs, Some(&rel), enc.as_deref())).await??
         };
         upsert_media_and_track(
             db,
@@ -230,7 +231,13 @@ pub async fn scan_single_audio_file(
         .await?;
 
         if force_reparse {
-            let parsed = read_tags(abs_path, enc_ovr.as_deref())?;
+            let parsed = {
+                let abs = abs_path.to_path_buf();
+                let rel = rel_path.to_string();
+                let enc = enc_ovr.clone();
+                tokio::task::spawn_blocking(move || read_tags(&abs, Some(&rel), enc.as_deref()))
+                    .await??
+            };
             upsert_media_and_track(
                 db,
                 cfg,
@@ -249,7 +256,8 @@ pub async fn scan_single_audio_file(
 
     let parsed_tags = {
         let abs = abs_path.to_path_buf();
-        tokio::task::spawn_blocking(move || read_tags(&abs, None)).await??
+        let rel = rel_path.to_string();
+        tokio::task::spawn_blocking(move || read_tags(&abs, Some(&rel), None)).await??
     };
     upsert_media_and_track(
         db,
