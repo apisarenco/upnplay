@@ -25,6 +25,7 @@ export interface UiConfig {
   is_authenticated: boolean;
   is_admin: boolean;
   has_users: boolean;
+  auth_required: boolean;
 }
 
 export interface ArtistDto {
@@ -237,6 +238,23 @@ export interface DuplicateGroupDto {
   members: DuplicateMemberDto[];
 }
 
+export class ApiError extends Error {
+  status: number;
+  retryAfter?: number;
+
+  constructor(status: number, message: string, retryAfter?: number) {
+    super(message);
+    this.status = status;
+    this.retryAfter = retryAfter;
+  }
+}
+
+let onUnauthorizedCb: (() => void) | null = null;
+
+export function setOnUnauthorized(cb: (() => void) | null) {
+  onUnauthorizedCb = cb;
+}
+
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     credentials: 'same-origin',
@@ -244,7 +262,21 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
     ...init,
   });
   if (!res.ok) {
-    throw new Error(`${res.status} ${res.statusText}`);
+    if (
+      res.status === 401 &&
+      onUnauthorizedCb &&
+      url !== '/api/auth/login' &&
+      url !== '/api/admin/login'
+    ) {
+      onUnauthorizedCb();
+    }
+    const retryHeader = res.headers.get('Retry-After');
+    const retryAfter = retryHeader ? Number.parseInt(retryHeader, 10) : undefined;
+    throw new ApiError(
+      res.status,
+      `${res.status} ${res.statusText}`,
+      Number.isFinite(retryAfter) ? retryAfter : undefined,
+    );
   }
   if (res.status === 204 || res.status === 202) {
     return undefined as unknown as T;

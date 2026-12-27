@@ -1,9 +1,11 @@
-use crate::api::AppState;
+use crate::api::external::RequestContext;
+use crate::api::{AppState, resolve_current_user};
 use crate::scanner::codec::AudioFormat;
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::{Extension, Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
+use axum_extra::extract::CookieJar;
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
@@ -12,11 +14,15 @@ use tokio_util::io::ReaderStream;
 /// Automatically resolves `.upnplay` placeholder tracks to their surviving physical target file.
 pub async fn stream_track(
     State(state): State<AppState>,
+    jar: CookieJar,
+    ctx: Option<Extension<RequestContext>>,
     Path(track_id): Path<i64>,
     headers: HeaderMap,
 ) -> Result<Response, StatusCode> {
-    let row: Option<(String, String, String)> = sqlx::query_as(
+    let row: Option<(String, String, String, String, String)> = sqlx::query_as(
         "SELECT
+            mf.media_folder_id AS orig_folder_id,
+            mf.relative_path AS orig_rel_path,
             COALESCE(target.media_folder_id, mf.media_folder_id) AS folder_id,
             COALESCE(target.relative_path, mf.relative_path) AS rel_path,
             COALESCE(target.codec, mf.codec) AS codec
@@ -30,9 +36,17 @@ pub async fn stream_track(
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    let Some((folder_id, rel_path, codec_str)) = row else {
+    let Some((orig_folder_id, orig_rel_path, folder_id, rel_path, codec_str)) = row else {
         return Err(StatusCode::NOT_FOUND);
     };
+
+    let req_ctx = ctx.map(|e| e.0).unwrap_or_default();
+    let user = resolve_current_user(&state, &jar).await;
+    if (req_ctx.is_external || user.is_authenticated())
+        && !user.path_filter.matches(&orig_folder_id, &orig_rel_path)
+    {
+        return Err(StatusCode::NOT_FOUND);
+    }
 
     let cfg = state.config.load();
     let Some(folder) = cfg.paths.media_folders.iter().find(|f| f.id == folder_id) else {

@@ -1,11 +1,12 @@
-use crate::api::{AppState, require_feature, resolve_current_user};
+use crate::api::external::RequestContext;
+use crate::api::{AppState, require_admin, require_feature, resolve_current_user};
 use crate::art::get_art_asset;
 use crate::config::FeaturesConfig;
 use crate::db::library as db_lib;
 use crate::jobs::JobKind;
 use axum::Json;
 use axum::body::Body;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
 use axum_extra::extract::CookieJar;
@@ -24,14 +25,53 @@ pub struct UiConfigResponse {
     pub is_authenticated: bool,
     pub is_admin: bool,
     pub has_users: bool,
+    pub auth_required: bool,
+}
+
+fn disabled_features() -> FeaturesConfig {
+    FeaturesConfig {
+        upnp_media_server: false,
+        upnp_control_point: false,
+        playlists: false,
+        favorites: false,
+        search: false,
+        stream_counts: false,
+        transcoding: false,
+        deduplication: false,
+        plugins: false,
+        inotify: false,
+        admin_ui: false,
+        tag_writeback: false,
+    }
 }
 
 pub async fn get_ui_config(
     State(state): State<AppState>,
     jar: CookieJar,
+    ctx: Option<Extension<RequestContext>>,
 ) -> Json<UiConfigResponse> {
     let cfg = state.config.load();
+    let req_ctx = ctx.map(|e| e.0).unwrap_or_default();
     let user = resolve_current_user(&state, &jar).await;
+    let has_users = !cfg.effective_users().is_empty();
+
+    if req_ctx.is_external && !user.is_authenticated() {
+        return Json(UiConfigResponse {
+            friendly_name: cfg.server.friendly_name.clone(),
+            library_id: String::new(),
+            default_theme: cfg.ui.default_theme.clone(),
+            default_view: cfg.ui.default_view.clone(),
+            tabs: Vec::new(),
+            features: disabled_features(),
+            username: String::new(),
+            role: "anonymous".to_string(),
+            is_authenticated: false,
+            is_admin: false,
+            has_users,
+            auth_required: true,
+        });
+    }
+
     let admin = cfg.features.admin_ui && user.is_admin();
     Json(UiConfigResponse {
         friendly_name: cfg.server.friendly_name.clone(),
@@ -44,7 +84,8 @@ pub async fn get_ui_config(
         role: user.role.as_str().to_string(),
         is_authenticated: user.is_authenticated(),
         is_admin: admin,
-        has_users: !cfg.effective_users().is_empty(),
+        has_users,
+        auth_required: req_ctx.is_external,
     })
 }
 
@@ -301,9 +342,17 @@ pub async fn serve_art(
     Ok(resp)
 }
 
-pub async fn trigger_refresh(State(state): State<AppState>) -> StatusCode {
+pub async fn trigger_refresh(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    ctx: Option<Extension<RequestContext>>,
+) -> Result<StatusCode, StatusCode> {
+    let req_ctx = ctx.map(|e| e.0).unwrap_or_default();
+    if req_ctx.is_external {
+        require_admin(&state, &jar).await?;
+    }
     state.jobs.enqueue(JobKind::FullScan);
-    StatusCode::ACCEPTED
+    Ok(StatusCode::ACCEPTED)
 }
 
 fn filter_stream_sort<'a>(state: &AppState, sort: Option<&'a str>) -> Option<&'a str> {

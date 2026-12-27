@@ -4,11 +4,13 @@
   import Icon from './lib/Icon.svelte';
   import TrackRow from './lib/TrackRow.svelte';
   import {
+    ApiError,
     api,
     artUrl,
     formatDuration,
     formatTech,
     setLibraryId,
+    setOnUnauthorized,
     type AlbumDetailDto,
     type AlbumDto,
     type ArtCandidateDto,
@@ -95,6 +97,9 @@
   let showLoginModal = $state<boolean>(false);
   let loginUser = $state<string>('');
   let loginPass = $state<string>('');
+  let loginError = $state<string | null>(null);
+  let loginSubmitting = $state<boolean>(false);
+  let wsConn: WebSocket | null = null;
   let shareModal = $state<{
     playlistId: number;
     title: string;
@@ -147,6 +152,7 @@
   } | null>(null);
 
   const currentTrack = $derived(queue[queueIndex] ?? null);
+  const needsAuth = $derived(Boolean(uiConfig?.auth_required && !uiConfig?.is_authenticated));
 
   function showToast(msg: string) {
     toastMsg = msg;
@@ -904,17 +910,125 @@
     }
   }
 
+  function disconnectWebSocket() {
+    if (wsConn) {
+      try {
+        wsConn.close();
+      } catch {}
+      wsConn = null;
+    }
+  }
+
+  function connectWebSocket() {
+    disconnectWebSocket();
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${proto}//${location.host}/api/ws`);
+    ws.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === 'job_started') statusBanner = `Running ${msg.job}...`;
+        else if (msg.type === 'job_progress') statusBanner = msg.message;
+        else if (msg.type === 'job_completed') {
+          statusBanner = null;
+          showToast(msg.message);
+        } else if (msg.type === 'library_updated') {
+          loadTabData();
+        }
+      } catch {}
+    };
+    wsConn = ws;
+  }
+
+  function clearPrivateState() {
+    disconnectWebSocket();
+    if (audioEl) {
+      audioEl.pause();
+      audioEl.removeAttribute('src');
+      audioEl.load();
+    }
+    isPlaying = false;
+    queue = [];
+    queueIndex = 0;
+    currentTime = 0;
+    duration = 0;
+    albums = [];
+    artists = [];
+    tracks = [];
+    filesListing = null;
+    playlists = [];
+    favorites = { artists: [], albums: [], tracks: [], playlists: [] };
+    albumDetail = null;
+    artistDetail = null;
+    artistAllTracks = [];
+    playlistDetail = null;
+    duplicates = [];
+    renderers = [];
+    activeRendererId = null;
+    searchQuery = '';
+    searchResults = null;
+    selectedTrackIds = new Set();
+    selectedDirKeys = new Set();
+    statusBanner = null;
+  }
+
+  async function initializeAppSession() {
+    if (!uiConfig) return;
+    if (uiConfig.library_id) setLibraryId(uiConfig.library_id);
+    const initial = parseLocation(window.location.pathname, uiConfig.tabs, window.location.search);
+    activeTab = initial.tab;
+    filesFolder = initial.filesFolder;
+    filesPath = initial.filesPath;
+    currentScreen = initial.screen;
+    historyIdx = 0;
+    const initialState: RouteState = {
+      screen: cloneScreen(initial.screen),
+      tab: initial.tab,
+      filesFolder: initial.filesFolder,
+      filesPath: initial.filesPath,
+      scrollY: 0,
+      idx: 0,
+    };
+    window.history.replaceState(
+      initialState,
+      '',
+      screenToPath(initial.screen, initial.tab, initial.filesFolder, initial.filesPath),
+    );
+    await loadScreenData(initial.screen);
+
+    if (uiConfig.features.upnp_control_point) {
+      api.renderers().then((r) => (renderers = r)).catch(() => {});
+    }
+    connectWebSocket();
+  }
+
   async function handleLogin(e: Event) {
     e.preventDefault();
+    if (loginSubmitting) return;
+    loginSubmitting = true;
+    loginError = null;
+    const wasAuthGate = needsAuth;
     try {
       await api.login(loginUser, loginPass);
       uiConfig = await api.uiConfig();
       showLoginModal = false;
       loginPass = '';
       showToast(`Signed in as ${uiConfig.username}`);
-      await reloadAfterAuthChange();
-    } catch {
-      showToast('Invalid credentials');
+      if (wasAuthGate) {
+        await initializeAppSession();
+      } else {
+        await reloadAfterAuthChange();
+      }
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 429) {
+        const wait = err.retryAfter ? ` (${err.retryAfter}s)` : '';
+        loginError = `Too many login attempts — please wait${wait}`;
+        showToast(loginError);
+      } else {
+        loginError = 'Invalid username or password';
+        showToast(loginError);
+      }
+    } finally {
+      loginSubmitting = false;
     }
   }
 
@@ -923,7 +1037,11 @@
     uiConfig = await api.uiConfig();
     showHamburger = false;
     showToast('Signed out');
-    await reloadAfterAuthChange();
+    if (uiConfig.auth_required && !uiConfig.is_authenticated) {
+      clearPrivateState();
+    } else {
+      await reloadAfterAuthChange();
+    }
   }
 
   async function openShareModal(pl: PlaylistDto) {
@@ -1296,52 +1414,22 @@
 
   onMount(async () => {
     setupMediaSessionHandlers();
+    setOnUnauthorized(() => {
+      if (uiConfig?.auth_required && uiConfig.is_authenticated) {
+        clearPrivateState();
+        uiConfig = { ...uiConfig, is_authenticated: false, is_admin: false, username: '', role: 'anonymous' };
+        loginError = 'Session expired — please sign in again';
+      }
+    });
     uiConfig = await api.uiConfig();
-    if (uiConfig.library_id) setLibraryId(uiConfig.library_id);
     const savedTheme = (localStorage.getItem('upnplay_theme') as any) || uiConfig.default_theme;
     applyTheme(savedTheme);
     viewMode = (localStorage.getItem('upnplay_view') as any) || uiConfig.default_view;
-    const initial = parseLocation(window.location.pathname, uiConfig.tabs, window.location.search);
-    activeTab = initial.tab;
-    filesFolder = initial.filesFolder;
-    filesPath = initial.filesPath;
-    currentScreen = initial.screen;
-    historyIdx = 0;
-    const initialState: RouteState = {
-      screen: cloneScreen(initial.screen),
-      tab: initial.tab,
-      filesFolder: initial.filesFolder,
-      filesPath: initial.filesPath,
-      scrollY: 0,
-      idx: 0,
-    };
-    window.history.replaceState(
-      initialState,
-      '',
-      screenToPath(initial.screen, initial.tab, initial.filesFolder, initial.filesPath),
-    );
-    await loadScreenData(initial.screen);
-
-    if (uiConfig.features.upnp_control_point) {
-      api.renderers().then((r) => (renderers = r)).catch(() => {});
+    if (uiConfig.auth_required && !uiConfig.is_authenticated) {
+      document.title = `Sign In — ${uiConfig.friendly_name}`;
+      return;
     }
-
-    // Live WebSocket events
-    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${proto}//${location.host}/api/ws`);
-    ws.onmessage = (ev) => {
-      try {
-        const msg = JSON.parse(ev.data);
-        if (msg.type === 'job_started') statusBanner = `Running ${msg.job}...`;
-        else if (msg.type === 'job_progress') statusBanner = msg.message;
-        else if (msg.type === 'job_completed') {
-          statusBanner = null;
-          showToast(msg.message);
-        } else if (msg.type === 'library_updated') {
-          loadTabData();
-        }
-      } catch {}
-    };
+    await initializeAppSession();
   });
 </script>
 
@@ -1388,6 +1476,39 @@
   style="display:none"
 ></audio>
 
+{#if needsAuth}
+  <div class="auth-gate">
+    <form class="auth-card" onsubmit={handleLogin}>
+      <div class="auth-brand">{uiConfig?.friendly_name ?? 'UPnPlay'}</div>
+      <p class="auth-sub">Sign in to access this music library.</p>
+      {#if !uiConfig?.has_users}
+        <p class="auth-error">No users are configured on this server.</p>
+      {:else}
+        {#if loginError}
+          <p class="auth-error">{loginError}</p>
+        {/if}
+        <input
+          placeholder="Username"
+          autocomplete="username"
+          bind:value={loginUser}
+          disabled={loginSubmitting}
+          required
+        />
+        <input
+          type="password"
+          placeholder="Password"
+          autocomplete="current-password"
+          bind:value={loginPass}
+          disabled={loginSubmitting}
+          required
+        />
+        <button type="submit" class="pill-btn primary full" disabled={loginSubmitting}>
+          {loginSubmitting ? 'Signing in...' : 'Sign In'}
+        </button>
+      {/if}
+    </form>
+  </div>
+{:else if uiConfig}
 <div class="shell">
   <!-- Top Header -->
   <header class="topbar">
@@ -1436,10 +1557,12 @@
         </button>
         {#if showHamburger}
           <div class="popover" transition:fly={{ y: -6, duration: 180 }} onclick={(e) => e.stopPropagation()}>
-            <button onclick={async () => { showHamburger = false; await api.refresh(); showToast('Library refresh started'); }}>
-              <Icon name="refresh" size={15} />
-              <span>Refresh Library</span>
-            </button>
+            {#if !uiConfig?.auth_required || uiConfig?.is_admin}
+              <button onclick={async () => { showHamburger = false; await api.refresh(); showToast('Library refresh started'); }}>
+                <Icon name="refresh" size={15} />
+                <span>Refresh Library</span>
+              </button>
+            {/if}
             <div class="popover-label">Theme</div>
             <div class="theme-row">
               {#each ['light', 'dark', 'system'] as t}
@@ -2784,8 +2907,61 @@
     <div class="toast" transition:fly={{ y: 20, duration: 180 }}>{toastMsg}</div>
   {/if}
 </div>
+{/if}
 
 <style>
+  .auth-gate {
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+  }
+  .auth-card {
+    width: 100%;
+    max-width: 360px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: 18px;
+    padding: 28px 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    box-shadow: 0 20px 48px rgba(0, 0, 0, 0.28);
+  }
+  .auth-brand {
+    font-size: 1.35rem;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+  }
+  .auth-sub {
+    margin: 0 0 4px;
+    font-size: 0.9rem;
+    color: var(--text-secondary);
+  }
+  .auth-error {
+    margin: 0;
+    padding: 8px 10px;
+    border-radius: 10px;
+    font-size: 0.85rem;
+    background: rgba(239, 68, 68, 0.14);
+    color: #f87171;
+    border: 1px solid rgba(239, 68, 68, 0.3);
+  }
+  .auth-card input {
+    width: 100%;
+    padding: 10px 12px;
+    border-radius: 10px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface-alt);
+    color: var(--text-primary);
+    font: inherit;
+    box-sizing: border-box;
+  }
+  .auth-card input:focus {
+    outline: none;
+    border-color: var(--accent);
+  }
   .shell {
     min-height: 100vh;
     padding-bottom: 92px;

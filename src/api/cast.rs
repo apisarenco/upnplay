@@ -1,7 +1,9 @@
+use crate::api::external::RequestContext;
 use crate::api::{AppState, require_feature};
 use crate::upnp::control_point::MediaRenderer;
+use crate::upnp::ssdp::resolve_advertised_ip;
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Extension, Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use serde::Deserialize;
 
@@ -21,6 +23,7 @@ pub struct PlayQueueReq {
 
 pub async fn play_queue(
     State(state): State<AppState>,
+    ctx: Option<Extension<RequestContext>>,
     Path(renderer_id): Path<String>,
     headers: HeaderMap,
     Json(body): Json<PlayQueueReq>,
@@ -33,7 +36,8 @@ pub async fn play_queue(
     else {
         return Err(StatusCode::NOT_FOUND);
     };
-    dispatch_track(&state, &headers, &renderer_id, track_id).await
+    let is_external = ctx.map(|e| e.0.is_external).unwrap_or(false);
+    dispatch_track(&state, &headers, is_external, &renderer_id, track_id).await
 }
 
 pub async fn transport_play(
@@ -64,6 +68,7 @@ pub async fn transport_pause(
 
 pub async fn transport_next(
     State(state): State<AppState>,
+    ctx: Option<Extension<RequestContext>>,
     Path(renderer_id): Path<String>,
     headers: HeaderMap,
 ) -> Result<StatusCode, StatusCode> {
@@ -71,11 +76,13 @@ pub async fn transport_next(
     let Some(tid) = state.control_point.step_queue(&renderer_id, 1).await else {
         return Err(StatusCode::NOT_FOUND);
     };
-    dispatch_track(&state, &headers, &renderer_id, tid).await
+    let is_external = ctx.map(|e| e.0.is_external).unwrap_or(false);
+    dispatch_track(&state, &headers, is_external, &renderer_id, tid).await
 }
 
 pub async fn transport_prev(
     State(state): State<AppState>,
+    ctx: Option<Extension<RequestContext>>,
     Path(renderer_id): Path<String>,
     headers: HeaderMap,
 ) -> Result<StatusCode, StatusCode> {
@@ -83,7 +90,8 @@ pub async fn transport_prev(
     let Some(tid) = state.control_point.step_queue(&renderer_id, -1).await else {
         return Err(StatusCode::NOT_FOUND);
     };
-    dispatch_track(&state, &headers, &renderer_id, tid).await
+    let is_external = ctx.map(|e| e.0.is_external).unwrap_or(false);
+    dispatch_track(&state, &headers, is_external, &renderer_id, tid).await
 }
 
 #[derive(Deserialize)]
@@ -159,6 +167,7 @@ pub async fn queue_append(
 async fn dispatch_track(
     state: &AppState,
     headers: &HeaderMap,
+    is_external: bool,
     renderer_id: &str,
     track_id: i64,
 ) -> Result<StatusCode, StatusCode> {
@@ -176,11 +185,17 @@ async fn dispatch_track(
     let Some((title, artist, album)) = row else {
         return Err(StatusCode::NOT_FOUND);
     };
-    let host = headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("localhost:8080");
-    let stream_url = format!("http://{host}/stream/{track_id}");
+    let stream_url = if is_external {
+        let cfg = state.config.load();
+        let lan_ip = resolve_advertised_ip(&cfg.server.listen_ip);
+        format!("http://{lan_ip}:{}/stream/{track_id}", cfg.server.http_port)
+    } else {
+        let host = headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("localhost:8080");
+        format!("http://{host}/stream/{track_id}")
+    };
 
     state
         .control_point

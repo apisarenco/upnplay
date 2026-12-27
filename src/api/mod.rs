@@ -1,11 +1,13 @@
 pub mod admin;
 pub mod cast;
+pub mod external;
 pub mod library;
 pub mod playlists;
 pub mod spa;
 pub mod stream;
 pub mod ws;
 
+use crate::api::external::{LoginRateLimiter, external_access_middleware};
 use crate::auth::{LEGACY_SESSION_COOKIE_NAME, SESSION_COOKIE_NAME};
 use crate::config::{ANONYMOUS_USERNAME, AppConfig, PathFilter, UserRole};
 use crate::db::Database;
@@ -14,11 +16,12 @@ use crate::upnp::control_point::ControlPoint;
 use crate::upnp::media_server;
 use arc_swap::ArcSwap;
 use axum::Router;
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::middleware;
 use axum::routing::{delete, get, patch, post, put};
 use axum_extra::extract::CookieJar;
 use std::sync::Arc;
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
 
 #[derive(Clone)]
@@ -28,6 +31,7 @@ pub struct AppState {
     pub jobs: Arc<JobExecutor>,
     pub control_point: Arc<ControlPoint>,
     pub udn: String,
+    pub login_limiter: Arc<LoginRateLimiter>,
 }
 
 pub fn require_feature(enabled: bool) -> Result<(), StatusCode> {
@@ -133,7 +137,22 @@ pub async fn require_admin(state: &AppState, jar: &CookieJar) -> Result<(), Stat
 }
 
 pub fn build_api_router(state: AppState) -> Router {
-    Router::new()
+    build_api_router_with_external(state, false)
+}
+
+pub fn build_api_router_with_external(state: AppState, force_external: bool) -> Router {
+    let cors_origins: Vec<HeaderValue> = state
+        .config
+        .load()
+        .external_access
+        .cors_allowed_origins
+        .iter()
+        .filter_map(|o| HeaderValue::from_str(o.trim()).ok())
+        .collect();
+
+    let mw_state = (state.clone(), force_external);
+
+    let router = Router::new()
         .route("/api/health", get(|| async { "ok" }))
         .route("/api/ui-config", get(library::get_ui_config))
         .route("/api/albums", get(library::get_albums))
@@ -260,7 +279,29 @@ pub fn build_api_router(state: AppState) -> Router {
         .route("/api/ws", get(ws::ws_handler))
         // Embedded Svelte 5 SPA fallback
         .fallback(spa::serve_spa)
-        .layer(CorsLayer::permissive())
+        .layer(middleware::from_fn_with_state(
+            mw_state,
+            external_access_middleware,
+        ))
         .layer(TraceLayer::new_for_http())
-        .with_state(state)
+        .with_state(state);
+
+    if cors_origins.is_empty() {
+        router
+    } else {
+        router.layer(
+            CorsLayer::new()
+                .allow_origin(AllowOrigin::list(cors_origins))
+                .allow_methods([
+                    Method::GET,
+                    Method::POST,
+                    Method::PUT,
+                    Method::PATCH,
+                    Method::DELETE,
+                    Method::OPTIONS,
+                ])
+                .allow_headers([header::CONTENT_TYPE, header::ACCEPT])
+                .allow_credentials(true),
+        )
+    }
 }

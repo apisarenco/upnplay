@@ -8,6 +8,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub server: ServerConfig,
     #[serde(default)]
+    pub external_access: ExternalAccessConfig,
+    #[serde(default)]
     pub paths: PathsConfig,
     #[serde(default)]
     pub features: FeaturesConfig,
@@ -29,6 +31,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             server: ServerConfig::default(),
+            external_access: ExternalAccessConfig::default(),
             paths: PathsConfig::default(),
             features: FeaturesConfig::default(),
             ui: UiConfig::default(),
@@ -47,6 +50,8 @@ pub struct ServerConfig {
     pub listen_ip: String,
     #[serde(default = "default_http_port")]
     pub http_port: u16,
+    #[serde(default)]
+    pub external_http_port: Option<u16>,
     #[serde(default = "default_ssdp_interface")]
     pub ssdp_interface: String,
     #[serde(default = "default_friendly_name")]
@@ -62,12 +67,53 @@ impl Default for ServerConfig {
         Self {
             listen_ip: default_listen_ip(),
             http_port: default_http_port(),
+            external_http_port: None,
             ssdp_interface: default_ssdp_interface(),
             friendly_name: default_friendly_name(),
             icon_path: None,
             udn: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExternalHeaderRule {
+    /// Header name (matched case-insensitively), e.g. "X-UPnPlay-External" or "CF-Connecting-IP".
+    pub name: String,
+    /// Optional exact value match. If omitted/None, any non-empty header value classifies the request as external.
+    #[serde(default)]
+    pub value: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExternalAccessConfig {
+    /// Requests arriving on the main `http_port` matching any rule are classified as external.
+    #[serde(default)]
+    pub headers: Vec<ExternalHeaderRule>,
+    /// Maximum login attempts per minute per client IP (0 disables rate limiting).
+    #[serde(default = "default_login_rate_limit")]
+    pub login_rate_limit_per_minute: u32,
+    /// Mark session cookies `Secure` when `X-Forwarded-Proto: https` (or Cloudflare HTTPS) is present.
+    #[serde(default = "default_true")]
+    pub trust_forwarded_proto: bool,
+    /// Optional explicit CORS allowed origins. Empty = same-origin only.
+    #[serde(default)]
+    pub cors_allowed_origins: Vec<String>,
+}
+
+impl Default for ExternalAccessConfig {
+    fn default() -> Self {
+        Self {
+            headers: Vec::new(),
+            login_rate_limit_per_minute: default_login_rate_limit(),
+            trust_forwarded_proto: true,
+            cors_allowed_origins: Vec::new(),
+        }
+    }
+}
+
+fn default_login_rate_limit() -> u32 {
+    10
 }
 
 fn default_listen_ip() -> String {
@@ -576,6 +622,11 @@ impl AppConfig {
         {
             self.server.http_port = parsed;
         }
+        if let Ok(port) = std::env::var("UPNPLAY_EXTERNAL_HTTP_PORT")
+            && let Ok(parsed) = port.parse::<u16>()
+        {
+            self.server.external_http_port = Some(parsed);
+        }
         if let Ok(db) = std::env::var("UPNPLAY_DB_PATH") {
             self.paths.db_path = PathBuf::from(db);
         }
@@ -625,6 +676,11 @@ impl AppConfig {
             self.is_plugin_enabled(name)
                 && self.plugin_auto_mode(name) == PluginAutoMode::FullOverride
         })
+    }
+
+    /// Returns true if external internet access is configured via a dedicated port or header rules.
+    pub fn has_external_access_configured(&self) -> bool {
+        self.server.external_http_port.is_some() || !self.external_access.headers.is_empty()
     }
 
     /// Returns the effective list of login-capable users (`Admin` or `User`).
@@ -794,6 +850,39 @@ users:
         assert_eq!(
             cfg.effective_tabs_for(None),
             vec!["albums", "artists", "tracks", "playlists"]
+        );
+    }
+
+    #[test]
+    fn external_access_config_parses_port_and_headers() {
+        let cfg: AppConfig = serde_yaml::from_str(
+            r#"
+server:
+  http_port: 8080
+  external_http_port: 8081
+external_access:
+  headers:
+    - name: "X-UPnPlay-External"
+      value: "1"
+    - name: "CF-Connecting-IP"
+  login_rate_limit_per_minute: 5
+  trust_forwarded_proto: true
+  cors_allowed_origins:
+    - "https://music.example.com"
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.server.external_http_port, Some(8081));
+        assert!(cfg.has_external_access_configured());
+        assert_eq!(cfg.external_access.headers.len(), 2);
+        assert_eq!(cfg.external_access.headers[0].name, "X-UPnPlay-External");
+        assert_eq!(cfg.external_access.headers[0].value.as_deref(), Some("1"));
+        assert_eq!(cfg.external_access.headers[1].name, "CF-Connecting-IP");
+        assert_eq!(cfg.external_access.headers[1].value, None);
+        assert_eq!(cfg.external_access.login_rate_limit_per_minute, 5);
+        assert_eq!(
+            cfg.external_access.cors_allowed_origins,
+            vec!["https://music.example.com"]
         );
     }
 }

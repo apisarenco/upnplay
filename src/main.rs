@@ -1,7 +1,8 @@
 use anyhow::{Result, bail};
 use arc_swap::ArcSwap;
 use clap::{Parser, Subcommand};
-use upnplay::api::{AppState, build_api_router};
+use upnplay::api::external::LoginRateLimiter;
+use upnplay::api::{AppState, build_api_router, build_api_router_with_external};
 use upnplay::auth::{hash_password, warn_if_cleartext_passwords};
 use upnplay::config::AppConfig;
 use upnplay::db::Database;
@@ -16,7 +17,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
-use tracing::info;
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -94,6 +95,24 @@ fn run_check_config(config_path: &PathBuf) -> Result<()> {
         "  Listen: {}:{} ({})",
         cfg.server.listen_ip, cfg.server.http_port, cfg.server.friendly_name
     );
+    if let Some(ext_port) = cfg.server.external_http_port {
+        println!(
+            "  External listen: {}:{} (all requests treated as external)",
+            cfg.server.listen_ip, ext_port
+        );
+    }
+    if !cfg.external_access.headers.is_empty() {
+        println!(
+            "  External header rules: {}",
+            cfg.external_access.headers.len()
+        );
+        for rule in &cfg.external_access.headers {
+            match &rule.value {
+                Some(v) => println!("    - {}: {}", rule.name, v),
+                None => println!("    - {} (any non-empty value)", rule.name),
+            }
+        }
+    }
     println!("  Media folders: {}", cfg.paths.media_folders.len());
     for mf in &cfg.paths.media_folders {
         println!("    - {}: {}", mf.id, mf.path.display());
@@ -155,10 +174,28 @@ async fn main() -> Result<()> {
     };
 
     warn_if_cleartext_passwords(&cfg);
+    if cfg.has_external_access_configured() && cfg.effective_users().is_empty() {
+        warn!(
+            "external access is configured, but no users are defined in config.yaml; external clients will be unable to sign in"
+        );
+    }
 
     let db = Database::connect(&cfg.paths.db_path).await?;
     let udn = db.get_or_create_udn(cfg.server.udn.as_deref()).await?;
     let bind_addr: SocketAddr = format!("{}:{}", cfg.server.listen_ip, cfg.server.http_port).parse()?;
+    let external_bind_addr: Option<SocketAddr> = match cfg.server.external_http_port {
+        Some(port) if port != cfg.server.http_port => {
+            Some(format!("{}:{}", cfg.server.listen_ip, port).parse()?)
+        }
+        Some(port) => {
+            warn!(
+                port = port,
+                "server.external_http_port equals server.http_port; ignoring duplicate external listener"
+            );
+            None
+        }
+        None => None,
+    };
     let has_media = !cfg.paths.media_folders.is_empty();
 
     let shared_cfg = Arc::new(ArcSwap::from_pointee(cfg));
@@ -186,17 +223,42 @@ async fn main() -> Result<()> {
         jobs,
         control_point,
         udn: udn.clone(),
+        login_limiter: Arc::new(LoginRateLimiter::new()),
     };
 
-    let app = build_api_router(state);
+    let app = build_api_router(state.clone());
     let listener = TcpListener::bind(bind_addr).await?;
     info!(addr = %bind_addr, udn = %udn, "UPnPlay listening");
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            shutdown.cancelled().await;
-        })
-        .await?;
+    if let Some(ext_addr) = external_bind_addr {
+        let ext_app = build_api_router_with_external(state, true);
+        let ext_listener = TcpListener::bind(ext_addr).await?;
+        info!(addr = %ext_addr, "UPnPlay external-only listener active");
+
+        let main_shutdown = shutdown.clone();
+        let ext_shutdown = shutdown.clone();
+        let main_fut = async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    main_shutdown.cancelled().await;
+                })
+                .await
+        };
+        let ext_fut = async move {
+            axum::serve(ext_listener, ext_app)
+                .with_graceful_shutdown(async move {
+                    ext_shutdown.cancelled().await;
+                })
+                .await
+        };
+        tokio::try_join!(main_fut, ext_fut)?;
+    } else {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                shutdown.cancelled().await;
+            })
+            .await?;
+    }
 
     db.checkpoint_wal().await?;
     info!("UPnPlay shutdown complete");

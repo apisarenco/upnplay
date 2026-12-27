@@ -1,3 +1,4 @@
+use crate::api::external::{RequestContext, extract_client_key};
 use crate::api::{AppState, is_admin, require_admin, require_feature};
 use crate::art::store_art_asset;
 use crate::auth::{
@@ -10,9 +11,9 @@ use crate::plugins::PluginInfo;
 use crate::scanner::hash::xxhash64_bytes;
 use axum::Json;
 use axum::body::Body;
-use axum::extract::{Multipart, Path, Query, State};
-use axum::http::{HeaderValue, StatusCode, header};
-use axum::response::Response;
+use axum::extract::{Extension, Multipart, Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use axum_extra::extract::CookieJar;
 use axum_extra::extract::cookie::{Cookie, SameSite};
 use lofty::file::TaggedFileExt;
@@ -31,11 +32,27 @@ pub struct LoginReq {
 pub async fn login(
     State(state): State<AppState>,
     jar: CookieJar,
+    headers: HeaderMap,
+    ctx: Option<Extension<RequestContext>>,
     Json(body): Json<LoginReq>,
-) -> Result<(CookieJar, StatusCode), StatusCode> {
+) -> Result<(CookieJar, StatusCode), Response> {
     let cfg = state.config.load();
+    let req_ctx = ctx.map(|e| e.0).unwrap_or_default();
+
+    let client_key = extract_client_key(&headers);
+    if let Err(retry_after) = state
+        .login_limiter
+        .check_and_record(&client_key, cfg.external_access.login_rate_limit_per_minute)
+    {
+        let mut resp = StatusCode::TOO_MANY_REQUESTS.into_response();
+        if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
+            resp.headers_mut().insert(header::RETRY_AFTER, val);
+        }
+        return Err(resp);
+    }
+
     let Some(user) = verify_user_credentials(&cfg, &body.username, &body.password) else {
-        return Err(StatusCode::UNAUTHORIZED);
+        return Err(StatusCode::UNAUTHORIZED.into_response());
     };
 
     let token = generate_session_token();
@@ -47,13 +64,16 @@ pub async fn login(
     .bind(&user.username)
     .execute(&state.db.write)
     .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
 
-    let cookie = Cookie::build((SESSION_COOKIE_NAME, token))
+    let mut cookie_builder = Cookie::build((SESSION_COOKIE_NAME, token))
         .path("/")
         .http_only(true)
-        .same_site(SameSite::Lax)
-        .build();
+        .same_site(SameSite::Lax);
+    if req_ctx.is_https {
+        cookie_builder = cookie_builder.secure(true);
+    }
+    let cookie = cookie_builder.build();
 
     let jar = jar.remove(Cookie::from(LEGACY_SESSION_COOKIE_NAME));
     Ok((jar.add(cookie), StatusCode::NO_CONTENT))

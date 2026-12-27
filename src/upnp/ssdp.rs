@@ -221,7 +221,7 @@ fn extract_header<'a>(msg: &'a str, name: &str) -> Option<&'a str> {
     None
 }
 
-fn resolve_advertised_ip(listen_ip: &str) -> String {
+pub fn resolve_advertised_ip(listen_ip: &str) -> String {
     if listen_ip != "0.0.0.0" && !listen_ip.is_empty() {
         return listen_ip.to_string();
     }
