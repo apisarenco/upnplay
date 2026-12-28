@@ -1,8 +1,9 @@
 use arc_swap::ArcSwap;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use upnplay::api::{AppState, build_api_router};
-use upnplay::config::{AppConfig, MediaFolderConfig};
+use upnplay::api::external::LoginRateLimiter;
+use upnplay::api::{AppState, CurrentUser, build_api_router};
+use upnplay::config::{AppConfig, MediaFolderConfig, UserConfig, UserRole};
 use upnplay::db::Database;
 use upnplay::jobs::JobExecutor;
 use upnplay::scanner::placeholder::{PlaceholderFile, write_placeholder};
@@ -26,6 +27,7 @@ async fn test_app(cfg: AppConfig) -> (axum::Router, Database, CancellationToken)
         jobs,
         control_point: cp,
         udn,
+        login_limiter: Arc::new(LoginRateLimiter::new()),
     };
     (build_api_router(state), db, shutdown)
 }
@@ -168,11 +170,12 @@ async fn placeholder_upnplay_preserves_album_tracklist_on_fresh_scan() {
     let stats = scan_all_folders(&db, &cfg).await.unwrap();
     assert_eq!(stats.placeholders_resolved, 1);
 
-    let albums = upnplay::db::library::list_albums(&db, None, None).await.unwrap();
+    let anon = CurrentUser::anonymous(&cfg);
+    let albums = upnplay::db::library::list_albums(&db, &anon, None, None).await.unwrap();
     assert_eq!(albums.len(), 1);
     assert_eq!(albums[0].title, "Ladies & Gentlemen");
 
-    let detail = upnplay::db::library::get_album_detail(&db, albums[0].id)
+    let detail = upnplay::db::library::get_album_detail(&db, &anon, albums[0].id)
         .await
         .unwrap()
         .unwrap();
@@ -230,4 +233,441 @@ async fn upnp_device_xml_advertises_and_serves_configured_icon() {
     assert_eq!(decoded.height(), 120);
 
     shutdown.cancel();
+}
+
+#[tokio::test]
+async fn rescan_preserves_artist_and_album_ids_and_merges_converging_entries() {
+    let dir = tempdir().unwrap();
+    let media = dir.path().join("media");
+    std::fs::create_dir_all(media.join("dirA")).unwrap();
+    std::fs::create_dir_all(media.join("dirB")).unwrap();
+
+    let ph_a_path = media.join("dirA/01.mp3.upnplay");
+    let ph_a = PlaceholderFile {
+        version: 1,
+        target_media_folder_id: "main".into(),
+        target_relative_path: "dirA/01.flac".into(),
+        target_xxhash64: "aaaa1111".into(),
+        title: "Track 1".into(),
+        artist: "Zemfira".into(),
+        album: "Prosti".into(),
+        album_artist: Some("Zemfira".into()),
+        year: Some(2000),
+        disc_number: Some(1),
+        disc_subtitle: None,
+        track_number: Some(1),
+    };
+    write_placeholder(&ph_a_path, &ph_a).unwrap();
+
+    let mut cfg = AppConfig::default();
+    cfg.paths.db_path = dir.path().join("rescan_preserve.sqlite");
+    cfg.paths.media_folders = vec![MediaFolderConfig {
+        id: "main".into(),
+        path: media.clone(),
+    }];
+
+    let db = Database::connect(&cfg.paths.db_path).await.unwrap();
+    scan_all_folders(&db, &cfg).await.unwrap();
+
+    let (orig_track_id, orig_artist_id, orig_album_id): (i64, i64, i64) =
+        sqlx::query_as("SELECT id, artist_id, album_id FROM tracks LIMIT 1")
+            .fetch_one(&db.read)
+            .await
+            .unwrap();
+
+    // Add favorite for alice and add track to a playlist
+    sqlx::query(
+        "INSERT INTO favorites (username, entity_type, entity_id) VALUES
+         ('alice', 'artist', ?),
+         ('alice', 'album', ?)",
+    )
+    .bind(orig_artist_id)
+    .bind(orig_album_id)
+    .execute(&db.write)
+    .await
+    .unwrap();
+    let pl_id: i64 = sqlx::query_scalar("INSERT INTO playlists (title) VALUES ('Favs') RETURNING id")
+        .fetch_one(&db.write)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO playlist_tracks (playlist_id, track_id, position) VALUES (?, ?, 0)")
+        .bind(pl_id)
+        .bind(orig_track_id)
+        .execute(&db.write)
+        .await
+        .unwrap();
+
+    // Update tags to a brand-new Unicode name (simulating KOI-8 encoding fix) and re-scan
+    let mut ph_a_fixed = ph_a.clone();
+    ph_a_fixed.artist = "Земфира".into();
+    ph_a_fixed.album_artist = Some("Земфира".into());
+    ph_a_fixed.album = "Прости меня моя любовь".into();
+    write_placeholder(&ph_a_path, &ph_a_fixed).unwrap();
+
+    scan_all_folders(&db, &cfg).await.unwrap();
+
+    // Verify original artist_id and album_id were PRESERVED in-place!
+    let (new_artist_id, new_album_id): (i64, i64) =
+        sqlx::query_as("SELECT artist_id, album_id FROM tracks WHERE id = ?")
+            .bind(orig_track_id)
+            .fetch_one(&db.read)
+            .await
+            .unwrap();
+    assert_eq!(new_artist_id, orig_artist_id);
+    assert_eq!(new_album_id, orig_album_id);
+
+    // Favorites & playlist remain intact
+    let fav_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM favorites WHERE username = 'alice' AND ((entity_type = 'artist' AND entity_id = ?) OR (entity_type = 'album' AND entity_id = ?))",
+    )
+    .bind(orig_artist_id)
+    .bind(orig_album_id)
+    .fetch_one(&db.read)
+    .await
+    .unwrap();
+    assert_eq!(fav_count, 2);
+
+    // Now add a second release with a different artist/album spelling, favorite for bob, then converge tags
+    let ph_b_path = media.join("dirB/02.mp3.upnplay");
+    let ph_b = PlaceholderFile {
+        version: 1,
+        target_media_folder_id: "main".into(),
+        target_relative_path: "dirB/02.flac".into(),
+        target_xxhash64: "bbbb2222".into(),
+        title: "Track 2".into(),
+        artist: "Zемфира".into(),
+        album: "Prosti (2000)".into(),
+        album_artist: Some("Zемфира".into()),
+        year: Some(2000),
+        disc_number: Some(1),
+        disc_subtitle: None,
+        track_number: Some(2),
+    };
+    write_placeholder(&ph_b_path, &ph_b).unwrap();
+    scan_all_folders(&db, &cfg).await.unwrap();
+
+    let (b_artist_id, b_album_id): (i64, i64) = sqlx::query_as(
+        "SELECT artist_id, album_id FROM tracks WHERE id != ? LIMIT 1",
+    )
+    .bind(orig_track_id)
+    .fetch_one(&db.read)
+    .await
+    .unwrap();
+    assert_ne!(b_artist_id, orig_artist_id);
+    assert_ne!(b_album_id, orig_album_id);
+
+    sqlx::query(
+        "INSERT INTO favorites (username, entity_type, entity_id) VALUES
+         ('bob', 'artist', ?),
+         ('bob', 'album', ?)",
+    )
+    .bind(b_artist_id)
+    .bind(b_album_id)
+    .execute(&db.write)
+    .await
+    .unwrap();
+
+    // Update dirB's tags to converge onto Земфира / Прости меня моя любовь and re-scan
+    let mut ph_b_fixed = ph_b.clone();
+    ph_b_fixed.artist = "ЗЕМФИРА".into(); // uppercase Cyrillic should normalize identically!
+    ph_b_fixed.album_artist = Some("ЗЕМФИРА".into());
+    ph_b_fixed.album = "ПРОСТИ МЕНЯ МОЯ ЛЮБОВЬ".into();
+    write_placeholder(&ph_b_path, &ph_b_fixed).unwrap();
+    scan_all_folders(&db, &cfg).await.unwrap();
+
+    // Only 1 artist and 1 album remain, and both alice & bob's favorites are preserved
+    let artist_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM artists")
+        .fetch_one(&db.read)
+        .await
+        .unwrap();
+    let album_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM albums")
+        .fetch_one(&db.read)
+        .await
+        .unwrap();
+    assert_eq!(artist_count, 1);
+    assert_eq!(album_count, 1);
+
+    let fav_users: Vec<String> = sqlx::query_scalar(
+        "SELECT username FROM favorites WHERE entity_type = 'album' AND entity_id = ? ORDER BY username",
+    )
+    .bind(orig_album_id)
+    .fetch_all(&db.read)
+    .await
+    .unwrap();
+    assert_eq!(fav_users, vec!["alice", "bob"]);
+}
+
+#[tokio::test]
+async fn admin_edit_artist_and_album_conflict_and_confirm_merge() {
+    let dir = tempdir().unwrap();
+    let mut cfg = AppConfig::default();
+    cfg.paths.db_path = dir.path().join("admin_merge.sqlite");
+    cfg.users.push(UserConfig {
+        username: "admin".into(),
+        password: "secret123".into(),
+        role: UserRole::Admin,
+        include_paths: Vec::new(),
+        exclude_paths: Vec::new(),
+        tabs: None,
+    });
+
+    let (app, db, shutdown) = test_app(cfg).await;
+
+    // Log in as admin to obtain session cookie
+    let login_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/login")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"username":"admin","password":"secret123"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login_resp.status(), StatusCode::NO_CONTENT);
+    let cookie = login_resp
+        .headers()
+        .get_all(axum::http::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|s| s.starts_with("upnplay_session="))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // Seed two artists and albums
+    let ar1: i64 = sqlx::query_scalar(
+        "INSERT INTO artists (cached_name, normalized_name) VALUES ('Zemfira', 'zemfira') RETURNING id",
+    )
+    .fetch_one(&db.write)
+    .await
+    .unwrap();
+    let ar2: i64 = sqlx::query_scalar(
+        "INSERT INTO artists (cached_name, normalized_name) VALUES ('Земфира', 'земфира') RETURNING id",
+    )
+    .fetch_one(&db.write)
+    .await
+    .unwrap();
+    let al1: i64 = sqlx::query_scalar(
+        "INSERT INTO albums (album_artist_id, cached_title, normalized_title) VALUES (?, 'Альбом', 'альбом') RETURNING id",
+    )
+    .bind(ar1)
+    .fetch_one(&db.write)
+    .await
+    .unwrap();
+    let al2: i64 = sqlx::query_scalar(
+        "INSERT INTO albums (album_artist_id, cached_title, normalized_title) VALUES (?, 'Альбом', 'альбом') RETURNING id",
+    )
+    .bind(ar2)
+    .fetch_one(&db.write)
+    .await
+    .unwrap();
+    let al3: i64 = sqlx::query_scalar(
+        "INSERT INTO albums (album_artist_id, cached_title, normalized_title) VALUES (?, 'Альбом 2', 'альбом 2') RETURNING id",
+    )
+    .bind(ar2)
+    .fetch_one(&db.write)
+    .await
+    .unwrap();
+
+    sqlx::query("INSERT INTO favorites (username, entity_type, entity_id) VALUES ('alice', 'artist', ?)")
+        .bind(ar1)
+        .execute(&db.write)
+        .await
+        .unwrap();
+
+    // 1. Rename artist ar1 -> "Земфира" without confirm_merge => 409 Conflict
+    let conflict_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/admin/artists/{ar1}"))
+                .header("content-type", "application/json")
+                .header("cookie", &cookie)
+                .body(Body::from(r#"{"name":"Земфира"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(conflict_resp.status(), StatusCode::CONFLICT);
+    let cbody: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(conflict_resp.into_body(), 1024 * 64)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cbody["conflict"], true);
+    assert_eq!(cbody["entity_type"], "artist");
+    assert_eq!(cbody["target_id"], ar2);
+    assert_eq!(cbody["target_name"], "Земфира");
+
+    // 2. Confirm merge => 200 OK { id: ar2, merged: true }
+    let merge_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/admin/artists/{ar1}"))
+                .header("content-type", "application/json")
+                .header("cookie", &cookie)
+                .body(Body::from(r#"{"name":"Земфира","confirm_merge":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(merge_resp.status(), StatusCode::OK);
+    let mbody: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(merge_resp.into_body(), 1024 * 64)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(mbody["id"], ar2);
+    assert_eq!(mbody["merged"], true);
+
+    // alice's favorite migrated to ar2, and al1/al2 cascade-merged into a single album
+    let fav_migrated: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM favorites WHERE username = 'alice' AND entity_type = 'artist' AND entity_id = ?",
+    )
+    .bind(ar2)
+    .fetch_one(&db.read)
+    .await
+    .unwrap();
+    assert_eq!(fav_migrated, 1);
+
+    let remaining_albums: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM albums")
+        .fetch_one(&db.read)
+        .await
+        .unwrap();
+    assert_eq!(remaining_albums, 2); // merged(al1, al2) + al3
+
+    // 3. Rename al3 -> "Альбом" without confirm_merge => 409 Conflict
+    let al_conflict = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/admin/albums/{al3}"))
+                .header("content-type", "application/json")
+                .header("cookie", &cookie)
+                .body(Body::from(r#"{"title":"Альбом"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(al_conflict.status(), StatusCode::CONFLICT);
+    let al_cbody: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(al_conflict.into_body(), 1024 * 64)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(al_cbody["entity_type"], "album");
+    assert_eq!(al_cbody["target_name"], "Альбом");
+
+    // 4. Confirm album merge => 200 OK, only 1 album left
+    let al_merge = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/admin/albums/{al3}"))
+                .header("content-type", "application/json")
+                .header("cookie", &cookie)
+                .body(Body::from(r#"{"title":"Альбом","confirm_merge":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(al_merge.status(), StatusCode::OK);
+    let final_albums: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM albums")
+        .fetch_one(&db.read)
+        .await
+        .unwrap();
+    assert_eq!(final_albums, 1);
+    let _ = (al1, al2);
+
+    shutdown.cancel();
+}
+
+#[tokio::test]
+async fn artists_and_albums_sort_by_sortable_name_neglecting_articles() {
+    let dir = tempdir().unwrap();
+    let media = dir.path().join("media");
+    std::fs::create_dir_all(&media).unwrap();
+
+    let entries = [
+        ("01.mp3.upnplay", "The Beatles", "The White Album"),
+        ("02.mp3.upnplay", "A Perfect Circle", "...And Justice for All"),
+        ("03.mp3.upnplay", "David Bowie", "An Evening"),
+        ("04.mp3.upnplay", "Arctic Monkeys", "AM"),
+    ];
+    for (idx, (fname, artist, album)) in entries.iter().enumerate() {
+        let ph = PlaceholderFile {
+            version: 1,
+            target_media_folder_id: "main".into(),
+            target_relative_path: format!("src/{fname}.flac"),
+            target_xxhash64: format!("hash{idx}"),
+            title: format!("Song {idx}"),
+            artist: (*artist).into(),
+            album: (*album).into(),
+            album_artist: Some((*artist).into()),
+            year: Some(2000),
+            disc_number: Some(1),
+            disc_subtitle: None,
+            track_number: Some(1),
+        };
+        write_placeholder(&media.join(fname), &ph).unwrap();
+    }
+
+    let mut cfg = AppConfig::default();
+    cfg.paths.db_path = dir.path().join("sort_names.sqlite");
+    cfg.paths.media_folders = vec![MediaFolderConfig {
+        id: "main".into(),
+        path: media,
+    }];
+
+    let db = Database::connect(&cfg.paths.db_path).await.unwrap();
+    scan_all_folders(&db, &cfg).await.unwrap();
+
+    let anon = CurrentUser::anonymous(&cfg);
+    let artists = upnplay::db::library::list_artists(&db, &anon, Some("name"), Some("asc"))
+        .await
+        .unwrap();
+    let artist_names: Vec<&str> = artists.iter().map(|a| a.name.as_str()).collect();
+    // "Arctic Monkeys" (arctic monkeys), "The Beatles" (beatles), "David Bowie" (david bowie), "A Perfect Circle" (perfect circle)
+    assert_eq!(
+        artist_names,
+        vec!["Arctic Monkeys", "The Beatles", "David Bowie", "A Perfect Circle"]
+    );
+
+    let albums = upnplay::db::library::list_albums(&db, &anon, Some("title"), Some("asc"))
+        .await
+        .unwrap();
+    let album_titles: Vec<&str> = albums.iter().map(|a| a.title.as_str()).collect();
+    // "AM" (am), "...And Justice for All" (and justice for all), "An Evening" (evening), "The White Album" (white album)
+    assert_eq!(
+        album_titles,
+        vec!["AM", "...And Justice for All", "An Evening", "The White Album"]
+    );
+
+    // Override David Bowie's sort_name to "bowie, david" -> should now sort before "The Beatles" ("beatles" < "bowie, david" < "perfect circle")
+    // and override "The White Album" to "aaa white" -> should now sort first!
+    let white_id = albums.iter().find(|a| a.title == "The White Album").unwrap().id;
+    sqlx::query("UPDATE albums SET override_sort_name = 'aaa white' WHERE id = ?")
+        .bind(white_id)
+        .execute(&db.write)
+        .await
+        .unwrap();
+
+    let albums_after = upnplay::db::library::list_albums(&db, &anon, Some("title"), Some("asc"))
+        .await
+        .unwrap();
+    assert_eq!(albums_after[0].title, "The White Album");
+    assert_eq!(albums_after[0].sort_name, "aaa white");
 }

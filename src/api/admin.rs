@@ -6,8 +6,12 @@ use crate::auth::{
     verify_user_credentials,
 };
 use crate::db::library::EntityPluginDataDto;
+use crate::db::merge::{
+    merge_albums, merge_artists, normalize_album_title, normalize_artist_name,
+};
 use crate::jobs::{JobKind, ServerEvent};
 use crate::plugins::PluginInfo;
+use crate::scanner::codec::compute_sort_name;
 use crate::scanner::hash::xxhash64_bytes;
 use axum::Json;
 use axum::body::Body;
@@ -97,6 +101,20 @@ pub async fn logout(
     (jar, StatusCode::NO_CONTENT)
 }
 
+#[derive(Serialize)]
+pub struct MergeConflictResp {
+    pub conflict: bool,
+    pub entity_type: &'static str,
+    pub target_id: i64,
+    pub target_name: String,
+}
+
+#[derive(Serialize)]
+pub struct EditEntityResp {
+    pub id: i64,
+    pub merged: bool,
+}
+
 #[derive(Deserialize)]
 pub struct EditTrackReq {
     pub title: Option<String>,
@@ -130,9 +148,81 @@ pub async fn edit_track(
         None
     };
 
+    // If album or album_artist is changed, also re-link tracks.album_id
+    let new_album_id = if body.album.as_deref().is_some_and(|s| !s.trim().is_empty())
+        || body
+            .album_artist
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        let cur: Option<(Option<i64>, String, String, Option<String>, Option<i32>)> =
+            sqlx::query_as(
+                "SELECT t.artist_id,
+                        COALESCE(t.override_artist, t.cached_artist),
+                        COALESCE(t.override_album, t.cached_album),
+                        COALESCE(t.override_album_artist, t.cached_album_artist),
+                        COALESCE(t.override_year, t.cached_year)
+                 FROM tracks t WHERE t.id = ?",
+            )
+            .bind(id)
+            .fetch_optional(&state.db.read)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+        if let Some((cur_artist_id, cur_artist, cur_album, cur_aa, cur_year)) = cur {
+            let eff_album = body
+                .album
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&cur_album);
+            let eff_aa_id = if let Some(aa) = body
+                .album_artist
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                crate::scanner::get_or_create_artist(&state.db, aa)
+                    .await
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            } else if let Some(aid) = new_artist_id {
+                aid
+            } else if let Some(aa) = cur_aa.as_deref().filter(|s| !s.trim().is_empty()) {
+                crate::scanner::get_or_create_artist(&state.db, aa)
+                    .await
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            } else if let Some(aid) = cur_artist_id {
+                aid
+            } else {
+                crate::scanner::get_or_create_artist(&state.db, &cur_artist)
+                    .await
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            };
+            let eff_year = body.year.or(cur_year);
+            let cfg = state.config.load();
+            Some(
+                crate::scanner::get_or_create_album(
+                    &state.db,
+                    eff_aa_id,
+                    eff_album,
+                    eff_year,
+                    None,
+                    !cfg.has_full_override_plugin(),
+                )
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     sqlx::query(
         "UPDATE tracks SET
             artist_id = COALESCE(?, artist_id),
+            album_id = COALESCE(?, album_id),
             override_title = COALESCE(?, override_title),
             override_artist = COALESCE(?, override_artist),
             override_album = COALESCE(?, override_album),
@@ -145,6 +235,7 @@ pub async fn edit_track(
          WHERE id = ?",
     )
     .bind(new_artist_id)
+    .bind(new_album_id)
     .bind(body.title)
     .bind(body.artist)
     .bind(body.album)
@@ -171,9 +262,12 @@ pub async fn edit_track(
 #[derive(Deserialize)]
 pub struct EditAlbumReq {
     pub title: Option<String>,
+    pub sort_name: Option<String>,
     pub artist: Option<String>,
     pub year: Option<i32>,
     pub plugin_inputs: Option<HashMap<String, serde_json::Value>>,
+    #[serde(default)]
+    pub confirm_merge: bool,
 }
 
 pub async fn edit_album(
@@ -181,16 +275,119 @@ pub async fn edit_album(
     jar: CookieJar,
     Path(id): Path<i64>,
     Json(body): Json<EditAlbumReq>,
-) -> Result<StatusCode, StatusCode> {
-    require_admin(&state, &jar).await?;
+) -> Result<Response, Response> {
+    require_admin(&state, &jar)
+        .await
+        .map_err(IntoResponse::into_response)?;
 
-    let old_artist_id: Option<i64> =
-        sqlx::query_scalar("SELECT album_artist_id FROM albums WHERE id = ?")
-            .bind(id)
+    let current: Option<(Option<i64>, String, Option<String>)> = sqlx::query_as(
+        "SELECT album_artist_id, cached_title, override_title FROM albums WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(&state.db.read)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+
+    let Some((old_artist_id, cached_title, override_title)) = current else {
+        return Err(StatusCode::NOT_FOUND.into_response());
+    };
+
+    let eff_title = body
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| override_title.as_deref().filter(|s| !s.trim().is_empty()))
+        .unwrap_or(&cached_title);
+    let target_norm_title = normalize_album_title(eff_title);
+
+    // Resolve target artist ID WITHOUT creating a new artist row yet (so Cancel leaves DB untouched)
+    let target_artist_id: Option<i64> = if let Some(ref artist_name) = body.artist
+        && !artist_name.trim().is_empty()
+    {
+        let norm_artist = normalize_artist_name(artist_name.trim());
+        sqlx::query_scalar("SELECT id FROM artists WHERE normalized_name = ? LIMIT 1")
+            .bind(&norm_artist)
             .fetch_optional(&state.db.read)
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-            .flatten();
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?
+    } else {
+        old_artist_id
+    };
+
+    // Check for collision with another existing album under the target artist
+    if let Some(check_artist_id) = target_artist_id {
+        let collision: Option<(i64, String)> = sqlx::query_as(
+            "SELECT id, COALESCE(override_title, cached_title)
+             FROM albums
+             WHERE album_artist_id = ? AND normalized_title = ? AND id != ?
+             LIMIT 1",
+        )
+        .bind(check_artist_id)
+        .bind(&target_norm_title)
+        .bind(id)
+        .fetch_optional(&state.db.read)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+
+        if let Some((target_id, target_name)) = collision {
+            if !body.confirm_merge {
+                return Ok((
+                    StatusCode::CONFLICT,
+                    Json(MergeConflictResp {
+                        conflict: true,
+                        entity_type: "album",
+                        target_id,
+                        target_name,
+                    }),
+                )
+                    .into_response());
+            }
+
+            // Apply year, sort_name & plugin inputs onto source before merging so they are included
+            if body.year.is_some() || body.sort_name.is_some() {
+                let ovr_sort_set = body.sort_name.is_some();
+                let ovr_sort_val = body
+                    .sort_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                sqlx::query(
+                    "UPDATE albums SET
+                        override_year = COALESCE(?, override_year),
+                        override_sort_name = CASE WHEN ? != 0 THEN ? ELSE override_sort_name END,
+                        updated_at = datetime('now')
+                     WHERE id = ?",
+                )
+                .bind(body.year)
+                .bind(if ovr_sort_set { 1 } else { 0 })
+                .bind(ovr_sort_val)
+                .bind(id)
+                .execute(&state.db.write)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+            }
+            if let Some(ref inputs) = body.plugin_inputs {
+                save_plugin_inputs(&state, "album", id, inputs)
+                    .await
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+            }
+
+            merge_albums(&state.db, id, target_id)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+
+            let _ = state.jobs.events.send(ServerEvent::LibraryUpdated);
+            return Ok((
+                StatusCode::OK,
+                Json(EditEntityResp {
+                    id: target_id,
+                    merged: true,
+                }),
+            )
+                .into_response());
+        }
+    }
 
     let new_artist_id = if let Some(ref artist_name) = body.artist
         && !artist_name.trim().is_empty()
@@ -198,7 +395,7 @@ pub async fn edit_album(
         let trimmed = artist_name.trim();
         let aid = crate::scanner::get_or_create_artist(&state.db, trimmed)
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
 
         // Propagate album artist override to the album's tracks, and update track artist
         // for tracks that shared the album's previous artist (e.g. "Unknown Artist").
@@ -211,7 +408,7 @@ pub async fn edit_album(
         .bind(id)
         .execute(&state.db.write)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
 
         sqlx::query(
             "UPDATE tracks
@@ -224,43 +421,61 @@ pub async fn edit_album(
         .bind(old_artist_id)
         .execute(&state.db.write)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
 
         Some(aid)
     } else {
         None
     };
 
+    let target_sort_name = compute_sort_name(eff_title);
+    let ovr_sort_set = body.sort_name.is_some();
+    let ovr_sort_val = body
+        .sort_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
     sqlx::query(
         "UPDATE albums SET
             album_artist_id = COALESCE(?, album_artist_id),
             override_title = COALESCE(?, override_title),
+            normalized_title = ?,
+            sort_name = ?,
+            override_sort_name = CASE WHEN ? != 0 THEN ? ELSE override_sort_name END,
             override_year = COALESCE(?, override_year),
             updated_at = datetime('now')
          WHERE id = ?",
     )
     .bind(new_artist_id)
-    .bind(body.title)
+    .bind(body.title.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+    .bind(&target_norm_title)
+    .bind(&target_sort_name)
+    .bind(if ovr_sort_set { 1 } else { 0 })
+    .bind(ovr_sort_val)
     .bind(body.year)
     .bind(id)
     .execute(&state.db.write)
     .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
 
     if let Some(ref inputs) = body.plugin_inputs {
         save_plugin_inputs(&state, "album", id, inputs)
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
     }
 
     let _ = state.jobs.events.send(ServerEvent::LibraryUpdated);
-    Ok(StatusCode::NO_CONTENT)
+    Ok((StatusCode::OK, Json(EditEntityResp { id, merged: false })).into_response())
 }
 
 #[derive(Deserialize)]
 pub struct EditArtistReq {
     pub name: Option<String>,
+    pub sort_name: Option<String>,
     pub plugin_inputs: Option<HashMap<String, serde_json::Value>>,
+    #[serde(default)]
+    pub confirm_merge: bool,
 }
 
 pub async fn edit_artist(
@@ -268,28 +483,130 @@ pub async fn edit_artist(
     jar: CookieJar,
     Path(id): Path<i64>,
     Json(body): Json<EditArtistReq>,
-) -> Result<StatusCode, StatusCode> {
-    require_admin(&state, &jar).await?;
-    sqlx::query(
-        "UPDATE artists SET
-            override_name = COALESCE(?, override_name),
-            updated_at = datetime('now')
-         WHERE id = ?",
-    )
-    .bind(body.name)
-    .bind(id)
-    .execute(&state.db.write)
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+) -> Result<Response, Response> {
+    require_admin(&state, &jar)
+        .await
+        .map_err(IntoResponse::into_response)?;
+
+    let exists: Option<i64> = sqlx::query_scalar("SELECT id FROM artists WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&state.db.read)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+    if exists.is_none() {
+        return Err(StatusCode::NOT_FOUND.into_response());
+    }
+
+    if let Some(ref raw_name) = body.name
+        && !raw_name.trim().is_empty()
+    {
+        let trimmed = raw_name.trim();
+        let target_norm = normalize_artist_name(trimmed);
+
+        let collision: Option<(i64, String)> = sqlx::query_as(
+            "SELECT id, COALESCE(override_name, cached_name)
+             FROM artists
+             WHERE normalized_name = ? AND id != ?
+             LIMIT 1",
+        )
+        .bind(&target_norm)
+        .bind(id)
+        .fetch_optional(&state.db.read)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+
+        if let Some((target_id, target_name)) = collision {
+            if !body.confirm_merge {
+                return Ok((
+                    StatusCode::CONFLICT,
+                    Json(MergeConflictResp {
+                        conflict: true,
+                        entity_type: "artist",
+                        target_id,
+                        target_name,
+                    }),
+                )
+                    .into_response());
+            }
+
+            if body.sort_name.is_some() {
+                let ovr_sort_val = body
+                    .sort_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                sqlx::query(
+                    "UPDATE artists SET override_sort_name = ?, updated_at = datetime('now') WHERE id = ?",
+                )
+                .bind(ovr_sort_val)
+                .bind(id)
+                .execute(&state.db.write)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+            }
+            if let Some(ref inputs) = body.plugin_inputs {
+                save_plugin_inputs(&state, "artist", id, inputs)
+                    .await
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+            }
+
+            merge_artists(&state.db, id, target_id)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+
+            let _ = state.jobs.events.send(ServerEvent::LibraryUpdated);
+            return Ok((
+                StatusCode::OK,
+                Json(EditEntityResp {
+                    id: target_id,
+                    merged: true,
+                }),
+            )
+                .into_response());
+        }
+
+        let target_sort_name = compute_sort_name(trimmed);
+        sqlx::query(
+            "UPDATE artists SET
+                override_name = ?,
+                normalized_name = ?,
+                sort_name = ?,
+                updated_at = datetime('now')
+             WHERE id = ?",
+        )
+        .bind(trimmed)
+        .bind(&target_norm)
+        .bind(&target_sort_name)
+        .bind(id)
+        .execute(&state.db.write)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+    }
+
+    if body.sort_name.is_some() {
+        let ovr_sort_val = body
+            .sort_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        sqlx::query(
+            "UPDATE artists SET override_sort_name = ?, updated_at = datetime('now') WHERE id = ?",
+        )
+        .bind(ovr_sort_val)
+        .bind(id)
+        .execute(&state.db.write)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+    }
 
     if let Some(ref inputs) = body.plugin_inputs {
         save_plugin_inputs(&state, "artist", id, inputs)
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
     }
 
     let _ = state.jobs.events.send(ServerEvent::LibraryUpdated);
-    Ok(StatusCode::NO_CONTENT)
+    Ok((StatusCode::OK, Json(EditEntityResp { id, merged: false })).into_response())
 }
 
 /// Persists per-plugin semistructured `input_json` into SQLite and invalidates ONLY

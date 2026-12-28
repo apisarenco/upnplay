@@ -375,8 +375,8 @@ pub async fn prune_duplicate_group(
             .await?;
 
         sqlx::query(
-            "INSERT OR IGNORE INTO favorites (entity_type, entity_id)
-             SELECT 'track', ? FROM favorites WHERE entity_type = 'track' AND entity_id = ?",
+            "INSERT OR IGNORE INTO favorites (username, entity_type, entity_id, created_at)
+             SELECT username, 'track', ?, created_at FROM favorites WHERE entity_type = 'track' AND entity_id = ?",
         )
         .bind(winner.track_id)
         .bind(loser.track_id)

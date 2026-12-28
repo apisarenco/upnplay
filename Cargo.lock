@@ -1995,6 +1995,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rpassword"
+version = "7.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fa2c5d9304b618df61ff17f3d3485c6e1854a3d94902a49abbb8d43dfbe0464"
+dependencies = [
+ "libc",
+ "rtoolbox",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "rsa"
 version = "0.9.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2015,47 +2026,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "upnplay"
-version = "0.1.0"
+name = "rtoolbox"
+version = "0.0.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6fb768b4677f3225ac2d5817e9402bcac0e377ddb2c709013ff1e9728aa46c03"
 dependencies = [
- "anyhow",
- "arc-swap",
- "argon2",
- "axum",
- "axum-extra",
- "chrono",
- "clap",
- "cron",
- "encoding_rs",
- "futures-util",
- "hex",
- "image",
- "lofty",
- "mime_guess",
- "notify",
- "quick-xml",
- "rand 0.8.8",
- "reqwest",
- "rust-embed",
- "serde",
- "serde_json",
- "serde_yaml",
- "socket2 0.5.10",
- "sqlx",
- "strsim",
- "subtle",
- "tempfile",
- "thiserror",
- "tokio",
- "tokio-util",
- "tower",
- "tower-http",
- "tracing",
- "tracing-subscriber",
- "url",
- "uuid",
- "walkdir",
- "xxhash-rust",
+ "libc",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -2991,6 +2968,51 @@ name = "untrusted"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
+
+[[package]]
+name = "upnplay"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "argon2",
+ "axum",
+ "axum-extra",
+ "chrono",
+ "clap",
+ "cron",
+ "encoding_rs",
+ "futures-util",
+ "hex",
+ "image",
+ "lofty",
+ "mime_guess",
+ "notify",
+ "quick-xml",
+ "rand 0.8.8",
+ "reqwest",
+ "rpassword",
+ "rust-embed",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "socket2 0.5.10",
+ "sqlx",
+ "strsim",
+ "subtle",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tower",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+ "walkdir",
+ "xxhash-rust",
+]
 
 [[package]]
 name = "url"

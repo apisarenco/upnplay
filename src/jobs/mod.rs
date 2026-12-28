@@ -3,8 +3,8 @@ use crate::art::store_art_asset;
 use crate::config::AppConfig;
 use crate::db::Database;
 use crate::scanner::{
-    is_ignored_path, scan_all_folders, scan_placeholder_file, scan_single_audio_file,
-    write_displayed_tags_for_track,
+    RescanSnapshot, is_ignored_path, reconcile_after_rescan, scan_all_folders,
+    scan_placeholder_file, scan_single_audio_file, write_displayed_tags_for_track,
 };
 use crate::scanner::codec::AudioFormat;
 use crate::scanner::placeholder::is_placeholder_path;
@@ -165,6 +165,7 @@ async fn run_job(
             }
         }
         JobKind::IncrementalPaths(paths) => {
+            let snapshot = RescanSnapshot::for_all(&db).await.ok();
             let mut updated = 0usize;
             for p in paths {
                 for folder in &cfg.paths.media_folders {
@@ -198,6 +199,9 @@ async fn run_job(
                 }
             }
             if updated > 0 {
+                if let Some(ref snap) = snapshot {
+                    let _ = reconcile_after_rescan(&db, snap).await;
+                }
                 let _ = events.send(ServerEvent::LibraryUpdated);
                 if cfg.features.plugins {
                     exec.enqueue(JobKind::PluginEnrich);
@@ -211,7 +215,8 @@ async fn run_job(
         }
         JobKind::EncodingRescan { track_ids, encoding } => {
             let _ = events.send(ServerEvent::JobStarted { job: "encoding_rescan".into() });
-            for tid in track_ids {
+            let snapshot = RescanSnapshot::for_tracks(&db, &track_ids).await.ok();
+            for tid in &track_ids {
                 let row: Option<(i64, String, String)> = sqlx::query_as(
                     "SELECT mf.id, mf.media_folder_id, mf.relative_path
                      FROM tracks t JOIN media_files mf ON mf.id = t.media_file_id
@@ -234,6 +239,9 @@ async fn run_job(
                         let _ = scan_single_audio_file(&db, &cfg, &fid, &rel, &abs, true).await;
                     }
                 }
+            }
+            if let Some(ref snap) = snapshot {
+                let _ = reconcile_after_rescan(&db, snap).await;
             }
             let _ = events.send(ServerEvent::JobCompleted {
                 job: "encoding_rescan".into(),
@@ -268,6 +276,9 @@ async fn run_job(
                 _ => Vec::new(),
             };
 
+            let initial_track_ids: Vec<i64> = rows.iter().map(|(tid, _, _, _)| *tid).collect();
+            let snapshot = RescanSnapshot::for_tracks(&db, &initial_track_ids).await.ok();
+
             let mut rescanned = 0usize;
             let mut track_ids = Vec::with_capacity(rows.len());
 
@@ -288,12 +299,33 @@ async fn run_job(
                 }
             }
 
+            let surviving_entity_id = if let Some(ref snap) = snapshot {
+                match reconcile_after_rescan(&db, snap).await {
+                    Ok(reconcile) => match entity_type.as_str() {
+                        "album" => reconcile
+                            .album_redirects
+                            .get(&entity_id)
+                            .copied()
+                            .unwrap_or(entity_id),
+                        "artist" => reconcile
+                            .artist_redirects
+                            .get(&entity_id)
+                            .copied()
+                            .unwrap_or(entity_id),
+                        _ => entity_id,
+                    },
+                    Err(_) => entity_id,
+                }
+            } else {
+                entity_id
+            };
+
             let mut enriched = 0usize;
             if cfg.features.plugins {
                 // Strictly target ONLY the selected album or artist (never sibling albums or artists).
                 let (al_vec, tr_vec, ar_vec) = match entity_type.as_str() {
-                    "album" => (vec![entity_id], track_ids, Vec::new()),
-                    "artist" => (Vec::new(), Vec::new(), vec![entity_id]),
+                    "album" => (vec![surviving_entity_id], track_ids, Vec::new()),
+                    "artist" => (Vec::new(), Vec::new(), vec![surviving_entity_id]),
                     _ => (Vec::new(), Vec::new(), Vec::new()),
                 };
                 match crate::plugins::run_enrichment_for_entities(&db, &cfg, &al_vec, &tr_vec, &ar_vec).await {

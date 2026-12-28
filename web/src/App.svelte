@@ -121,6 +121,8 @@
     kind: 'track' | 'album' | 'artist';
     id: number;
     title: string;
+    sort_name: string;
+    initialSortName: string;
     artist: string;
     album: string;
     year: string;
@@ -130,6 +132,14 @@
     pluginInputs: Record<string, Record<string, string>>;
     pluginResolved: Record<string, Record<string, string>>;
     pluginPermalinks: Record<string, string | null>;
+  } | null>(null);
+  let mergeConfirmModal = $state<{
+    entityType: 'album' | 'artist';
+    targetId: number;
+    targetName: string;
+    sourceId: number;
+    payload: Record<string, unknown>;
+    merging: boolean;
   } | null>(null);
   let encodingModal = $state<{ kind: 'track' | 'album'; id: number; encoding: string } | null>(null);
   let artModal = $state<{
@@ -1121,6 +1131,8 @@
       kind,
       id: it.id,
       title: it.title ?? it.name ?? '',
+      sort_name: it.sort_name ?? '',
+      initialSortName: it.sort_name ?? '',
       artist: it.artist_name ?? '',
       album: it.album_title ?? '',
       year: it.year ? String(it.year) : '',
@@ -1174,38 +1186,128 @@
     }
   }
 
+  async function finishEntityEdit(
+    kind: 'album' | 'artist',
+    sourceId: number,
+    res: { id: number; merged: boolean },
+    targetName?: string,
+  ) {
+    mergeConfirmModal = null;
+    editModal = null;
+    if (res.merged) {
+      showToast(targetName ? `Merged into ${targetName}` : `Merged ${kind}`);
+      if (kind === 'album' && currentScreen.kind === 'album' && currentScreen.id === sourceId) {
+        await navigate({ kind: 'album', id: res.id }, { replace: true });
+        return;
+      }
+      if (kind === 'artist' && currentScreen.kind === 'artist' && currentScreen.id === sourceId) {
+        await navigate({ kind: 'artist', id: res.id }, { replace: true });
+        return;
+      }
+      if (
+        kind === 'artist' &&
+        currentScreen.kind === 'artist_tracks' &&
+        currentScreen.id === sourceId
+      ) {
+        await navigate(
+          { kind: 'artist_tracks', id: res.id, name: targetName || currentScreen.name },
+          { replace: true },
+        );
+        return;
+      }
+    } else {
+      showToast('Saved metadata override to SQLite');
+    }
+    await loadScreenData(currentScreen);
+  }
+
   async function submitEdit(e: Event) {
     e.preventDefault();
     if (!editModal) return;
-    const hasPluginInputs = Object.keys(editModal.pluginInputs).length > 0;
-    const plugin_inputs = hasPluginInputs ? editModal.pluginInputs : undefined;
-    if (editModal.kind === 'track') {
-      await api.editTrack(editModal.id, {
-        title: editModal.title.trim() || undefined,
-        artist: editModal.artist.trim() || undefined,
-        album: editModal.album.trim() || undefined,
-        year: editModal.year ? Number(editModal.year) : undefined,
-        disc_number: editModal.disc_number ? Number(editModal.disc_number) : undefined,
-        disc_subtitle: editModal.disc_subtitle.trim() || undefined,
-        track_number: editModal.track_number ? Number(editModal.track_number) : undefined,
+    const modal = editModal;
+    const hasPluginInputs = Object.keys(modal.pluginInputs).length > 0;
+    const plugin_inputs = hasPluginInputs ? modal.pluginInputs : undefined;
+    if (modal.kind === 'track') {
+      await api.editTrack(modal.id, {
+        title: modal.title.trim() || undefined,
+        artist: modal.artist.trim() || undefined,
+        album: modal.album.trim() || undefined,
+        year: modal.year ? Number(modal.year) : undefined,
+        disc_number: modal.disc_number ? Number(modal.disc_number) : undefined,
+        disc_subtitle: modal.disc_subtitle.trim() || undefined,
+        track_number: modal.track_number ? Number(modal.track_number) : undefined,
         plugin_inputs,
       });
-    } else if (editModal.kind === 'album') {
-      await api.editAlbum(editModal.id, {
-        title: editModal.title.trim() || undefined,
-        artist: editModal.artist.trim() || undefined,
-        year: editModal.year ? Number(editModal.year) : undefined,
-        plugin_inputs,
-      });
-    } else {
-      await api.editArtist(editModal.id, {
-        name: editModal.title.trim() || undefined,
-        plugin_inputs,
-      });
+      editModal = null;
+      showToast('Saved metadata override to SQLite');
+      await loadScreenData(currentScreen);
+      return;
     }
-    editModal = null;
-    showToast('Saved metadata override to SQLite');
-    await loadScreenData(currentScreen);
+
+    const sortNameChanged = modal.sort_name.trim() !== modal.initialSortName.trim();
+    const payload: Record<string, unknown> =
+      modal.kind === 'album'
+        ? {
+            title: modal.title.trim() || undefined,
+            sort_name: sortNameChanged ? modal.sort_name.trim() : undefined,
+            artist: modal.artist.trim() || undefined,
+            year: modal.year ? Number(modal.year) : undefined,
+            plugin_inputs,
+          }
+        : {
+            name: modal.title.trim() || undefined,
+            sort_name: sortNameChanged ? modal.sort_name.trim() : undefined,
+            plugin_inputs,
+          };
+
+    try {
+      const res =
+        modal.kind === 'album'
+          ? await api.editAlbum(modal.id, payload)
+          : await api.editArtist(modal.id, payload);
+      await finishEntityEdit(modal.kind, modal.id, res);
+    } catch (err) {
+      if (
+        err instanceof ApiError &&
+        err.status === 409 &&
+        err.data &&
+        typeof err.data === 'object' &&
+        (err.data as any).conflict === true
+      ) {
+        const conflict = err.data as {
+          entity_type: 'album' | 'artist';
+          target_id: number;
+          target_name: string;
+        };
+        mergeConfirmModal = {
+          entityType: conflict.entity_type,
+          targetId: conflict.target_id,
+          targetName: conflict.target_name,
+          sourceId: modal.id,
+          payload,
+          merging: false,
+        };
+        return;
+      }
+      showToast('Failed to save metadata');
+    }
+  }
+
+  async function confirmMerge() {
+    if (!mergeConfirmModal || mergeConfirmModal.merging) return;
+    mergeConfirmModal.merging = true;
+    const { entityType, sourceId, targetName, payload } = mergeConfirmModal;
+    try {
+      const mergedPayload = { ...payload, confirm_merge: true };
+      const res =
+        entityType === 'album'
+          ? await api.editAlbum(sourceId, mergedPayload)
+          : await api.editArtist(sourceId, mergedPayload);
+      await finishEntityEdit(entityType, sourceId, res, targetName);
+    } catch {
+      if (mergeConfirmModal) mergeConfirmModal.merging = false;
+      showToast(`Failed to merge ${entityType}`);
+    }
   }
 
   async function submitEncoding(e: Event) {
@@ -2712,6 +2814,9 @@
           </button>
         </div>
         <input placeholder={editModal.kind === 'artist' ? 'Artist name' : 'Title'} bind:value={editModal.title} required />
+        {#if editModal.kind === 'artist' || editModal.kind === 'album'}
+          <input placeholder="Sort name (leave blank for auto)" bind:value={editModal.sort_name} />
+        {/if}
         {#if editModal.kind === 'album'}
           <input placeholder="Album artist" bind:value={editModal.artist} />
           <input placeholder="Year" bind:value={editModal.year} />
@@ -2775,6 +2880,47 @@
           <button type="submit" class="pill-btn primary">Save to SQLite</button>
         </div>
       </form>
+    </div>
+  {/if}
+
+  <!-- Merge Confirmation Modal -->
+  {#if mergeConfirmModal}
+    <div class="modal-backdrop" onclick={() => { if (!mergeConfirmModal?.merging) mergeConfirmModal = null; }}>
+      <div class="modal" role="dialog" aria-modal="true" onclick={(e) => e.stopPropagation()}>
+        <div class="modal-header">
+          <h3>Merge {mergeConfirmModal.entityType}</h3>
+          <button
+            type="button"
+            class="circle-btn sm"
+            aria-label="Close"
+            disabled={mergeConfirmModal.merging}
+            onclick={() => (mergeConfirmModal = null)}
+          >
+            <Icon name="close" size={15} />
+          </button>
+        </div>
+        <p class="modal-desc">
+          There is already {mergeConfirmModal.entityType} {mergeConfirmModal.targetName}, do you want to merge the contents?
+        </p>
+        <div class="modal-actions">
+          <button
+            type="button"
+            class="pill-btn"
+            disabled={mergeConfirmModal.merging}
+            onclick={() => (mergeConfirmModal = null)}
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            class="pill-btn primary"
+            disabled={mergeConfirmModal.merging}
+            onclick={confirmMerge}
+          >
+            {mergeConfirmModal.merging ? 'Merging…' : 'Yes'}
+          </button>
+        </div>
+      </div>
     </div>
   {/if}
 

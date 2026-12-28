@@ -8,6 +8,7 @@ use sqlx::{QueryBuilder, Sqlite};
 pub struct ArtistDto {
     pub id: i64,
     pub name: String,
+    pub sort_name: String,
     pub art_id: Option<i64>,
     pub album_count: i64,
     pub track_count: i64,
@@ -20,6 +21,7 @@ pub struct ArtistDto {
 pub struct AlbumDto {
     pub id: i64,
     pub title: String,
+    pub sort_name: String,
     pub artist_id: Option<i64>,
     pub artist_name: String,
     pub year: Option<i32>,
@@ -208,6 +210,7 @@ fn push_album_select(qb: &mut QueryBuilder<'_, Sqlite>, username: &str) {
         "SELECT
             al.id,
             COALESCE(al.override_title, al.cached_title) AS title,
+            COALESCE(NULLIF(TRIM(al.override_sort_name), ''), NULLIF(al.sort_name, ''), COALESCE(al.override_title, al.cached_title)) AS sort_name,
             al.album_artist_id AS artist_id,
             COALESCE(ar.override_name, ar.cached_name, 'Unknown Artist') AS artist_name,
             COALESCE(al.override_year, al.cached_year) AS year,
@@ -234,6 +237,7 @@ fn push_artist_select(qb: &mut QueryBuilder<'_, Sqlite>, username: &str) {
         "SELECT
             ar.id,
             COALESCE(ar.override_name, ar.cached_name) AS name,
+            COALESCE(NULLIF(TRIM(ar.override_sort_name), ''), NULLIF(ar.sort_name, ''), COALESCE(ar.override_name, ar.cached_name)) AS sort_name,
             COALESCE(ar.override_art_id, ar.art_id) AS art_id,
             COUNT(DISTINCT t.album_id) AS album_count,
             COUNT(t.id) AS track_count,
@@ -258,12 +262,13 @@ pub async fn list_albums(
     dir: Option<&str>,
 ) -> Result<Vec<AlbumDto>> {
     let dir_sql = if matches!(dir, Some("desc" | "DESC")) { "DESC" } else { "ASC" };
+    let artist_sort_expr = "COALESCE(NULLIF(TRIM(ar.override_sort_name), ''), NULLIF(ar.sort_name, ''), artist_name)";
     let order = match sort.unwrap_or("title") {
-        "artist" => format!("artist_name COLLATE NOCASE {dir_sql}, title COLLATE NOCASE ASC"),
-        "year" => format!("year {dir_sql}, title COLLATE NOCASE ASC"),
-        "streams" => format!("stream_count {dir_sql}, title COLLATE NOCASE ASC"),
+        "artist" => format!("{artist_sort_expr} COLLATE NOCASE {dir_sql}, sort_name COLLATE NOCASE ASC"),
+        "year" => format!("year {dir_sql}, sort_name COLLATE NOCASE ASC"),
+        "streams" => format!("stream_count {dir_sql}, sort_name COLLATE NOCASE ASC"),
         "recent" => format!("al.created_at {dir_sql}"),
-        _ => format!("title COLLATE NOCASE {dir_sql}"),
+        _ => format!("sort_name COLLATE NOCASE {dir_sql}"),
     };
 
     let mut qb = QueryBuilder::new("");
@@ -283,10 +288,10 @@ pub async fn list_artists(
 ) -> Result<Vec<ArtistDto>> {
     let dir_sql = if matches!(dir, Some("desc" | "DESC")) { "DESC" } else { "ASC" };
     let order = match sort.unwrap_or("name") {
-        "albums" => format!("album_count {dir_sql}, name COLLATE NOCASE ASC"),
-        "tracks" => format!("track_count {dir_sql}, name COLLATE NOCASE ASC"),
-        "streams" => format!("stream_count {dir_sql}, name COLLATE NOCASE ASC"),
-        _ => format!("name COLLATE NOCASE {dir_sql}"),
+        "albums" => format!("album_count {dir_sql}, sort_name COLLATE NOCASE ASC"),
+        "tracks" => format!("track_count {dir_sql}, sort_name COLLATE NOCASE ASC"),
+        "streams" => format!("stream_count {dir_sql}, sort_name COLLATE NOCASE ASC"),
+        _ => format!("sort_name COLLATE NOCASE {dir_sql}"),
     };
 
     let mut qb = QueryBuilder::new("");
@@ -305,9 +310,11 @@ pub async fn list_tracks(
     dir: Option<&str>,
 ) -> Result<Vec<TrackDto>> {
     let dir_sql = if matches!(dir, Some("desc" | "DESC")) { "DESC" } else { "ASC" };
+    let artist_sort_expr = "COALESCE(NULLIF(TRIM(ar.override_sort_name), ''), NULLIF(ar.sort_name, ''), artist_name)";
+    let album_sort_expr = "COALESCE(NULLIF(TRIM(al.override_sort_name), ''), NULLIF(al.sort_name, ''), album_title)";
     let order = match sort.unwrap_or("title") {
-        "artist" => format!("artist_name COLLATE NOCASE {dir_sql}, album_title COLLATE NOCASE ASC, track_number ASC"),
-        "album" => format!("album_title COLLATE NOCASE {dir_sql}, disc_number ASC, track_number ASC"),
+        "artist" => format!("{artist_sort_expr} COLLATE NOCASE {dir_sql}, {album_sort_expr} COLLATE NOCASE ASC, track_number ASC"),
+        "album" => format!("{album_sort_expr} COLLATE NOCASE {dir_sql}, disc_number ASC, track_number ASC"),
         "year" => format!("year {dir_sql}, title COLLATE NOCASE ASC"),
         "duration" => format!("mf.duration_ms {dir_sql}"),
         "format" => format!("mf.codec {dir_sql}, mf.bitrate_kbps {dir_sql}"),
@@ -360,7 +367,7 @@ pub async fn get_album_detail(
         oqb.push(" AND al.id != ");
         oqb.push_bind(album_id);
         user.path_filter.push_sql(&mut oqb, "mf");
-        oqb.push(" GROUP BY al.id ORDER BY year DESC, title COLLATE NOCASE ASC");
+        oqb.push(" GROUP BY al.id ORDER BY year DESC, sort_name COLLATE NOCASE ASC");
         oqb.build_query_as::<AlbumDto>().fetch_all(&db.read).await?
     } else {
         Vec::new()
@@ -426,7 +433,7 @@ pub async fn get_artist_detail(
     aqb.push_bind(artist_id);
     aqb.push(")");
     user.path_filter.push_sql(&mut aqb, "mf");
-    aqb.push(" GROUP BY al.id ORDER BY year DESC, title COLLATE NOCASE ASC");
+    aqb.push(" GROUP BY al.id ORDER BY year DESC, sort_name COLLATE NOCASE ASC");
     let albums: Vec<AlbumDto> = aqb.build_query_as().fetch_all(&db.read).await?;
 
     let (bio, country, active_years, genres_raw): (
@@ -519,9 +526,10 @@ pub async fn list_artist_tracks(
     dir: Option<&str>,
 ) -> Result<Vec<TrackDto>> {
     let dir_sql = if matches!(dir, Some("desc" | "DESC")) { "DESC" } else { "ASC" };
+    let album_sort_expr = "COALESCE(NULLIF(TRIM(al.override_sort_name), ''), NULLIF(al.sort_name, ''), album_title)";
     let order = match sort.unwrap_or("streams") {
         "title" => format!("title COLLATE NOCASE {dir_sql}"),
-        "album" => format!("album_title COLLATE NOCASE {dir_sql}, track_number ASC"),
+        "album" => format!("{album_sort_expr} COLLATE NOCASE {dir_sql}, track_number ASC"),
         "year" => format!("year {dir_sql}, title COLLATE NOCASE ASC"),
         "duration" => format!("mf.duration_ms {dir_sql}"),
         _ => format!("t.stream_count {dir_sql}, title COLLATE NOCASE ASC"),
@@ -592,7 +600,7 @@ pub async fn search_library(
     ar_qb.push_bind(like.clone());
     ar_qb.push(" COLLATE NOCASE");
     user.path_filter.push_sql(&mut ar_qb, "mf");
-    ar_qb.push(" GROUP BY ar.id ORDER BY name COLLATE NOCASE ASC LIMIT 20");
+    ar_qb.push(" GROUP BY ar.id ORDER BY sort_name COLLATE NOCASE ASC LIMIT 20");
     let artists: Vec<ArtistDto> = ar_qb.build_query_as().fetch_all(&db.read).await?;
 
     let mut al_qb = QueryBuilder::new("");
@@ -603,7 +611,7 @@ pub async fn search_library(
     al_qb.push_bind(like.clone());
     al_qb.push(" COLLATE NOCASE)");
     user.path_filter.push_sql(&mut al_qb, "mf");
-    al_qb.push(" GROUP BY al.id ORDER BY title COLLATE NOCASE ASC LIMIT 20");
+    al_qb.push(" GROUP BY al.id ORDER BY sort_name COLLATE NOCASE ASC LIMIT 20");
     let albums: Vec<AlbumDto> = al_qb.build_query_as().fetch_all(&db.read).await?;
 
     let mut tr_qb = QueryBuilder::new("");

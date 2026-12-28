@@ -31,6 +31,7 @@ export interface UiConfig {
 export interface ArtistDto {
   id: number;
   name: string;
+  sort_name: string;
   art_id: number | null;
   album_count: number;
   track_count: number;
@@ -42,6 +43,7 @@ export interface ArtistDto {
 export interface AlbumDto {
   id: number;
   title: string;
+  sort_name: string;
   artist_id: number | null;
   artist_name: string;
   year: number | null;
@@ -238,14 +240,28 @@ export interface DuplicateGroupDto {
   members: DuplicateMemberDto[];
 }
 
+export interface MergeConflict {
+  conflict: true;
+  entity_type: 'artist' | 'album';
+  target_id: number;
+  target_name: string;
+}
+
+export interface EditEntityResp {
+  id: number;
+  merged: boolean;
+}
+
 export class ApiError extends Error {
   status: number;
   retryAfter?: number;
+  data?: unknown;
 
-  constructor(status: number, message: string, retryAfter?: number) {
+  constructor(status: number, message: string, retryAfter?: number, data?: unknown) {
     super(message);
     this.status = status;
     this.retryAfter = retryAfter;
+    this.data = data;
   }
 }
 
@@ -272,10 +288,20 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
     }
     const retryHeader = res.headers.get('Retry-After');
     const retryAfter = retryHeader ? Number.parseInt(retryHeader, 10) : undefined;
+    let data: unknown = undefined;
+    try {
+      const ct = res.headers.get('Content-Type') ?? '';
+      if (ct.includes('application/json')) {
+        data = await res.json();
+      }
+    } catch {
+      // Ignore non-JSON error body
+    }
     throw new ApiError(
       res.status,
       `${res.status} ${res.statusText}`,
       Number.isFinite(retryAfter) ? retryAfter : undefined,
+      data,
     );
   }
   if (res.status === 204 || res.status === 202) {
@@ -378,9 +404,9 @@ export const api = {
   editTrack: (id: number, data: Record<string, unknown>) =>
     req<void>(`/api/admin/tracks/${id}`, { method: 'PATCH', body: JSON.stringify(data) }),
   editAlbum: (id: number, data: Record<string, unknown>) =>
-    req<void>(`/api/admin/albums/${id}`, { method: 'PATCH', body: JSON.stringify(data) }),
+    req<EditEntityResp>(`/api/admin/albums/${id}`, { method: 'PATCH', body: JSON.stringify(data) }),
   editArtist: (id: number, data: Record<string, unknown>) =>
-    req<void>(`/api/admin/artists/${id}`, { method: 'PATCH', body: JSON.stringify(data) }),
+    req<EditEntityResp>(`/api/admin/artists/${id}`, { method: 'PATCH', body: JSON.stringify(data) }),
   uploadArt: (entityType: string, id: number, file: File) => {
     const fd = new FormData();
     fd.append('file', file);

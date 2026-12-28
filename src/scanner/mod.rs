@@ -8,7 +8,11 @@ pub mod watcher;
 use crate::art::{find_folder_art, store_art_asset};
 use crate::config::AppConfig;
 use crate::db::Database;
-use crate::scanner::codec::{AudioFormat, compute_quality_tier_rank, normalize_text};
+use crate::db::merge::{
+    merge_albums, merge_artists, normalize_album_title, normalize_artist_name,
+    reconcile_duplicate_albums, verify_and_repair_references,
+};
+use crate::scanner::codec::{AudioFormat, compute_quality_tier_rank, compute_sort_name};
 use crate::scanner::hash::{stat_file, xxhash64_file};
 use crate::scanner::merge::{merge_field, merge_opt_field};
 use crate::scanner::placeholder::{
@@ -33,6 +37,7 @@ pub struct ScanStats {
 
 /// Runs a full reconciliation scan across all configured media folders.
 pub async fn scan_all_folders(db: &Database, cfg: &AppConfig) -> Result<ScanStats> {
+    let snapshot = RescanSnapshot::for_all(db).await?;
     let mut stats = ScanStats::default();
     let mut seen_keys: HashSet<(String, String)> = HashSet::new();
     let mut placeholder_paths: Vec<(String, String, PathBuf)> = Vec::new();
@@ -119,9 +124,13 @@ pub async fn scan_all_folders(db: &Database, cfg: &AppConfig) -> Result<ScanStat
         }
     }
 
-    let merged_albums = reconcile_albums_by_tags(db).await?;
-    if merged_albums > 0 {
-        info!(merged_albums, "merged duplicate album rows by tags");
+    let reconcile = reconcile_after_rescan(db, &snapshot).await?;
+    if reconcile.preserved_albums > 0
+        || reconcile.preserved_artists > 0
+        || reconcile.merged_albums > 0
+        || reconcile.merged_artists > 0
+    {
+        info!(?reconcile, "reconciled artist/album identities after full scan");
     }
 
     info!(?stats, "full library scan completed");
@@ -352,22 +361,6 @@ async fn upsert_media_and_track(
         art_id = Some(id);
     }
 
-    let artist_id = get_or_create_artist(db, &parsed.artist).await?;
-    let album_artist_name = parsed
-        .album_artist
-        .as_deref()
-        .unwrap_or(&parsed.artist);
-    let album_artist_id = get_or_create_artist(db, album_artist_name).await?;
-    let album_id = get_or_create_album(
-        db,
-        album_artist_id,
-        &parsed.album,
-        parsed.year,
-        art_id,
-        !cfg.has_full_override_plugin(),
-    )
-    .await?;
-
     let metadata_score = compute_metadata_score(parsed);
 
     // Two-layer latest-change-wins merge if track already exists
@@ -396,6 +389,27 @@ async fn upsert_media_and_track(
         let (c_disc, o_disc) = merge_opt_field(&t.cached_disc_number, &t.override_disc_number, &parsed.disc_number);
         let (c_dsub, o_dsub) = merge_opt_field(&t.cached_disc_subtitle, &t.override_disc_subtitle, &parsed.disc_subtitle);
         let (c_tnum, o_tnum) = merge_opt_field(&t.cached_track_number, &t.override_track_number, &parsed.track_number);
+
+        // Resolve artist/album using effective (override-aware) post-merge values
+        let eff_artist = o_artist.as_deref().unwrap_or(&c_artist);
+        let eff_album = o_album.as_deref().unwrap_or(&c_album);
+        let eff_album_artist = o_aa
+            .as_deref()
+            .or(c_aa.as_deref())
+            .unwrap_or(eff_artist);
+        let eff_year = o_year.or(c_year);
+
+        let artist_id = get_or_create_artist(db, eff_artist).await?;
+        let album_artist_id = get_or_create_artist(db, eff_album_artist).await?;
+        let album_id = get_or_create_album(
+            db,
+            album_artist_id,
+            eff_album,
+            eff_year,
+            art_id,
+            !cfg.has_full_override_plugin(),
+        )
+        .await?;
 
         sqlx::query(
             "UPDATE tracks SET
@@ -439,6 +453,22 @@ async fn upsert_media_and_track(
         .await?;
         Ok(t.id)
     } else {
+        let artist_id = get_or_create_artist(db, &parsed.artist).await?;
+        let album_artist_name = parsed
+            .album_artist
+            .as_deref()
+            .unwrap_or(&parsed.artist);
+        let album_artist_id = get_or_create_artist(db, album_artist_name).await?;
+        let album_id = get_or_create_album(
+            db,
+            album_artist_id,
+            &parsed.album,
+            parsed.year,
+            art_id,
+            !cfg.has_full_override_plugin(),
+        )
+        .await?;
+
         let track_id = sqlx::query_scalar::<_, i64>(
             "INSERT INTO tracks (
                 media_file_id, artist_id, album_id,
@@ -840,12 +870,8 @@ pub async fn get_or_create_artist(db: &Database, name: &str) -> Result<i64> {
     } else {
         name.trim()
     };
-    let norm = normalize_text(trimmed);
-    let norm = if norm.is_empty() {
-        "unknown artist".to_string()
-    } else {
-        norm
-    };
+    let norm = normalize_artist_name(trimmed);
+    let sort_name = compute_sort_name(trimmed);
 
     if let Some((id,)) =
         sqlx::query_as::<_, (i64,)>("SELECT id FROM artists WHERE normalized_name = ?")
@@ -857,19 +883,20 @@ pub async fn get_or_create_artist(db: &Database, name: &str) -> Result<i64> {
     }
 
     let id = sqlx::query_scalar::<_, i64>(
-        "INSERT INTO artists (cached_name, normalized_name) VALUES (?, ?)
+        "INSERT INTO artists (cached_name, normalized_name, sort_name) VALUES (?, ?, ?)
          ON CONFLICT(normalized_name) DO UPDATE SET updated_at = datetime('now')
          RETURNING id",
     )
     .bind(trimmed)
     .bind(&norm)
+    .bind(&sort_name)
     .fetch_one(&db.write)
     .await?;
     Ok(id)
 }
 
-/// Groups albums strictly by tags: `(album_artist_id, album_title)` (case-insensitive),
-/// independent of directory layout.
+/// Groups albums strictly by tags: `(album_artist_id, normalized_title)` (Unicode case-folded
+/// and separator-normalized), independent of directory layout.
 pub async fn get_or_create_album(
     db: &Database,
     album_artist_id: i64,
@@ -883,14 +910,16 @@ pub async fn get_or_create_album(
     } else {
         title.trim()
     };
+    let norm_title = normalize_album_title(trimmed);
+    let sort_name = compute_sort_name(trimmed);
 
     if let Some((id,)) = sqlx::query_as::<_, (i64,)>(
         "SELECT id FROM albums
-         WHERE album_artist_id = ? AND cached_title = ? COLLATE NOCASE
+         WHERE album_artist_id = ? AND normalized_title = ?
          LIMIT 1",
     )
     .bind(album_artist_id)
-    .bind(trimmed)
+    .bind(&norm_title)
     .fetch_optional(&db.read)
     .await?
     {
@@ -920,12 +949,14 @@ pub async fn get_or_create_album(
     }
 
     let id = sqlx::query_scalar::<_, i64>(
-        "INSERT INTO albums (album_artist_id, cached_title, cached_year, art_id)
-         VALUES (?, ?, ?, ?)
+        "INSERT INTO albums (album_artist_id, cached_title, normalized_title, sort_name, cached_year, art_id)
+         VALUES (?, ?, ?, ?, ?, ?)
          RETURNING id",
     )
     .bind(album_artist_id)
     .bind(trimmed)
+    .bind(&norm_title)
+    .bind(&sort_name)
     .bind(year)
     .bind(art_id)
     .fetch_one(&db.write)
@@ -965,90 +996,382 @@ fn compute_metadata_score(p: &tags::ParsedTags) -> i64 {
     score
 }
 
-/// Merges any duplicate album rows that share the same `(album_artist_id, cached_title)`
-/// (case-insensitive), e.g. albums previously split across different directories.
-async fn reconcile_albums_by_tags(db: &Database) -> Result<usize> {
-    #[derive(sqlx::FromRow)]
-    struct AlbumRow {
-        id: i64,
-        album_artist_id: Option<i64>,
-        cached_title: String,
-        cached_year: Option<i32>,
-        art_id: Option<i64>,
-        override_art_id: Option<i64>,
+/// Captures entity identities before a re-scan so that IDs can be preserved in-place
+/// (when all tracks of an album/artist move to a newly created row) or losslessly merged
+/// (when tracks converge onto an already-existing album/artist).
+#[derive(Debug, Default)]
+pub struct RescanSnapshot {
+    pub pre_artist_ids: HashSet<i64>,
+    pub pre_album_ids: HashSet<i64>,
+    pub track_links: Vec<(i64, Option<i64>, Option<i64>)>,
+    pub album_artists: HashMap<i64, Option<i64>>,
+}
+
+#[derive(Debug, Default)]
+pub struct ReconcileOutcome {
+    pub artist_redirects: HashMap<i64, i64>,
+    pub album_redirects: HashMap<i64, i64>,
+    pub preserved_artists: usize,
+    pub preserved_albums: usize,
+    pub merged_artists: usize,
+    pub merged_albums: usize,
+}
+
+impl RescanSnapshot {
+    pub async fn for_all(db: &Database) -> Result<Self> {
+        let pre_artist_ids: HashSet<i64> =
+            sqlx::query_scalar::<_, i64>("SELECT id FROM artists")
+                .fetch_all(&db.read)
+                .await?
+                .into_iter()
+                .collect();
+        let pre_album_ids: HashSet<i64> =
+            sqlx::query_scalar::<_, i64>("SELECT id FROM albums")
+                .fetch_all(&db.read)
+                .await?
+                .into_iter()
+                .collect();
+        let track_links: Vec<(i64, Option<i64>, Option<i64>)> =
+            sqlx::query_as("SELECT id, artist_id, album_id FROM tracks")
+                .fetch_all(&db.read)
+                .await?;
+        let album_artists: HashMap<i64, Option<i64>> =
+            sqlx::query_as::<_, (i64, Option<i64>)>("SELECT id, album_artist_id FROM albums")
+                .fetch_all(&db.read)
+                .await?
+                .into_iter()
+                .collect();
+
+        Ok(Self {
+            pre_artist_ids,
+            pre_album_ids,
+            track_links,
+            album_artists,
+        })
     }
 
-    let albums: Vec<AlbumRow> = sqlx::query_as(
-        "SELECT id, album_artist_id, cached_title, cached_year, art_id, override_art_id
-         FROM albums
-         ORDER BY id ASC",
-    )
-    .fetch_all(&db.read)
-    .await?;
+    pub async fn for_tracks(db: &Database, track_ids: &[i64]) -> Result<Self> {
+        if track_ids.is_empty() {
+            return Ok(Self::default());
+        }
+        let pre_artist_ids: HashSet<i64> =
+            sqlx::query_scalar::<_, i64>("SELECT id FROM artists")
+                .fetch_all(&db.read)
+                .await?
+                .into_iter()
+                .collect();
+        let pre_album_ids: HashSet<i64> =
+            sqlx::query_scalar::<_, i64>("SELECT id FROM albums")
+                .fetch_all(&db.read)
+                .await?
+                .into_iter()
+                .collect();
 
-    let mut groups: HashMap<(Option<i64>, String), Vec<AlbumRow>> = HashMap::new();
-    for row in albums {
-        let key = (row.album_artist_id, row.cached_title.trim().to_ascii_lowercase());
-        groups.entry(key).or_default().push(row);
+        let mut track_links = Vec::with_capacity(track_ids.len());
+        let mut album_ids = HashSet::new();
+        for &tid in track_ids {
+            if let Some(row) = sqlx::query_as::<_, (i64, Option<i64>, Option<i64>)>(
+                "SELECT id, artist_id, album_id FROM tracks WHERE id = ?",
+            )
+            .bind(tid)
+            .fetch_optional(&db.read)
+            .await?
+            {
+                if let Some(aid) = row.2 {
+                    album_ids.insert(aid);
+                }
+                track_links.push(row);
+            }
+        }
+
+        let mut album_artists = HashMap::new();
+        for aid in album_ids {
+            if let Some((aa,)) = sqlx::query_as::<_, (Option<i64>,)>(
+                "SELECT album_artist_id FROM albums WHERE id = ?",
+            )
+            .bind(aid)
+            .fetch_optional(&db.read)
+            .await?
+            {
+                album_artists.insert(aid, aa);
+            }
+        }
+
+        Ok(Self {
+            pre_artist_ids,
+            pre_album_ids,
+            track_links,
+            album_artists,
+        })
+    }
+}
+
+/// Reconciles artist and album IDs after a re-scan so that:
+/// 1. When all tracks of an album/artist move to a newly created row (e.g. after encoding fix),
+///    the original ID is preserved in-place (keeping favorites, art, overrides, plugin data).
+/// 2. When all tracks of an album/artist move to a pre-existing row, the old row is losslessly
+///    merged into the existing row.
+/// 3. Any remaining duplicate albums are merged and dangling references are verified.
+pub async fn reconcile_after_rescan(
+    db: &Database,
+    snapshot: &RescanSnapshot,
+) -> Result<ReconcileOutcome> {
+    let mut outcome = ReconcileOutcome::default();
+
+    // Group snapshot tracks by old album_id and old artist_id
+    let mut tracks_by_old_album: HashMap<i64, Vec<i64>> = HashMap::new();
+    let mut tracks_by_old_artist: HashMap<i64, Vec<i64>> = HashMap::new();
+    for &(tid, old_ar, old_al) in &snapshot.track_links {
+        if let Some(al) = old_al {
+            tracks_by_old_album.entry(al).or_default().push(tid);
+        }
+        if let Some(ar) = old_ar {
+            tracks_by_old_artist.entry(ar).or_default().push(tid);
+        }
     }
 
-    let mut merged_count = 0usize;
-    for (_key, entries) in groups {
-        if entries.len() <= 1 {
+    // 1. Reconcile albums that lost all their tracks
+    for (old_aid, tids) in &tracks_by_old_album {
+        let remaining: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE album_id = ?")
+                .bind(old_aid)
+                .fetch_one(&db.read)
+                .await?;
+        if remaining > 0 {
             continue;
         }
 
-        let canon_id = entries[0].id;
-        let canon_art = entries.iter().find_map(|e| e.art_id);
-        let canon_ovr_art = entries.iter().find_map(|e| e.override_art_id);
-        let canon_year = entries.iter().find_map(|e| e.cached_year);
+        let mut new_aids: HashSet<i64> = HashSet::new();
+        for &tid in tids {
+            if let Some(Some(cur_aid)) =
+                sqlx::query_scalar::<_, Option<i64>>("SELECT album_id FROM tracks WHERE id = ?")
+                    .bind(tid)
+                    .fetch_optional(&db.read)
+                    .await?
+                && cur_aid != *old_aid
+            {
+                new_aids.insert(cur_aid);
+            }
+        }
 
-        sqlx::query(
-            "UPDATE albums
-             SET cached_year = COALESCE(cached_year, ?),
-                 art_id = COALESCE(art_id, ?),
-                 override_art_id = COALESCE(override_art_id, ?),
-                 updated_at = datetime('now')
-             WHERE id = ?",
-        )
-        .bind(canon_year)
-        .bind(canon_art)
-        .bind(canon_ovr_art)
-        .bind(canon_id)
-        .execute(&db.write)
-        .await?;
+        if new_aids.len() == 1 {
+            let new_aid = *new_aids.iter().next().unwrap();
+            if !snapshot.pre_album_ids.contains(&new_aid) {
+                // Newly created album during this scan: preserve old_aid in-place!
+                let new_row: Option<(Option<i64>, String, String, Option<i32>, Option<i64>)> =
+                    sqlx::query_as(
+                        "SELECT album_artist_id, cached_title, normalized_title, cached_year, art_id
+                         FROM albums WHERE id = ?",
+                    )
+                    .bind(new_aid)
+                    .fetch_optional(&db.read)
+                    .await?;
 
-        for dup in &entries[1..] {
-            sqlx::query("UPDATE tracks SET album_id = ?, updated_at = datetime('now') WHERE album_id = ?")
-                .bind(canon_id)
-                .bind(dup.id)
-                .execute(&db.write)
-                .await?;
+                if let Some((new_aa, new_title, new_norm, new_year, new_art)) = new_row {
+                    let old_ovr_title: Option<String> = sqlx::query_scalar(
+                        "SELECT override_title FROM albums WHERE id = ?",
+                    )
+                    .bind(old_aid)
+                    .fetch_optional(&db.read)
+                    .await?
+                    .flatten();
+                    let eff_title = old_ovr_title
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(&new_title);
+                    let final_norm = normalize_album_title(eff_title);
+                    let final_sort = compute_sort_name(eff_title);
+                    let _ = new_norm;
 
-            sqlx::query(
-                "INSERT OR IGNORE INTO favorites (entity_type, entity_id)
-                 SELECT 'album', ? FROM favorites WHERE entity_type = 'album' AND entity_id = ?",
-            )
-            .bind(canon_id)
-            .bind(dup.id)
-            .execute(&db.write)
-            .await?;
+                    let mut tx = db.write.begin().await?;
+                    sqlx::query(
+                        "UPDATE albums
+                         SET album_artist_id = ?,
+                             cached_title = ?,
+                             normalized_title = ?,
+                             sort_name = ?,
+                             cached_year = COALESCE(?, cached_year),
+                             art_id = COALESCE(?, art_id),
+                             updated_at = datetime('now')
+                         WHERE id = ?",
+                    )
+                    .bind(new_aa)
+                    .bind(&new_title)
+                    .bind(&final_norm)
+                    .bind(&final_sort)
+                    .bind(new_year)
+                    .bind(new_art)
+                    .bind(old_aid)
+                    .execute(&mut *tx)
+                    .await?;
 
-            sqlx::query("DELETE FROM favorites WHERE entity_type = 'album' AND entity_id = ?")
-                .bind(dup.id)
-                .execute(&db.write)
-                .await?;
+                    sqlx::query("UPDATE tracks SET album_id = ? WHERE album_id = ?")
+                        .bind(old_aid)
+                        .bind(new_aid)
+                        .execute(&mut *tx)
+                        .await?;
 
-            sqlx::query("DELETE FROM albums WHERE id = ?")
-                .bind(dup.id)
-                .execute(&db.write)
-                .await?;
+                    sqlx::query("DELETE FROM albums WHERE id = ?")
+                        .bind(new_aid)
+                        .execute(&mut *tx)
+                        .await?;
 
-            merged_count += 1;
+                    tx.commit().await?;
+                    outcome.preserved_albums += 1;
+                }
+            } else {
+                // Pre-existing album: merge old_aid into new_aid losslessly
+                merge_albums(db, *old_aid, new_aid).await?;
+                outcome.album_redirects.insert(*old_aid, new_aid);
+                outcome.merged_albums += 1;
+            }
         }
     }
 
-    Ok(merged_count)
+    // 2. Reconcile artists that lost all their tracks and albums
+    let mut candidate_old_artists: HashSet<i64> = tracks_by_old_artist.keys().copied().collect();
+    for aa in snapshot.album_artists.values().flatten() {
+        candidate_old_artists.insert(*aa);
+    }
+
+    for old_arid in candidate_old_artists {
+        let remaining_tracks: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE artist_id = ?")
+                .bind(old_arid)
+                .fetch_one(&db.read)
+                .await?;
+        let remaining_albums: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM albums WHERE album_artist_id = ?")
+                .bind(old_arid)
+                .fetch_one(&db.read)
+                .await?;
+        if remaining_tracks > 0 || remaining_albums > 0 {
+            continue;
+        }
+
+        let mut new_arids: HashSet<i64> = HashSet::new();
+        if let Some(tids) = tracks_by_old_artist.get(&old_arid) {
+            for &tid in tids {
+                if let Some(Some(cur_arid)) = sqlx::query_scalar::<_, Option<i64>>(
+                    "SELECT artist_id FROM tracks WHERE id = ?",
+                )
+                .bind(tid)
+                .fetch_optional(&db.read)
+                .await?
+                    && cur_arid != old_arid
+                {
+                    new_arids.insert(cur_arid);
+                }
+            }
+        }
+        for (&al_id, &orig_aa) in &snapshot.album_artists {
+            if orig_aa == Some(old_arid) {
+                let effective_al_id = outcome.album_redirects.get(&al_id).copied().unwrap_or(al_id);
+                if let Some(Some(cur_aa)) = sqlx::query_scalar::<_, Option<i64>>(
+                    "SELECT album_artist_id FROM albums WHERE id = ?",
+                )
+                .bind(effective_al_id)
+                .fetch_optional(&db.read)
+                .await?
+                    && cur_aa != old_arid
+                {
+                    new_arids.insert(cur_aa);
+                }
+            }
+        }
+
+        if new_arids.len() == 1 {
+            let new_arid = *new_arids.iter().next().unwrap();
+            if !snapshot.pre_artist_ids.contains(&new_arid) {
+                // Newly created artist during this scan: preserve old_arid in-place!
+                let new_row: Option<(String, String, Option<i64>)> = sqlx::query_as(
+                    "SELECT cached_name, normalized_name, art_id FROM artists WHERE id = ?",
+                )
+                .bind(new_arid)
+                .fetch_optional(&db.read)
+                .await?;
+
+                if let Some((new_name, new_norm, new_art)) = new_row {
+                    let old_ovr_name: Option<String> = sqlx::query_scalar(
+                        "SELECT override_name FROM artists WHERE id = ?",
+                    )
+                    .bind(old_arid)
+                    .fetch_optional(&db.read)
+                    .await?
+                    .flatten();
+                    let eff_name = old_ovr_name
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(&new_name);
+                    let final_norm = normalize_artist_name(eff_name);
+                    let final_sort = compute_sort_name(eff_name);
+                    let _ = new_norm;
+
+                    // Ensure final_norm doesn't collide with another existing artist
+                    let collision: Option<i64> = sqlx::query_scalar(
+                        "SELECT id FROM artists WHERE normalized_name = ? AND id != ? AND id != ?",
+                    )
+                    .bind(&final_norm)
+                    .bind(old_arid)
+                    .bind(new_arid)
+                    .fetch_optional(&db.read)
+                    .await?;
+
+                    if let Some(existing_id) = collision {
+                        merge_artists(db, new_arid, existing_id).await?;
+                        merge_artists(db, old_arid, existing_id).await?;
+                        outcome.artist_redirects.insert(old_arid, existing_id);
+                        outcome.merged_artists += 1;
+                    } else {
+                        let mut tx = db.write.begin().await?;
+                        sqlx::query("UPDATE tracks SET artist_id = ? WHERE artist_id = ?")
+                            .bind(old_arid)
+                            .bind(new_arid)
+                            .execute(&mut *tx)
+                            .await?;
+                        sqlx::query("UPDATE albums SET album_artist_id = ? WHERE album_artist_id = ?")
+                            .bind(old_arid)
+                            .bind(new_arid)
+                            .execute(&mut *tx)
+                            .await?;
+                        // Delete temporary new_arid BEFORE updating old_arid.normalized_name (UNIQUE)
+                        sqlx::query("DELETE FROM artists WHERE id = ?")
+                            .bind(new_arid)
+                            .execute(&mut *tx)
+                            .await?;
+                        sqlx::query(
+                            "UPDATE artists
+                             SET cached_name = ?,
+                                 normalized_name = ?,
+                                 sort_name = ?,
+                                 art_id = COALESCE(art_id, ?),
+                                 updated_at = datetime('now')
+                             WHERE id = ?",
+                        )
+                        .bind(&new_name)
+                        .bind(&final_norm)
+                        .bind(&final_sort)
+                        .bind(new_art)
+                        .bind(old_arid)
+                        .execute(&mut *tx)
+                        .await?;
+                        tx.commit().await?;
+                        outcome.preserved_artists += 1;
+                    }
+                }
+            } else {
+                // Pre-existing artist: merge old_arid into new_arid losslessly
+                merge_artists(db, old_arid, new_arid).await?;
+                outcome.artist_redirects.insert(old_arid, new_arid);
+                outcome.merged_artists += 1;
+            }
+        }
+    }
+
+    outcome.merged_albums += reconcile_duplicate_albums(db).await?;
+    let _ = verify_and_repair_references(db).await?;
+
+    Ok(outcome)
 }
 
 /// Returns true for OS/NAS metadata files and directories (such as macOS AppleDouble `._*`

@@ -96,15 +96,82 @@ pub fn compute_quality_tier_rank(
 }
 
 pub fn normalize_text(input: &str) -> String {
-    let lower = input.trim().to_ascii_lowercase();
+    let lower = input.trim().to_lowercase();
     let stripped = lower.strip_prefix("the ").unwrap_or(&lower);
-    stripped
-        .chars()
-        .filter(|c| c.is_alphanumeric() || c.is_whitespace())
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut out = String::with_capacity(stripped.len());
+    for c in stripped.chars() {
+        if c.is_alphanumeric() {
+            out.push(c);
+        } else if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '`' | '"') {
+            // Strip quotes/apostrophes without splitting words (e.g. "Don't" -> "dont")
+        } else if c.is_whitespace()
+            || c.is_ascii_punctuation()
+            || matches!(c, '–' | '—' | '‐' | '‑')
+        {
+            out.push(' ');
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Computes a sortable name for artists and albums by lowercasing (Unicode-aware),
+/// stripping leading punctuation/quotes, neglecting leading English articles
+/// (`The`, `A`, `An`), and normalizing whitespace.
+///
+/// Examples:
+/// - `"The Beatles"` -> `"beatles"`
+/// - `"A Perfect Circle"` -> `"perfect circle"`
+/// - `"An Officer and a Gentleman"` -> `"officer and a gentleman"`
+/// - `"...And Justice for All"` -> `"and justice for all"`
+/// - `"ЗЕМФИРА"` -> `"земфира"`
+pub fn compute_sort_name(input: &str) -> String {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let lower = trimmed.to_lowercase();
+    // Strip leading punctuation/quotes/brackets (e.g. "...", "\"", "(", "[", "¡", "¿")
+    let stripped_punct = lower
+        .trim_start_matches(|c: char| !c.is_alphanumeric())
+        .trim_start();
+
+    let base = if stripped_punct.is_empty() {
+        lower.as_str()
+    } else {
+        stripped_punct
+    };
+
+    // Neglect leading articles ("the ", "a ", "an ") only when followed by remaining text
+    let without_article = ["the ", "a ", "an "]
+        .iter()
+        .find_map(|article| {
+            base.strip_prefix(article)
+                .map(str::trim_start)
+                .filter(|rest| !rest.is_empty())
+        })
+        .unwrap_or(base);
+
+    // Normalize internal whitespace and strip stray quotes/apostrophes for consistent sorting
+    let mut out = String::with_capacity(without_article.len());
+    for c in without_article.chars() {
+        if c.is_alphanumeric() {
+            out.push(c);
+        } else if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '`' | '"') {
+            // Omit apostrophes/quotes
+        } else if c.is_whitespace()
+            || c.is_ascii_punctuation()
+            || matches!(c, '–' | '—' | '‐' | '‑')
+        {
+            out.push(' ');
+        }
+    }
+    let normalized = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() {
+        lower
+    } else {
+        normalized
+    }
 }
 
 #[cfg(test)]
@@ -124,5 +191,30 @@ mod tests {
         let mp3 = compute_quality_tier_rank(&AudioFormat::Mp3, Some(44_100), None, &tiers);
         assert!(cd < hires);
         assert!(hires < mp3);
+    }
+
+    #[test]
+    fn normalize_text_handles_unicode_and_separators() {
+        assert_eq!(normalize_text("Земфира"), normalize_text("ЗЕМФИРА"));
+        assert_eq!(normalize_text("Земфира"), "земфира");
+        assert_eq!(normalize_text("Artist-A"), normalize_text("Artist A"));
+        assert_eq!(normalize_text("Artist_A"), normalize_text("Artist A"));
+        assert_eq!(normalize_text("Artist — A"), normalize_text("Artist A"));
+        assert_eq!(normalize_text("The Beatles"), "beatles");
+        assert_eq!(normalize_text("Guns N' Roses"), "guns n roses");
+        assert_eq!(normalize_text("Don't Stop"), "dont stop");
+    }
+
+    #[test]
+    fn compute_sort_name_neglects_articles_and_leading_punctuation() {
+        assert_eq!(compute_sort_name("The Beatles"), "beatles");
+        assert_eq!(compute_sort_name("A Perfect Circle"), "perfect circle");
+        assert_eq!(compute_sort_name("An Officer"), "officer");
+        assert_eq!(compute_sort_name("Thelma Houston"), "thelma houston");
+        assert_eq!(compute_sort_name("Always"), "always");
+        assert_eq!(compute_sort_name("The"), "the");
+        assert_eq!(compute_sort_name("...And Justice for All"), "and justice for all");
+        assert_eq!(compute_sort_name("\"The Wall\""), "wall");
+        assert_eq!(compute_sort_name("ЗЕМФИРА"), "земфира");
     }
 }

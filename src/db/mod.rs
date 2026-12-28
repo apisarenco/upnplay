@@ -1,4 +1,5 @@
 pub mod library;
+pub mod merge;
 
 use anyhow::{Context, Result};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
@@ -51,7 +52,12 @@ impl Database {
             .await
             .context("failed to open SQLite reader pool")?;
 
-        Ok(Self { read, write })
+        let db = Self { read, write };
+        merge::reconcile_normalization_on_startup(&db)
+            .await
+            .context("failed to reconcile entity normalization on startup")?;
+
+        Ok(db)
     }
 
     /// Returns a persistent UPnP UDN (either configured, previously stored, or newly generated).
