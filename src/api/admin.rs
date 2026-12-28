@@ -155,9 +155,9 @@ pub async fn edit_track(
             .as_deref()
             .is_some_and(|s| !s.trim().is_empty())
     {
-        let cur: Option<(Option<i64>, String, String, Option<String>, Option<i32>)> =
+        let cur: Option<(Option<i64>, Option<i64>, String, String, Option<String>, Option<i32>)> =
             sqlx::query_as(
-                "SELECT t.artist_id,
+                "SELECT t.artist_id, t.album_id,
                         COALESCE(t.override_artist, t.cached_artist),
                         COALESCE(t.override_album, t.cached_album),
                         COALESCE(t.override_album_artist, t.cached_album_artist),
@@ -169,7 +169,7 @@ pub async fn edit_track(
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-        if let Some((cur_artist_id, cur_artist, cur_album, cur_aa, cur_year)) = cur {
+        if let Some((cur_artist_id, cur_album_id, cur_artist, cur_album, cur_aa, cur_year)) = cur {
             let eff_album = body
                 .album
                 .as_deref()
@@ -198,20 +198,39 @@ pub async fn edit_track(
                     .await
                     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
             };
-            let eff_year = body.year.or(cur_year);
-            let cfg = state.config.load();
-            Some(
-                crate::scanner::get_or_create_album(
-                    &state.db,
-                    eff_aa_id,
-                    eff_album,
-                    eff_year,
-                    None,
-                    !cfg.has_full_override_plugin(),
+            let eff_norm_album = normalize_album_title(eff_album);
+            let keep_cur_album = if let Some(cur_aid) = cur_album_id {
+                let matches: Option<(Option<i64>, String)> = sqlx::query_as(
+                    "SELECT album_artist_id, normalized_title FROM albums WHERE id = ?",
                 )
+                .bind(cur_aid)
+                .fetch_optional(&state.db.read)
                 .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-            )
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                matches
+                    .filter(|(aa, norm)| *aa == Some(eff_aa_id) && *norm == eff_norm_album)
+                    .map(|_| cur_aid)
+            } else {
+                None
+            };
+            if let Some(existing_aid) = keep_cur_album {
+                Some(existing_aid)
+            } else {
+                let eff_year = body.year.or(cur_year);
+                let cfg = state.config.load();
+                Some(
+                    crate::scanner::get_or_create_album(
+                        &state.db,
+                        eff_aa_id,
+                        eff_album,
+                        eff_year,
+                        None,
+                        !cfg.has_full_override_plugin(),
+                    )
+                    .await
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+                )
+            }
         } else {
             None
         }
@@ -334,9 +353,17 @@ pub struct EditAlbumReq {
     pub sort_name: Option<String>,
     pub artist: Option<String>,
     pub year: Option<i32>,
+    #[serde(default)]
+    pub clear_year: bool,
+    pub release_country: Option<String>,
+    pub label: Option<String>,
+    pub catalog_number: Option<String>,
+    pub release_format: Option<String>,
     pub plugin_inputs: Option<HashMap<String, serde_json::Value>>,
     #[serde(default)]
     pub confirm_merge: bool,
+    #[serde(default)]
+    pub keep_separate: bool,
 }
 
 pub async fn edit_album(
@@ -349,16 +376,58 @@ pub async fn edit_album(
         .await
         .map_err(IntoResponse::into_response)?;
 
-    let current: Option<(Option<i64>, String, Option<String>)> = sqlx::query_as(
-        "SELECT album_artist_id, cached_title, override_title FROM albums WHERE id = ?",
+    // Validate optional release_format
+    let fmt_set = body.release_format.is_some();
+    let fmt_val = body
+        .release_format
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(fmt) = fmt_val
+        && !matches!(fmt, "CD" | "LP" | "Digital")
+    {
+        return Err(StatusCode::BAD_REQUEST.into_response());
+    }
+
+    let country_set = body.release_country.is_some();
+    let country_val = body
+        .release_country
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let label_set = body.label.is_some();
+    let label_val = body
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let catalog_set = body.catalog_number.is_some();
+    let catalog_val = body
+        .catalog_number
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let current: Option<(Option<i64>, String, Option<String>, String)> = sqlx::query_as(
+        "SELECT album_artist_id, cached_title, override_title, normalized_title FROM albums WHERE id = ?",
     )
     .bind(id)
     .fetch_optional(&state.db.read)
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
 
-    let Some((old_artist_id, cached_title, override_title)) = current else {
+    let Some((old_artist_id, cached_title, override_title, old_norm_col)) = current else {
         return Err(StatusCode::NOT_FOUND.into_response());
+    };
+
+    let old_eff_title = override_title
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&cached_title);
+    let old_norm_title = if !old_norm_col.is_empty() {
+        old_norm_col
+    } else {
+        normalize_album_title(old_eff_title)
     };
 
     let eff_title = body
@@ -384,8 +453,12 @@ pub async fn edit_album(
         old_artist_id
     };
 
-    // Check for collision with another existing album under the target artist
-    if let Some(check_artist_id) = target_artist_id {
+    let identity_changed =
+        target_artist_id != old_artist_id || target_norm_title != old_norm_title;
+    let mut mark_as_variant = false;
+
+    // Only check for (artist, title) collisions when artist or title actually changed
+    if identity_changed && let Some(check_artist_id) = target_artist_id {
         let collision: Option<(i64, String)> = sqlx::query_as(
             "SELECT id, COALESCE(override_title, cached_title)
              FROM albums
@@ -400,7 +473,20 @@ pub async fn edit_album(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
 
         if let Some((target_id, target_name)) = collision {
-            if !body.confirm_merge {
+            if body.keep_separate {
+                // Mark colliding album(s) as variants too so reconciliation never auto-merges them
+                sqlx::query(
+                    "UPDATE albums SET is_variant = 1, updated_at = datetime('now')
+                     WHERE album_artist_id = ? AND normalized_title = ? AND id != ?",
+                )
+                .bind(check_artist_id)
+                .bind(&target_norm_title)
+                .bind(id)
+                .execute(&state.db.write)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+                mark_as_variant = true;
+            } else if !body.confirm_merge {
                 return Ok((
                     StatusCode::CONFLICT,
                     Json(MergeConflictResp {
@@ -411,10 +497,8 @@ pub async fn edit_album(
                     }),
                 )
                     .into_response());
-            }
-
-            // Apply year, sort_name & plugin inputs onto source before merging so they are included
-            if body.year.is_some() || body.sort_name.is_some() {
+            } else {
+                // Apply year, sort_name, variant metadata & plugin inputs onto source before merging
                 let ovr_sort_set = body.sort_name.is_some();
                 let ovr_sort_val = body
                     .sort_name
@@ -423,38 +507,53 @@ pub async fn edit_album(
                     .filter(|s| !s.is_empty());
                 sqlx::query(
                     "UPDATE albums SET
-                        override_year = COALESCE(?, override_year),
+                        override_year = CASE WHEN ? != 0 THEN NULL ELSE COALESCE(?, override_year) END,
+                        cached_year = CASE WHEN ? != 0 THEN NULL ELSE cached_year END,
                         override_sort_name = CASE WHEN ? != 0 THEN ? ELSE override_sort_name END,
+                        release_country = CASE WHEN ? != 0 THEN ? ELSE release_country END,
+                        override_label = CASE WHEN ? != 0 THEN ? ELSE override_label END,
+                        catalog_number = CASE WHEN ? != 0 THEN ? ELSE catalog_number END,
+                        release_format = CASE WHEN ? != 0 THEN ? ELSE release_format END,
                         updated_at = datetime('now')
                      WHERE id = ?",
                 )
+                .bind(if body.clear_year { 1 } else { 0 })
                 .bind(body.year)
+                .bind(if body.clear_year { 1 } else { 0 })
                 .bind(if ovr_sort_set { 1 } else { 0 })
                 .bind(ovr_sort_val)
+                .bind(if country_set { 1 } else { 0 })
+                .bind(country_val)
+                .bind(if label_set { 1 } else { 0 })
+                .bind(label_val)
+                .bind(if catalog_set { 1 } else { 0 })
+                .bind(catalog_val)
+                .bind(if fmt_set { 1 } else { 0 })
+                .bind(fmt_val)
                 .bind(id)
                 .execute(&state.db.write)
                 .await
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
-            }
-            if let Some(ref inputs) = body.plugin_inputs {
-                save_plugin_inputs(&state, "album", id, inputs)
+                if let Some(ref inputs) = body.plugin_inputs {
+                    save_plugin_inputs(&state, "album", id, inputs)
+                        .await
+                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+                }
+
+                merge_albums(&state.db, id, target_id)
                     .await
                     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+
+                let _ = state.jobs.events.send(ServerEvent::LibraryUpdated);
+                return Ok((
+                    StatusCode::OK,
+                    Json(EditEntityResp {
+                        id: target_id,
+                        merged: true,
+                    }),
+                )
+                    .into_response());
             }
-
-            merge_albums(&state.db, id, target_id)
-                .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
-
-            let _ = state.jobs.events.send(ServerEvent::LibraryUpdated);
-            return Ok((
-                StatusCode::OK,
-                Json(EditEntityResp {
-                    id: target_id,
-                    merged: true,
-                }),
-            )
-                .into_response());
         }
     }
 
@@ -512,7 +611,13 @@ pub async fn edit_album(
             normalized_title = ?,
             sort_name = ?,
             override_sort_name = CASE WHEN ? != 0 THEN ? ELSE override_sort_name END,
-            override_year = COALESCE(?, override_year),
+            override_year = CASE WHEN ? != 0 THEN NULL ELSE COALESCE(?, override_year) END,
+            cached_year = CASE WHEN ? != 0 THEN NULL ELSE cached_year END,
+            release_country = CASE WHEN ? != 0 THEN ? ELSE release_country END,
+            override_label = CASE WHEN ? != 0 THEN ? ELSE override_label END,
+            catalog_number = CASE WHEN ? != 0 THEN ? ELSE catalog_number END,
+            release_format = CASE WHEN ? != 0 THEN ? ELSE release_format END,
+            is_variant = CASE WHEN ? != 0 THEN 1 ELSE is_variant END,
             updated_at = datetime('now')
          WHERE id = ?",
     )
@@ -522,7 +627,18 @@ pub async fn edit_album(
     .bind(&target_sort_name)
     .bind(if ovr_sort_set { 1 } else { 0 })
     .bind(ovr_sort_val)
+    .bind(if body.clear_year { 1 } else { 0 })
     .bind(body.year)
+    .bind(if body.clear_year { 1 } else { 0 })
+    .bind(if country_set { 1 } else { 0 })
+    .bind(country_val)
+    .bind(if label_set { 1 } else { 0 })
+    .bind(label_val)
+    .bind(if catalog_set { 1 } else { 0 })
+    .bind(catalog_val)
+    .bind(if fmt_set { 1 } else { 0 })
+    .bind(fmt_val)
+    .bind(if mark_as_variant { 1 } else { 0 })
     .bind(id)
     .execute(&state.db.write)
     .await
@@ -1519,4 +1635,307 @@ pub async fn duplicate_canonical_member(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let _ = state.jobs.events.send(ServerEvent::LibraryUpdated);
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+pub struct DeleteConfirmReq {
+    pub confirm_name: String,
+}
+
+#[derive(Serialize)]
+pub struct DeleteEntityResp {
+    pub deleted_tracks: usize,
+    pub deleted_albums: usize,
+    pub deleted_artists: usize,
+}
+
+async fn delete_tracks_and_prune_parents(
+    state: &AppState,
+    track_ids: &[i64],
+    extra_album_ids: &[i64],
+    extra_artist_ids: &[i64],
+) -> Result<DeleteEntityResp, StatusCode> {
+    let cfg = state.config.load();
+    let mut affected_albums: std::collections::HashSet<i64> =
+        extra_album_ids.iter().copied().collect();
+    let mut affected_artists: std::collections::HashSet<i64> =
+        extra_artist_ids.iter().copied().collect();
+
+    struct TrackToDelete {
+        track_id: i64,
+        media_file_id: i64,
+        media_folder_id: String,
+        relative_path: String,
+    }
+
+    let mut targets: Vec<TrackToDelete> = Vec::with_capacity(track_ids.len());
+    for &tid in track_ids {
+        let row: Option<(i64, Option<i64>, Option<i64>, String, String)> = sqlx::query_as(
+            "SELECT t.media_file_id, t.album_id, t.artist_id, mf.media_folder_id, mf.relative_path
+             FROM tracks t
+             JOIN media_files mf ON mf.id = t.media_file_id
+             WHERE t.id = ?",
+        )
+        .bind(tid)
+        .fetch_optional(&state.db.read)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+        if let Some((mf_id, album_id, artist_id, folder_id, rel_path)) = row {
+            if let Some(aid) = album_id {
+                affected_albums.insert(aid);
+            }
+            if let Some(arid) = artist_id {
+                affected_artists.insert(arid);
+            }
+            targets.push(TrackToDelete {
+                track_id: tid,
+                media_file_id: mf_id,
+                media_folder_id: folder_id,
+                relative_path: rel_path,
+            });
+        }
+    }
+
+    // Physically delete each affected file from disk (ignore NotFound if already removed)
+    for t in &targets {
+        if let Some(folder) = cfg
+            .paths
+            .media_folders
+            .iter()
+            .find(|f| f.id == t.media_folder_id)
+        {
+            let abs_path = folder.path.join(&t.relative_path);
+            match std::fs::remove_file(&abs_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    tracing::error!(
+                        path = %abs_path.display(),
+                        error = %e,
+                        "failed to physically delete media file"
+                    );
+                    return Err(StatusCode::INTERNAL_SERVER_ERROR);
+                }
+            }
+        }
+    }
+
+    let mut tx = state
+        .db
+        .write
+        .begin()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    for t in &targets {
+        // Mark any .upnplay placeholders pointing at this file as dangling
+        sqlx::query(
+            "UPDATE media_files
+             SET dangling = 1, target_file_id = NULL, updated_at = datetime('now')
+             WHERE target_file_id = ?",
+        )
+        .bind(t.media_file_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+        sqlx::query("DELETE FROM favorites WHERE entity_type = 'track' AND entity_id = ?")
+            .bind(t.track_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        sqlx::query("DELETE FROM entity_plugin_data WHERE entity_type = 'track' AND entity_id = ?")
+            .bind(t.track_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        sqlx::query("DELETE FROM plugin_cache WHERE entity_type = 'track' AND entity_id = ?")
+            .bind(t.track_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+        // Cascades to tracks, playlist_tracks, and duplicate_members
+        sqlx::query("DELETE FROM media_files WHERE id = ?")
+            .bind(t.media_file_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+
+    // Remove duplicate groups that now have fewer than 2 members
+    sqlx::query(
+        "DELETE FROM duplicate_groups
+         WHERE (SELECT COUNT(*) FROM duplicate_members dm WHERE dm.group_id = duplicate_groups.id) < 2",
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    // Prune any affected albums that now have 0 tracks
+    let mut deleted_albums = 0usize;
+    for aid in affected_albums {
+        let remaining_tracks: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE album_id = ?")
+                .bind(aid)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if remaining_tracks == 0 {
+            let album_artist: Option<Option<i64>> =
+                sqlx::query_scalar("SELECT album_artist_id FROM albums WHERE id = ?")
+                    .bind(aid)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            if let Some(Some(arid)) = album_artist {
+                affected_artists.insert(arid);
+            }
+            sqlx::query("DELETE FROM favorites WHERE entity_type = 'album' AND entity_id = ?")
+                .bind(aid)
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            sqlx::query(
+                "DELETE FROM entity_plugin_data WHERE entity_type = 'album' AND entity_id = ?",
+            )
+            .bind(aid)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            sqlx::query("DELETE FROM plugin_cache WHERE entity_type = 'album' AND entity_id = ?")
+                .bind(aid)
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let res = sqlx::query("DELETE FROM albums WHERE id = ?")
+                .bind(aid)
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            if res.rows_affected() > 0 {
+                deleted_albums += 1;
+            }
+        }
+    }
+
+    // Prune any affected artists that now have 0 tracks and 0 albums
+    let mut deleted_artists = 0usize;
+    for arid in affected_artists {
+        let remaining_tracks: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE artist_id = ?")
+                .bind(arid)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let remaining_albums: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM albums WHERE album_artist_id = ?")
+                .bind(arid)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if remaining_tracks == 0 && remaining_albums == 0 {
+            sqlx::query("DELETE FROM favorites WHERE entity_type = 'artist' AND entity_id = ?")
+                .bind(arid)
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            sqlx::query(
+                "DELETE FROM entity_plugin_data WHERE entity_type = 'artist' AND entity_id = ?",
+            )
+            .bind(arid)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            sqlx::query("DELETE FROM plugin_cache WHERE entity_type = 'artist' AND entity_id = ?")
+                .bind(arid)
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let res = sqlx::query("DELETE FROM artists WHERE id = ?")
+                .bind(arid)
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            if res.rows_affected() > 0 {
+                deleted_artists += 1;
+            }
+        }
+    }
+
+    tx.commit()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    Ok(DeleteEntityResp {
+        deleted_tracks: targets.len(),
+        deleted_albums,
+        deleted_artists,
+    })
+}
+
+pub async fn delete_track(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path(id): Path<i64>,
+    Json(body): Json<DeleteConfirmReq>,
+) -> Result<Json<DeleteEntityResp>, StatusCode> {
+    require_admin(&state, &jar).await?;
+
+    let expected_title: Option<String> = sqlx::query_scalar(
+        "SELECT COALESCE(override_title, cached_title) FROM tracks WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(&state.db.read)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let Some(expected_title) = expected_title else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+
+    if body.confirm_name.trim() != expected_title.trim() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let resp = delete_tracks_and_prune_parents(&state, &[id], &[], &[]).await?;
+    let _ = state.jobs.events.send(ServerEvent::LibraryUpdated);
+    Ok(Json(resp))
+}
+
+pub async fn delete_album(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path(id): Path<i64>,
+    Json(body): Json<DeleteConfirmReq>,
+) -> Result<Json<DeleteEntityResp>, StatusCode> {
+    require_admin(&state, &jar).await?;
+
+    let album_row: Option<(String, Option<i64>)> = sqlx::query_as(
+        "SELECT COALESCE(override_title, cached_title), album_artist_id FROM albums WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(&state.db.read)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let Some((expected_title, album_artist_id)) = album_row else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+
+    if body.confirm_name.trim() != expected_title.trim() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let track_ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM tracks WHERE album_id = ?")
+        .bind(id)
+        .fetch_all(&state.db.read)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let extra_artists: Vec<i64> = album_artist_id.into_iter().collect();
+    let resp = delete_tracks_and_prune_parents(&state, &track_ids, &[id], &extra_artists).await?;
+    let _ = state.jobs.events.send(ServerEvent::LibraryUpdated);
+    Ok(Json(resp))
 }

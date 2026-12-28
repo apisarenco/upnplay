@@ -25,6 +25,12 @@ pub struct AlbumDto {
     pub artist_id: Option<i64>,
     pub artist_name: String,
     pub year: Option<i32>,
+    pub release_date: Option<String>,
+    pub release_country: Option<String>,
+    pub label: Option<String>,
+    pub catalog_number: Option<String>,
+    pub release_format: Option<String>,
+    pub is_variant: bool,
     pub art_id: Option<i64>,
     pub track_count: i64,
     pub total_duration_ms: i64,
@@ -220,6 +226,12 @@ fn push_album_select(qb: &mut QueryBuilder<'_, Sqlite>, username: &str) {
             al.album_artist_id AS artist_id,
             COALESCE(ar.override_name, ar.cached_name, 'Unknown Artist') AS artist_name,
             COALESCE(al.override_year, al.cached_year) AS year,
+            al.release_date,
+            al.release_country,
+            COALESCE(NULLIF(TRIM(al.override_label), ''), al.label) AS label,
+            al.catalog_number,
+            al.release_format,
+            (al.is_variant != 0) AS is_variant,
             COALESCE(al.override_art_id, al.art_id) AS art_id,
             COUNT(t.id) AS track_count,
             COALESCE(SUM(mf.duration_ms), 0) AS total_duration_ms,
@@ -385,7 +397,7 @@ pub async fn get_album_detail(
         Option<String>,
         Option<String>,
     ) = sqlx::query_as(
-        "SELECT description, label, release_date, genres FROM albums WHERE id = ?",
+        "SELECT description, COALESCE(NULLIF(TRIM(override_label), ''), label), release_date, genres FROM albums WHERE id = ?",
     )
     .bind(album_id)
     .fetch_optional(&db.read)

@@ -671,3 +671,401 @@ async fn artists_and_albums_sort_by_sortable_name_neglecting_articles() {
     assert_eq!(albums_after[0].title, "The White Album");
     assert_eq!(albums_after[0].sort_name, "aaa white");
 }
+
+#[tokio::test]
+async fn album_variants_keep_separate_metadata_and_reconcile_safety() {
+    let dir = tempdir().unwrap();
+    let media = dir.path().join("media");
+    std::fs::create_dir_all(&media).unwrap();
+
+    for (fname, title, album, year) in [
+        ("01.flac.upnplay", "Still Loving You", "Love at First Sting", 1984),
+        ("02.flac.upnplay", "Still Loving You", "Love at First Sting (2015)", 2015),
+    ] {
+        let ph = PlaceholderFile {
+            version: 1,
+            target_media_folder_id: "main".into(),
+            target_relative_path: format!("src/{fname}.flac"),
+            target_xxhash64: format!("h_{fname}"),
+            title: title.into(),
+            artist: "Scorpions".into(),
+            album: album.into(),
+            album_artist: Some("Scorpions".into()),
+            year: Some(year),
+            disc_number: Some(1),
+            disc_subtitle: None,
+            track_number: Some(9),
+        };
+        write_placeholder(&media.join(fname), &ph).unwrap();
+    }
+
+    let mut cfg = AppConfig::default();
+    cfg.paths.db_path = dir.path().join("variants.sqlite");
+    cfg.paths.media_folders = vec![MediaFolderConfig {
+        id: "main".into(),
+        path: media,
+    }];
+    cfg.users.push(UserConfig {
+        username: "admin".into(),
+        password: "secret".into(),
+        role: UserRole::Admin,
+        include_paths: Vec::new(),
+        exclude_paths: Vec::new(),
+        tabs: None,
+    });
+
+    let anon = CurrentUser::anonymous(&cfg);
+    let (app, db, shutdown) = test_app(cfg.clone()).await;
+    scan_all_folders(&db, &cfg).await.unwrap();
+
+    let albums = upnplay::db::library::list_albums(&db, &anon, Some("title"), Some("asc"))
+        .await
+        .unwrap();
+    assert_eq!(albums.len(), 2);
+    let al_orig = albums.iter().find(|a| a.title == "Love at First Sting").unwrap().id;
+    let al_remaster = albums
+        .iter()
+        .find(|a| a.title == "Love at First Sting (2015)")
+        .unwrap()
+        .id;
+
+    let login = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/login")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"username":"admin","password":"secret"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::NO_CONTENT);
+    let cookie = login
+        .headers()
+        .get_all(axum::http::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|s| s.starts_with("upnplay_session="))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // 1. Invalid format returns 400 Bad Request
+    let bad_fmt = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/admin/albums/{al_orig}"))
+                .header("content-type", "application/json")
+                .header("cookie", &cookie)
+                .body(Body::from(r#"{"release_format":"8-Track"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_fmt.status(), StatusCode::BAD_REQUEST);
+
+    // 2. Renaming al_remaster to "Love at First Sting" triggers 409 Conflict
+    let conflict = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/admin/albums/{al_remaster}"))
+                .header("content-type", "application/json")
+                .header("cookie", &cookie)
+                .body(Body::from(
+                    r#"{"title":"Love at First Sting","release_country":"Germany","label":"BMG","catalog_number":"538159282","release_format":"CD"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+
+    // 3. Retry with keep_separate: true -> 200 OK, merged: false, both albums remain distinct
+    let keep = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/admin/albums/{al_remaster}"))
+                .header("content-type", "application/json")
+                .header("cookie", &cookie)
+                .body(Body::from(
+                    r#"{"title":"Love at First Sting","release_country":"Germany","label":"BMG","catalog_number":"538159282","release_format":"CD","keep_separate":true}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(keep.status(), StatusCode::OK);
+    let keep_body = axum::body::to_bytes(keep.into_body(), usize::MAX).await.unwrap();
+    let keep_json: serde_json::Value = serde_json::from_slice(&keep_body).unwrap();
+    assert_eq!(keep_json["merged"], false);
+    assert_eq!(keep_json["id"], al_remaster);
+
+    // 4. Editing variant fields on al_orig (without changing artist/title) does NOT trigger 409
+    let edit_orig = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/admin/albums/{al_orig}"))
+                .header("content-type", "application/json")
+                .header("cookie", &cookie)
+                .body(Body::from(
+                    r#"{"release_country":"West Germany","label":"Harvest","catalog_number":"CDP 7 46025 2","release_format":"CD"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(edit_orig.status(), StatusCode::OK);
+
+    // 5. Reconcile duplicate albums does NOT auto-merge the two variants
+    let merged = upnplay::db::merge::reconcile_duplicate_albums(&db).await.unwrap();
+    assert_eq!(merged, 0);
+
+    let after = upnplay::db::library::list_albums(&db, &anon, Some("title"), Some("asc"))
+        .await
+        .unwrap();
+    assert_eq!(after.len(), 2);
+    let a1 = after.iter().find(|a| a.id == al_orig).unwrap();
+    let a2 = after.iter().find(|a| a.id == al_remaster).unwrap();
+    assert_eq!(a1.release_country.as_deref(), Some("West Germany"));
+    assert_eq!(a1.label.as_deref(), Some("Harvest"));
+    assert_eq!(a1.catalog_number.as_deref(), Some("CDP 7 46025 2"));
+    assert_eq!(a1.release_format.as_deref(), Some("CD"));
+    assert!(a1.is_variant);
+    assert_eq!(a2.release_country.as_deref(), Some("Germany"));
+    assert_eq!(a2.label.as_deref(), Some("BMG"));
+    assert_eq!(a2.catalog_number.as_deref(), Some("538159282"));
+    assert_eq!(a2.release_format.as_deref(), Some("CD"));
+    assert!(a2.is_variant);
+
+    // 6. Clearing variant fields and year works
+    let clear_req = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/admin/albums/{al_remaster}"))
+                .header("content-type", "application/json")
+                .header("cookie", &cookie)
+                .body(Body::from(
+                    r#"{"clear_year":true,"release_country":"","label":"","catalog_number":"","release_format":""}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(clear_req.status(), StatusCode::OK);
+
+    let cleared = upnplay::db::library::get_album_detail(&db, &anon, al_remaster)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cleared.album.year, None);
+    assert_eq!(cleared.album.release_country, None);
+    assert_eq!(cleared.album.label, None);
+    assert_eq!(cleared.album.catalog_number, None);
+    assert_eq!(cleared.album.release_format, None);
+
+    shutdown.cancel();
+}
+
+#[tokio::test]
+async fn delete_track_and_album_physically_removes_files_and_prunes_parents() {
+    let dir = tempdir().unwrap();
+    let media = dir.path().join("media");
+    std::fs::create_dir_all(&media).unwrap();
+
+    let f1 = media.join("01.flac.upnplay");
+    let f2 = media.join("02.flac.upnplay");
+    let f3 = media.join("03.flac.upnplay");
+
+    for (path, title, album) in [
+        (&f1, "Track One", "Album A"),
+        (&f2, "Track Two", "Album A"),
+        (&f3, "Track Three", "Album B"),
+    ] {
+        let ph = PlaceholderFile {
+            version: 1,
+            target_media_folder_id: "main".into(),
+            target_relative_path: format!("src/{title}.flac"),
+            target_xxhash64: format!("h_{title}"),
+            title: title.into(),
+            artist: "Solo Artist".into(),
+            album: album.into(),
+            album_artist: Some("Solo Artist".into()),
+            year: Some(1999),
+            disc_number: Some(1),
+            disc_subtitle: None,
+            track_number: Some(1),
+        };
+        write_placeholder(path, &ph).unwrap();
+    }
+
+    let mut cfg = AppConfig::default();
+    cfg.paths.db_path = dir.path().join("delete_test.sqlite");
+    cfg.paths.media_folders = vec![MediaFolderConfig {
+        id: "main".into(),
+        path: media,
+    }];
+    cfg.users.push(UserConfig {
+        username: "admin".into(),
+        password: "secret".into(),
+        role: UserRole::Admin,
+        include_paths: Vec::new(),
+        exclude_paths: Vec::new(),
+        tabs: None,
+    });
+
+    let anon = CurrentUser::anonymous(&cfg);
+    let (app, db, shutdown) = test_app(cfg.clone()).await;
+    scan_all_folders(&db, &cfg).await.unwrap();
+
+    let login = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/login")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"username":"admin","password":"secret"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::NO_CONTENT);
+    let cookie = login
+        .headers()
+        .get_all(axum::http::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|s| s.starts_with("upnplay_session="))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    let tracks = upnplay::db::library::list_tracks(&db, &anon, Some("title"), Some("asc"))
+        .await
+        .unwrap();
+    let t1 = tracks.iter().find(|t| t.title == "Track One").unwrap().id;
+    let t3 = tracks.iter().find(|t| t.title == "Track Three").unwrap().id;
+    let albums = upnplay::db::library::list_albums(&db, &anon, Some("title"), Some("asc"))
+        .await
+        .unwrap();
+    let album_a = albums.iter().find(|a| a.title == "Album A").unwrap().id;
+
+    // 1. Wrong confirmation name -> 400 Bad Request, file still exists
+    let bad = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/admin/tracks/{t1}"))
+                .header("content-type", "application/json")
+                .header("cookie", &cookie)
+                .body(Body::from(r#"{"confirm_name":"Wrong Name"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+    assert!(f1.exists());
+
+    // 2. Delete Track One -> file deleted, Album A still has Track Two
+    let del_t1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/admin/tracks/{t1}"))
+                .header("content-type", "application/json")
+                .header("cookie", &cookie)
+                .body(Body::from(r#"{"confirm_name":"Track One"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_t1.status(), StatusCode::OK);
+    let body1: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(del_t1.into_body(), usize::MAX).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body1["deleted_tracks"], 1);
+    assert_eq!(body1["deleted_albums"], 0);
+    assert_eq!(body1["deleted_artists"], 0);
+    assert!(!f1.exists());
+    assert!(f2.exists());
+
+    // 3. Delete Track Three (sole track of Album B) -> file & Album B pruned, Solo Artist remains
+    let del_t3 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/admin/tracks/{t3}"))
+                .header("content-type", "application/json")
+                .header("cookie", &cookie)
+                .body(Body::from(r#"{"confirm_name":"Track Three"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_t3.status(), StatusCode::OK);
+    let body3: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(del_t3.into_body(), usize::MAX).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body3["deleted_tracks"], 1);
+    assert_eq!(body3["deleted_albums"], 1);
+    assert_eq!(body3["deleted_artists"], 0);
+    assert!(!f3.exists());
+
+    // 4. Delete Album A -> Track Two file deleted, Album A and Solo Artist both pruned
+    let del_album = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/admin/albums/{album_a}"))
+                .header("content-type", "application/json")
+                .header("cookie", &cookie)
+                .body(Body::from(r#"{"confirm_name":"Album A"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_album.status(), StatusCode::OK);
+    let body_al: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(del_album.into_body(), usize::MAX).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body_al["deleted_tracks"], 1);
+    assert_eq!(body_al["deleted_albums"], 1);
+    assert_eq!(body_al["deleted_artists"], 1);
+    assert!(!f2.exists());
+
+    let rem_albums: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM albums")
+        .fetch_one(&db.read)
+        .await
+        .unwrap();
+    let rem_artists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM artists")
+        .fetch_one(&db.read)
+        .await
+        .unwrap();
+    assert_eq!(rem_albums, 0);
+    assert_eq!(rem_artists, 0);
+
+    shutdown.cancel();
+}

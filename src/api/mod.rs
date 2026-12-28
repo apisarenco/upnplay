@@ -212,8 +212,14 @@ pub fn build_api_router_with_external(state: AppState, force_external: bool) -> 
             "/api/admin/{entity_type}/{id}/plugin-data",
             get(admin::get_entity_plugin_data),
         )
-        .route("/api/admin/tracks/{id}", patch(admin::edit_track))
-        .route("/api/admin/albums/{id}", patch(admin::edit_album))
+        .route(
+            "/api/admin/tracks/{id}",
+            patch(admin::edit_track).delete(admin::delete_track),
+        )
+        .route(
+            "/api/admin/albums/{id}",
+            patch(admin::edit_album).delete(admin::delete_album),
+        )
         .route(
             "/api/admin/albums/{id}/discs/{disc_number}",
             patch(admin::edit_album_disc),

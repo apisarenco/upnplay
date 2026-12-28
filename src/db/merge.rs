@@ -32,8 +32,27 @@ struct AlbumFullRow {
     folder_key: Option<String>,
     description: Option<String>,
     label: Option<String>,
+    override_label: Option<String>,
+    release_country: Option<String>,
+    catalog_number: Option<String>,
+    release_format: Option<String>,
+    is_variant: i64,
     release_date: Option<String>,
     genres: Option<String>,
+}
+
+fn is_protected_variant(
+    is_variant: i64,
+    release_country: Option<&str>,
+    override_label: Option<&str>,
+    catalog_number: Option<&str>,
+    release_format: Option<&str>,
+) -> bool {
+    is_variant != 0
+        || release_country.is_some_and(|s| !s.trim().is_empty())
+        || override_label.is_some_and(|s| !s.trim().is_empty())
+        || catalog_number.is_some_and(|s| !s.trim().is_empty())
+        || release_format.is_some_and(|s| !s.trim().is_empty())
 }
 
 #[derive(sqlx::FromRow)]
@@ -324,7 +343,8 @@ pub(crate) async fn merge_albums_tx(
     let source: Option<AlbumFullRow> = sqlx::query_as(
         "SELECT album_artist_id, cached_title, override_title, override_sort_name,
                 cached_year, override_year, is_compilation, art_id, override_art_id,
-                folder_key, description, label, release_date, genres
+                folder_key, description, label, override_label, release_country,
+                catalog_number, release_format, is_variant, release_date, genres
          FROM albums WHERE id = ?",
     )
     .bind(source_id)
@@ -334,7 +354,8 @@ pub(crate) async fn merge_albums_tx(
     let target: Option<AlbumFullRow> = sqlx::query_as(
         "SELECT album_artist_id, cached_title, override_title, override_sort_name,
                 cached_year, override_year, is_compilation, art_id, override_art_id,
-                folder_key, description, label, release_date, genres
+                folder_key, description, label, override_label, release_country,
+                catalog_number, release_format, is_variant, release_date, genres
          FROM albums WHERE id = ?",
     )
     .bind(target_id)
@@ -374,6 +395,11 @@ pub(crate) async fn merge_albums_tx(
     let merged_folder_key = pick_non_empty(tgt.folder_key.as_deref(), src.folder_key.as_deref());
     let merged_description = pick_more_complete_text(tgt.description.as_deref(), src.description.as_deref());
     let merged_label = pick_non_empty(tgt.label.as_deref(), src.label.as_deref());
+    let merged_override_label = pick_non_empty(tgt.override_label.as_deref(), src.override_label.as_deref());
+    let merged_release_country = pick_non_empty(tgt.release_country.as_deref(), src.release_country.as_deref());
+    let merged_catalog_number = pick_non_empty(tgt.catalog_number.as_deref(), src.catalog_number.as_deref());
+    let merged_release_format = pick_non_empty(tgt.release_format.as_deref(), src.release_format.as_deref());
+    let merged_is_variant = tgt.is_variant.max(src.is_variant);
     let merged_release_date = pick_non_empty(tgt.release_date.as_deref(), src.release_date.as_deref());
     let merged_genres = merge_genres_json(tgt.genres.as_deref(), src.genres.as_deref());
 
@@ -392,6 +418,11 @@ pub(crate) async fn merge_albums_tx(
              folder_key = ?,
              description = ?,
              label = ?,
+             override_label = ?,
+             release_country = ?,
+             catalog_number = ?,
+             release_format = ?,
+             is_variant = ?,
              release_date = ?,
              genres = ?,
              updated_at = datetime('now')
@@ -410,6 +441,11 @@ pub(crate) async fn merge_albums_tx(
     .bind(&merged_folder_key)
     .bind(&merged_description)
     .bind(&merged_label)
+    .bind(&merged_override_label)
+    .bind(&merged_release_country)
+    .bind(&merged_catalog_number)
+    .bind(&merged_release_format)
+    .bind(merged_is_variant)
     .bind(&merged_release_date)
     .bind(&merged_genres)
     .bind(target_id)
@@ -603,9 +639,23 @@ pub(crate) async fn merge_artists_tx(
     .execute(&mut **tx)
     .await?;
 
-    // Cascade-merge any duplicate albums under target_id that now share the same normalized title
-    let albums: Vec<(i64, String, Option<String>, String)> = sqlx::query_as(
-        "SELECT id, cached_title, override_title, normalized_title
+    // Cascade-merge any duplicate non-variant albums under target_id that now share the same normalized title
+    #[derive(sqlx::FromRow)]
+    struct ArtistAlbumRow {
+        id: i64,
+        cached_title: String,
+        override_title: Option<String>,
+        normalized_title: String,
+        is_variant: i64,
+        release_country: Option<String>,
+        override_label: Option<String>,
+        catalog_number: Option<String>,
+        release_format: Option<String>,
+    }
+
+    let albums: Vec<ArtistAlbumRow> = sqlx::query_as(
+        "SELECT id, cached_title, override_title, normalized_title,
+                is_variant, release_country, override_label, catalog_number, release_format
          FROM albums
          WHERE album_artist_id = ?
          ORDER BY id ASC",
@@ -615,14 +665,27 @@ pub(crate) async fn merge_artists_tx(
     .await?;
 
     let mut by_norm: HashMap<String, Vec<i64>> = HashMap::new();
-    for (aid, cached, ovr, norm_col) in albums {
-        let norm = if !norm_col.is_empty() {
-            norm_col
+    for al in albums {
+        if is_protected_variant(
+            al.is_variant,
+            al.release_country.as_deref(),
+            al.override_label.as_deref(),
+            al.catalog_number.as_deref(),
+            al.release_format.as_deref(),
+        ) {
+            continue;
+        }
+        let norm = if !al.normalized_title.is_empty() {
+            al.normalized_title
         } else {
-            let eff = ovr.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or(&cached);
+            let eff = al
+                .override_title
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&al.cached_title);
             normalize_album_title(eff)
         };
-        by_norm.entry(norm).or_default().push(aid);
+        by_norm.entry(norm).or_default().push(al.id);
     }
 
     for (_norm, ids) in by_norm {
@@ -638,10 +701,26 @@ pub(crate) async fn merge_artists_tx(
     Ok(())
 }
 
-/// Merges any duplicate album rows that share the same `(album_artist_id, normalized_title)`.
+/// Merges any duplicate non-variant album rows that share the same `(album_artist_id, normalized_title)`.
 pub async fn reconcile_duplicate_albums(db: &Database) -> Result<usize> {
-    let albums: Vec<(i64, Option<i64>, String, Option<String>, String, String)> = sqlx::query_as(
-        "SELECT id, album_artist_id, cached_title, override_title, normalized_title, sort_name
+    #[derive(sqlx::FromRow)]
+    struct ReconcileAlbumRow {
+        id: i64,
+        album_artist_id: Option<i64>,
+        cached_title: String,
+        override_title: Option<String>,
+        normalized_title: String,
+        sort_name: String,
+        is_variant: i64,
+        release_country: Option<String>,
+        override_label: Option<String>,
+        catalog_number: Option<String>,
+        release_format: Option<String>,
+    }
+
+    let albums: Vec<ReconcileAlbumRow> = sqlx::query_as(
+        "SELECT id, album_artist_id, cached_title, override_title, normalized_title, sort_name,
+                is_variant, release_country, override_label, catalog_number, release_format
          FROM albums
          ORDER BY id ASC",
     )
@@ -649,22 +728,31 @@ pub async fn reconcile_duplicate_albums(db: &Database) -> Result<usize> {
     .await?;
 
     let mut groups: HashMap<(Option<i64>, String), Vec<i64>> = HashMap::new();
-    for (id, artist_id, cached, ovr, norm_col, sort_col) in albums {
-        let eff = ovr
+    for al in albums {
+        let eff = al
+            .override_title
             .as_deref()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or(&cached);
+            .unwrap_or(&al.cached_title);
         let norm = normalize_album_title(eff);
         let sort = compute_sort_name(eff);
-        if norm_col != norm || sort_col != sort {
+        if al.normalized_title != norm || al.sort_name != sort {
             sqlx::query("UPDATE albums SET normalized_title = ?, sort_name = ? WHERE id = ?")
                 .bind(&norm)
                 .bind(&sort)
-                .bind(id)
+                .bind(al.id)
                 .execute(&db.write)
                 .await?;
         }
-        groups.entry((artist_id, norm)).or_default().push(id);
+        if !is_protected_variant(
+            al.is_variant,
+            al.release_country.as_deref(),
+            al.override_label.as_deref(),
+            al.catalog_number.as_deref(),
+            al.release_format.as_deref(),
+        ) {
+            groups.entry((al.album_artist_id, norm)).or_default().push(al.id);
+        }
     }
 
     let mut merged_count = 0usize;

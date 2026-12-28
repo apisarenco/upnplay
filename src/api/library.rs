@@ -367,12 +367,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn art_query_parses_numeric_and_boolean_thumb_flags() {
-        assert!(ArtQuery { thumb: Some("1".into()) }.is_thumb());
-        assert!(ArtQuery { thumb: Some("true".into()) }.is_thumb());
-        assert!(ArtQuery { thumb: Some("TRUE".into()) }.is_thumb());
-        assert!(!ArtQuery { thumb: Some("0".into()) }.is_thumb());
-        assert!(!ArtQuery { thumb: Some("false".into()) }.is_thumb());
-        assert!(!ArtQuery { thumb: None }.is_thumb());
+    fn art_query_parses_size_and_legacy_thumb_flags() {
+        assert_eq!(ArtQuery { size: Some("tiny".into()), thumb: None }.art_size(), ArtSize::Tiny);
+        assert_eq!(ArtQuery { size: Some("medium".into()), thumb: None }.art_size(), ArtSize::Medium);
+        assert_eq!(ArtQuery { size: Some("large".into()), thumb: None }.art_size(), ArtSize::Large);
+        assert_eq!(ArtQuery { size: None, thumb: Some("1".into()) }.art_size(), ArtSize::Medium);
+        assert_eq!(ArtQuery { size: None, thumb: Some("true".into()) }.art_size(), ArtSize::Medium);
+        assert_eq!(ArtQuery { size: None, thumb: Some("TRUE".into()) }.art_size(), ArtSize::Medium);
+        assert_eq!(ArtQuery { size: None, thumb: Some("0".into()) }.art_size(), ArtSize::Large);
+        assert_eq!(ArtQuery { size: None, thumb: Some("false".into()) }.art_size(), ArtSize::Large);
+        assert_eq!(ArtQuery { size: None, thumb: None }.art_size(), ArtSize::Large);
     }
 }

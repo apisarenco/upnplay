@@ -365,7 +365,7 @@ async fn upsert_media_and_track(
 
     // Two-layer latest-change-wins merge if track already exists
     let existing_track: Option<ExistingTrackRow> = sqlx::query_as(
-        "SELECT id,
+        "SELECT id, album_id,
                 cached_title, override_title,
                 cached_artist, override_artist,
                 cached_album, override_album,
@@ -401,15 +401,56 @@ async fn upsert_media_and_track(
 
         let artist_id = get_or_create_artist(db, eff_artist).await?;
         let album_artist_id = get_or_create_artist(db, eff_album_artist).await?;
-        let album_id = get_or_create_album(
-            db,
-            album_artist_id,
-            eff_album,
-            eff_year,
-            art_id,
-            !cfg.has_full_override_plugin(),
-        )
-        .await?;
+        let eff_norm_album = normalize_album_title(eff_album);
+        let prefer_local_art = !cfg.has_full_override_plugin();
+        let keep_existing_album = if let Some(cur_aid) = t.album_id {
+            let matches: Option<(Option<i64>, String)> = sqlx::query_as(
+                "SELECT album_artist_id, normalized_title FROM albums WHERE id = ?",
+            )
+            .bind(cur_aid)
+            .fetch_optional(&db.read)
+            .await?;
+            matches
+                .filter(|(aa, norm)| *aa == Some(album_artist_id) && *norm == eff_norm_album)
+                .map(|_| cur_aid)
+        } else {
+            None
+        };
+        let album_id = if let Some(existing_aid) = keep_existing_album {
+            if art_id.is_some() || eff_year.is_some() {
+                sqlx::query(
+                    "UPDATE albums
+                     SET art_id = CASE
+                             WHEN ? IS NOT NULL AND (
+                                 art_id IS NULL
+                                 OR (? != 0 AND EXISTS (SELECT 1 FROM art_assets aa WHERE aa.id = albums.art_id AND aa.source = 'plugin'))
+                             ) THEN ?
+                             ELSE art_id
+                         END,
+                         cached_year = COALESCE(cached_year, ?),
+                         updated_at = datetime('now')
+                     WHERE id = ?",
+                )
+                .bind(art_id)
+                .bind(if prefer_local_art { 1 } else { 0 })
+                .bind(art_id)
+                .bind(eff_year)
+                .bind(existing_aid)
+                .execute(&db.write)
+                .await?;
+            }
+            existing_aid
+        } else {
+            get_or_create_album(
+                db,
+                album_artist_id,
+                eff_album,
+                eff_year,
+                art_id,
+                prefer_local_art,
+            )
+            .await?
+        };
 
         sqlx::query(
             "UPDATE tracks SET
@@ -501,6 +542,7 @@ async fn upsert_media_and_track(
 #[derive(sqlx::FromRow)]
 struct ExistingTrackRow {
     id: i64,
+    album_id: Option<i64>,
     cached_title: String,
     override_title: Option<String>,
     cached_artist: String,

@@ -47,6 +47,12 @@ export interface AlbumDto {
   artist_id: number | null;
   artist_name: string;
   year: number | null;
+  release_date: string | null;
+  release_country: string | null;
+  label: string | null;
+  catalog_number: string | null;
+  release_format: 'CD' | 'LP' | 'Digital' | null;
+  is_variant: boolean;
   art_id: number | null;
   track_count: number;
   total_duration_ms: number;
@@ -253,6 +259,12 @@ export interface MergeConflict {
   target_name: string;
 }
 
+export interface DeleteEntityResp {
+  deleted_tracks: number;
+  deleted_albums: number;
+  deleted_artists: number;
+}
+
 export interface EditEntityResp {
   id: number;
   merged: boolean;
@@ -409,8 +421,18 @@ export const api = {
     req<EntityPluginDataDto[]>(`/api/admin/${entityType}/${id}/plugin-data`),
   editTrack: (id: number, data: Record<string, unknown>) =>
     req<void>(`/api/admin/tracks/${id}`, { method: 'PATCH', body: JSON.stringify(data) }),
+  deleteTrack: (id: number, confirm_name: string) =>
+    req<DeleteEntityResp>(`/api/admin/tracks/${id}`, {
+      method: 'DELETE',
+      body: JSON.stringify({ confirm_name }),
+    }),
   editAlbum: (id: number, data: Record<string, unknown>) =>
     req<EditEntityResp>(`/api/admin/albums/${id}`, { method: 'PATCH', body: JSON.stringify(data) }),
+  deleteAlbum: (id: number, confirm_name: string) =>
+    req<DeleteEntityResp>(`/api/admin/albums/${id}`, {
+      method: 'DELETE',
+      body: JSON.stringify({ confirm_name }),
+    }),
   editAlbumDisc: (albumId: number, discNumber: number, subtitle: string) =>
     req<void>(`/api/admin/albums/${albumId}/discs/${discNumber}`, {
       method: 'PATCH',

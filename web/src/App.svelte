@@ -131,6 +131,15 @@
     artist: string;
     album: string;
     year: string;
+    initialYear: string;
+    release_country: string;
+    initialReleaseCountry: string;
+    label: string;
+    initialLabel: string;
+    catalog_number: string;
+    initialCatalogNumber: string;
+    release_format: string;
+    initialReleaseFormat: string;
     disc_number: string;
     disc_subtitle: string;
     track_number: string;
@@ -150,6 +159,14 @@
     merging: boolean;
   } | null>(null);
   let encodingModal = $state<{ kind: 'track' | 'album'; id: number; encoding: string } | null>(null);
+  let deleteModal = $state<{
+    kind: 'track' | 'album';
+    id: number;
+    name: string;
+    trackCount: number;
+    confirmInput: string;
+    deleting: boolean;
+  } | null>(null);
   let discModal = $state<{
     albumId: number;
     disc: number;
@@ -196,7 +213,8 @@
         artModal ||
         discModal ||
         dupModal ||
-        encodingModal,
+        encodingModal ||
+        deleteModal,
     ),
   );
 
@@ -1402,12 +1420,36 @@
     }
   }
 
+  function extractReleaseYear(al: AlbumDto): string | number | null {
+    if (al.year != null) return al.year;
+    const rd = al.release_date?.trim();
+    if (!rd) return null;
+    const m = rd.match(/\b(\d{4})\b/);
+    return m ? m[1] : rd;
+  }
+
+  function formatAlbumSub(al: AlbumDto): string {
+    return [extractReleaseYear(al), al.release_country, al.label]
+      .filter((v) => v != null && String(v).trim() !== '')
+      .join(' · ');
+  }
+
+  function formatAlbumReleaseLine(al: AlbumDto): string {
+    return [extractReleaseYear(al), al.release_country, al.label, al.catalog_number, al.release_format]
+      .filter((v) => v != null && String(v).trim() !== '')
+      .join(' · ');
+  }
+
   function editModalFieldsSnapshot(m: {
     title: string;
     sort_name: string;
     artist: string;
     album: string;
     year: string;
+    release_country: string;
+    label: string;
+    catalog_number: string;
+    release_format: string;
     disc_number: string;
     disc_subtitle: string;
     track_number: string;
@@ -1418,6 +1460,10 @@
       m.artist,
       m.album,
       m.year,
+      m.release_country,
+      m.label,
+      m.catalog_number,
+      m.release_format,
       m.disc_number,
       m.disc_subtitle,
       m.track_number,
@@ -1458,6 +1504,10 @@
       artist: it.artist_name ?? '',
       album: it.album_title ?? '',
       year: it.year ? String(it.year) : '',
+      release_country: it.release_country ?? '',
+      label: it.label ?? '',
+      catalog_number: it.catalog_number ?? '',
+      release_format: it.release_format ?? '',
       disc_number: it.disc_number ? String(it.disc_number) : '',
       disc_subtitle: it.disc_subtitle ?? '',
       track_number: it.track_number ? String(it.track_number) : '',
@@ -1467,6 +1517,11 @@
       id: it.id,
       ...fields,
       initialSortName: fields.sort_name,
+      initialYear: fields.year,
+      initialReleaseCountry: fields.release_country,
+      initialLabel: fields.label,
+      initialCatalogNumber: fields.catalog_number,
+      initialReleaseFormat: fields.release_format,
       pluginInputs: {},
       pluginResolved: {},
       pluginPermalinks: {},
@@ -1576,13 +1631,24 @@
     }
 
     const sortNameChanged = modal.sort_name.trim() !== modal.initialSortName.trim();
+    const yearTrimmed = modal.year.trim();
+    const clearYear = modal.initialYear.trim() !== '' && yearTrimmed === '';
+    const countryChanged = modal.release_country.trim() !== modal.initialReleaseCountry.trim();
+    const labelChanged = modal.label.trim() !== modal.initialLabel.trim();
+    const catalogChanged = modal.catalog_number.trim() !== modal.initialCatalogNumber.trim();
+    const formatChanged = modal.release_format.trim() !== modal.initialReleaseFormat.trim();
     const payload: Record<string, unknown> =
       modal.kind === 'album'
         ? {
             title: modal.title.trim() || undefined,
             sort_name: sortNameChanged ? modal.sort_name.trim() : undefined,
             artist: modal.artist.trim() || undefined,
-            year: modal.year ? Number(modal.year) : undefined,
+            year: yearTrimmed ? Number(yearTrimmed) : undefined,
+            clear_year: clearYear || undefined,
+            release_country: countryChanged ? modal.release_country.trim() : undefined,
+            label: labelChanged ? modal.label.trim() : undefined,
+            catalog_number: catalogChanged ? modal.catalog_number.trim() : undefined,
+            release_format: formatChanged ? modal.release_format.trim() : undefined,
             plugin_inputs,
           }
         : {
@@ -1641,6 +1707,23 @@
     }
   }
 
+  async function keepAsSeparateVariant() {
+    if (!mergeConfirmModal || mergeConfirmModal.merging || mergeConfirmModal.entityType !== 'album') return;
+    mergeConfirmModal.merging = true;
+    const { sourceId, payload } = mergeConfirmModal;
+    try {
+      const res = await api.editAlbum(sourceId, { ...payload, keep_separate: true });
+      mergeConfirmModal = null;
+      editModal = null;
+      showToast('Saved as separate variant');
+      await loadScreenData(currentScreen);
+      void res;
+    } catch {
+      if (mergeConfirmModal) mergeConfirmModal.merging = false;
+      showToast('Failed to save album variant');
+    }
+  }
+
   async function submitDiscEdit(e: Event) {
     e.preventDefault();
     if (!discModal || discModal.saving) return;
@@ -1653,6 +1736,70 @@
     } catch {
       if (discModal) discModal.saving = false;
       showToast('Failed to save disc name');
+    }
+  }
+
+  function openDeleteModal(kind: 'track' | 'album', item: any) {
+    deleteModal = {
+      kind,
+      id: item.id,
+      name: item.title ?? '',
+      trackCount: kind === 'album' ? (item.track_count ?? 0) : 1,
+      confirmInput: '',
+      deleting: false,
+    };
+  }
+
+  async function submitDelete(e: Event) {
+    e.preventDefault();
+    if (!deleteModal || deleteModal.deleting) return;
+    if (deleteModal.confirmInput.trim() !== deleteModal.name.trim()) return;
+    deleteModal.deleting = true;
+    const { kind, id, confirmInput } = deleteModal;
+    try {
+      const res =
+        kind === 'track'
+          ? await api.deleteTrack(id, confirmInput)
+          : await api.deleteAlbum(id, confirmInput);
+
+      // Remove deleted track(s) from the playback queue
+      const prevPlayingId = queue[queueIndex]?.id ?? null;
+      const nextQueue = queue.filter((t) =>
+        kind === 'track' ? t.id !== id : t.album_id !== id,
+      );
+      if (nextQueue.length !== queue.length) {
+        queue = nextQueue;
+        if (queue.length === 0) {
+          queueIndex = -1;
+          if (audioEl) {
+            audioEl.pause();
+            audioEl.removeAttribute('src');
+          }
+          isPlaying = false;
+        } else if (prevPlayingId !== null) {
+          const idx = queue.findIndex((t) => t.id === prevPlayingId);
+          queueIndex = idx >= 0 ? idx : Math.min(queueIndex, queue.length - 1);
+        }
+      }
+
+      deleteModal = null;
+      const countLabel =
+        res.deleted_tracks === 1 ? '1 track' : `${res.deleted_tracks} tracks`;
+      showToast(`Deleted ${countLabel}`);
+
+      if (
+        (kind === 'album' && currentScreen.kind === 'album' && currentScreen.id === id) ||
+        (res.deleted_albums > 0 && currentScreen.kind === 'album') ||
+        (res.deleted_artists > 0 &&
+          (currentScreen.kind === 'artist' || currentScreen.kind === 'artist_tracks'))
+      ) {
+        await navigate({ kind: 'main' }, { replace: true });
+      } else {
+        await loadScreenData(currentScreen);
+      }
+    } catch {
+      if (deleteModal) deleteModal.deleting = false;
+      showToast(`Failed to delete ${kind}`);
     }
   }
 
@@ -2141,10 +2288,27 @@
               <div class="tile" onclick={() => { searchQuery = ''; searchResults = null; navigate({ kind: 'album', id: al.id }); }}>
                 <div class="art square">
                   {#if al.art_id}<img src={artUrl(al.art_id)} alt={al.title} loading="lazy" />{:else}<div class="art-ph"><Icon name="music" size={24} /></div>{/if}
+                  <span class="tile-count-badge tabular" title={`${al.track_count} ${al.track_count === 1 ? 'track' : 'tracks'}`}>{al.track_count}</span>
                 </div>
                 <div class="tile-title">{al.title}</div>
-                <div class="tile-sub">{al.artist_name}</div>
-                {#if al.year}<div class="tile-sub tabular">{al.year}</div>{/if}
+                <div class="tile-sub">
+                  {#if al.artist_id != null}
+                    <a
+                      class="artist-link"
+                      href={`/artists/${al.artist_id}`}
+                      onclick={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        searchQuery = '';
+                        searchResults = null;
+                        navigate({ kind: 'artist', id: al.artist_id! });
+                      }}
+                    >{al.artist_name}</a>
+                  {:else}
+                    {al.artist_name}
+                  {/if}
+                </div>
+                {#if formatAlbumSub(al)}<div class="tile-sub tabular">{formatAlbumSub(al)}</div>{/if}
               </div>
             {/each}
           </div>
@@ -2189,13 +2353,28 @@
                 <div class="tile" onclick={() => navigate({ kind: 'album', id: al.id })}>
                   <div class="art square">
                     {#if al.art_id}<img src={artUrl(al.art_id)} alt={al.title} loading="lazy" />{:else}<div class="art-ph"><Icon name="music" size={24} /></div>{/if}
+                    <span class="tile-count-badge tabular" title={`${al.track_count} ${al.track_count === 1 ? 'track' : 'tracks'}`}>{al.track_count}</span>
                     {#if hasContextMenuItems('album')}
                       <button class="tile-menu-btn" onclick={(e) => openMenu(e, 'album', al)}><Icon name="more" size={16} /></button>
                     {/if}
                   </div>
                   <div class="tile-title">{al.title}</div>
-                  <div class="tile-sub">{al.artist_name}</div>
-                  <div class="tile-sub tabular">{al.year ?? ''}</div>
+                  <div class="tile-sub">
+                    {#if al.artist_id != null}
+                      <a
+                        class="artist-link"
+                        href={`/artists/${al.artist_id}`}
+                        onclick={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          navigate({ kind: 'artist', id: al.artist_id! });
+                        }}
+                      >{al.artist_name}</a>
+                    {:else}
+                      {al.artist_name}
+                    {/if}
+                  </div>
+                  <div class="tile-sub tabular">{formatAlbumSub(al)}</div>
                 </div>
               {/each}
             </div>
@@ -2207,8 +2386,22 @@
                 </div>
                 <div class="row-meta">
                   <div class="row-title">{al.title}</div>
-                  <div class="row-sub">{al.artist_name}</div>
-                  <div class="row-sub tabular">{al.year ?? ''}</div>
+                  <div class="row-sub">
+                    {#if al.artist_id != null}
+                      <a
+                        class="artist-link"
+                        href={`/artists/${al.artist_id}`}
+                        onclick={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          navigate({ kind: 'artist', id: al.artist_id! });
+                        }}
+                      >{al.artist_name}</a>
+                    {:else}
+                      {al.artist_name}
+                    {/if}
+                  </div>
+                  <div class="row-sub tabular">{formatAlbumSub(al)}</div>
                 </div>
                 {#if hasContextMenuItems('album')}
                   <button class="circle-btn sm" onclick={(e) => openMenu(e, 'album', al)}><Icon name="more" size={16} /></button>
@@ -2406,9 +2599,24 @@
                 <div class="tile" onclick={() => navigate({ kind: 'album', id: al.id })}>
                   <div class="art square">
                     {#if al.art_id}<img src={artUrl(al.art_id)} alt="" />{:else}<div class="art-ph"><Icon name="music" size={24} /></div>{/if}
+                    <span class="tile-count-badge tabular" title={`${al.track_count} ${al.track_count === 1 ? 'track' : 'tracks'}`}>{al.track_count}</span>
                   </div>
                   <div class="tile-title">{al.title}</div>
-                  <div class="tile-sub">{al.artist_name}</div>
+                  <div class="tile-sub">
+                    {#if al.artist_id != null}
+                      <a
+                        class="artist-link"
+                        href={`/artists/${al.artist_id}`}
+                        onclick={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          navigate({ kind: 'artist', id: al.artist_id! });
+                        }}
+                      >{al.artist_name}</a>
+                    {:else}
+                      {al.artist_name}
+                    {/if}
+                  </div>
                 </div>
               {/each}
             </div>
@@ -2440,6 +2648,9 @@
                 {albumDetail.album.artist_name}
               {/if} · {albumDetail.album.track_count} tracks · {formatDuration(albumDetail.album.total_duration_ms)}
             </p>
+            {#if formatAlbumReleaseLine(albumDetail.album)}
+              <p class="detail-sub detail-release tabular">{formatAlbumReleaseLine(albumDetail.album)}</p>
+            {/if}
             <div class="bulk-buttons">
               <button class="circle-btn primary" aria-label="Play album" title="Play" onclick={() => bulkPlay(false)}>
                 <Icon name="play" size={18} />
@@ -2566,9 +2777,10 @@
               <div class="tile" onclick={() => navigate({ kind: 'album', id: al.id })}>
                 <div class="art square">
                   {#if al.art_id}<img src={artUrl(al.art_id)} alt={al.title} loading="lazy" />{:else}<div class="art-ph"><Icon name="music" size={24} /></div>{/if}
+                  <span class="tile-count-badge tabular" title={`${al.track_count} ${al.track_count === 1 ? 'track' : 'tracks'}`}>{al.track_count}</span>
                 </div>
                 <div class="tile-title">{al.title}</div>
-                <div class="tile-sub tabular">{al.year ?? ''}</div>
+                <div class="tile-sub tabular">{formatAlbumSub(al)}</div>
               </div>
             {/each}
           </div>
@@ -2690,9 +2902,10 @@
             <div class="tile" onclick={() => navigate({ kind: 'album', id: al.id })}>
               <div class="art square">
                 {#if al.art_id}<img src={artUrl(al.art_id)} alt={al.title} loading="lazy" />{:else}<div class="art-ph"><Icon name="music" size={24} /></div>{/if}
+                <span class="tile-count-badge tabular" title={`${al.track_count} ${al.track_count === 1 ? 'track' : 'tracks'}`}>{al.track_count}</span>
               </div>
               <div class="tile-title">{al.title}</div>
-              <div class="tile-sub tabular">{al.year ?? ''}</div>
+              <div class="tile-sub tabular">{formatAlbumSub(al)}</div>
             </div>
           {/each}
         </div>
@@ -3103,6 +3316,19 @@
             <span>Write tags to file</span>
           </button>
         {/if}
+        {#if contextMenu.kind === 'track' || contextMenu.kind === 'album'}
+          <hr />
+          <button
+            class="danger"
+            onclick={() => {
+              openDeleteModal(contextMenu!.kind as 'track' | 'album', contextMenu!.item);
+              contextMenu = null;
+            }}
+          >
+            <Icon name="trash" size={15} />
+            <span>Delete</span>
+          </button>
+        {/if}
       {/if}
     </div>
   {/if}
@@ -3219,7 +3445,18 @@
         {/if}
         {#if editModal.kind === 'album'}
           <input placeholder="Album artist" bind:value={editModal.artist} />
-          <input placeholder="Year" bind:value={editModal.year} />
+          <div class="modal-row">
+            <input placeholder="Year" bind:value={editModal.year} />
+            <select bind:value={editModal.release_format} aria-label="Release format">
+              <option value="">Format (unspecified)</option>
+              <option value="CD">CD</option>
+              <option value="LP">LP</option>
+              <option value="Digital">Digital</option>
+            </select>
+          </div>
+          <input placeholder="Country (e.g. Germany, US, Japan)" bind:value={editModal.release_country} />
+          <input placeholder="Label (e.g. Harvest, Mercury)" bind:value={editModal.label} />
+          <input placeholder="Catalog # (e.g. CDP 7 46025 2)" bind:value={editModal.catalog_number} />
         {:else if editModal.kind === 'track'}
           <input placeholder="Artist" bind:value={editModal.artist} />
           <input placeholder="Album" bind:value={editModal.album} />
@@ -3283,6 +3520,63 @@
     </div>
   {/if}
 
+  <!-- Delete Confirmation Modal -->
+  {#if deleteModal}
+    {@const nameMatches = deleteModal.confirmInput.trim() === deleteModal.name.trim()}
+    <div
+      class="modal-backdrop"
+      onpointerdown={onBackdropPointerDown}
+      onclick={(e) =>
+        handleBackdropClick(
+          e,
+          () => (deleteModal = null),
+          Boolean(deleteModal?.confirmInput.trim() || deleteModal?.deleting),
+        )}
+    >
+      <form class="modal" role="dialog" aria-modal="true" onclick={(e) => e.stopPropagation()} onsubmit={submitDelete}>
+        <div class="modal-header">
+          <h3>Delete {deleteModal.kind}</h3>
+          <button
+            type="button"
+            class="circle-btn sm"
+            aria-label="Close"
+            disabled={deleteModal.deleting}
+            onclick={() => (deleteModal = null)}
+          >
+            <Icon name="close" size={15} />
+          </button>
+        </div>
+        <p class="modal-desc">
+          This will permanently delete <strong>{deleteModal.trackCount} {deleteModal.trackCount === 1 ? 'track' : 'tracks'}</strong> from disk.
+          Enter <strong>{deleteModal.name}</strong> to confirm:
+        </p>
+        <input
+          placeholder={deleteModal.name}
+          autocomplete="off"
+          disabled={deleteModal.deleting}
+          bind:value={deleteModal.confirmInput}
+        />
+        <div class="modal-actions">
+          <button
+            type="button"
+            class="pill-btn"
+            disabled={deleteModal.deleting}
+            onclick={() => (deleteModal = null)}
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            class="pill-btn danger"
+            disabled={!nameMatches || deleteModal.deleting}
+          >
+            {deleteModal.deleting ? 'Deleting…' : 'Confirm'}
+          </button>
+        </div>
+      </form>
+    </div>
+  {/if}
+
   <!-- Merge Confirmation Modal -->
   {#if mergeConfirmModal}
     <div
@@ -3315,6 +3609,16 @@
           >
             Cancel
           </button>
+          {#if mergeConfirmModal.entityType === 'album'}
+            <button
+              type="button"
+              class="pill-btn"
+              disabled={mergeConfirmModal.merging}
+              onclick={keepAsSeparateVariant}
+            >
+              Keep as separate variants
+            </button>
+          {/if}
           <button
             type="button"
             class="pill-btn primary"
@@ -3916,6 +4220,24 @@
     justify-content: center;
     color: var(--text-secondary);
   }
+  .tile-count-badge {
+    position: absolute;
+    top: 8px;
+    left: 8px;
+    width: 30px;
+    height: 30px;
+    border-radius: 9999px;
+    background: rgba(24, 21, 18, 0.58);
+    color: #fff;
+    font-size: 0.78rem;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }
   .tile-menu-btn {
     position: absolute;
     top: 8px;
@@ -4116,6 +4438,15 @@
     color: var(--accent-fg);
     border-color: transparent;
   }
+  .pill-btn.danger {
+    background: var(--danger);
+    color: #fff;
+    border-color: transparent;
+  }
+  .pill-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
   .pill-btn.full {
     width: 100%;
     box-sizing: border-box;
@@ -4265,6 +4596,9 @@
   }
   .popover button:hover, .popover button.active {
     background: var(--bg-hover);
+  }
+  .popover button.danger {
+    color: var(--danger);
   }
   .popover hr {
     border: none;
