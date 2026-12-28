@@ -2,6 +2,8 @@
   import { onMount } from 'svelte';
   import { fade, fly } from 'svelte/transition';
   import Icon from './lib/Icon.svelte';
+  import MiniPlayer from './lib/MiniPlayer.svelte';
+  import ProgressiveArt from './lib/ProgressiveArt.svelte';
   import TrackRow from './lib/TrackRow.svelte';
   import {
     ApiError,
@@ -17,6 +19,7 @@
     type ArtistDetailDto,
     type ArtistDto,
     type DuplicateGroupDto,
+    type DuplicateMemberDto,
     type FileDirectoryDto,
     type FilesListingDto,
     type MediaRenderer,
@@ -71,7 +74,9 @@
   let albumDetail = $state<AlbumDetailDto | null>(null);
   let artistDetail = $state<ArtistDetailDto | null>(null);
   let artistAllTracks = $state<TrackDto[]>([]);
+  let artistAllTracksId = $state<number | null>(null);
   let playlistDetail = $state<PlaylistDetailDto | null>(null);
+  let screenLoadSeq = 0;
   let duplicates = $state<DuplicateGroupDto[]>([]);
   let selectedTrackIds = $state<Set<number>>(new Set());
   let selectedDirKeys = $state<Set<string>>(new Set());
@@ -132,7 +137,10 @@
     pluginInputs: Record<string, Record<string, string>>;
     pluginResolved: Record<string, Record<string, string>>;
     pluginPermalinks: Record<string, string | null>;
+    initialFieldsSnapshot: string;
+    initialPluginSnapshot: string;
   } | null>(null);
+  let backdropDownTarget: EventTarget | null = null;
   let mergeConfirmModal = $state<{
     entityType: 'album' | 'artist';
     targetId: number;
@@ -142,6 +150,20 @@
     merging: boolean;
   } | null>(null);
   let encodingModal = $state<{ kind: 'track' | 'album'; id: number; encoding: string } | null>(null);
+  let discModal = $state<{
+    albumId: number;
+    disc: number;
+    subtitle: string;
+    initialSubtitle: string;
+    saving: boolean;
+  } | null>(null);
+  let dupModal = $state<{
+    trackId: number;
+    trackTitle: string;
+    groups: DuplicateGroupDto[];
+    loading: boolean;
+    busyKey: string | null;
+  } | null>(null);
   let artModal = $state<{
     kind: 'track' | 'album' | 'artist' | 'playlist';
     id: number;
@@ -163,6 +185,43 @@
 
   const currentTrack = $derived(queue[queueIndex] ?? null);
   const needsAuth = $derived(Boolean(uiConfig?.auth_required && !uiConfig?.is_authenticated));
+  const hasOpenModal = $derived(
+    Boolean(
+      showQueueDrawer ||
+        showLoginModal ||
+        shareModal ||
+        showPlaylistModal ||
+        editModal ||
+        mergeConfirmModal ||
+        artModal ||
+        discModal ||
+        dupModal ||
+        encodingModal,
+    ),
+  );
+
+  $effect(() => {
+    if (!hasOpenModal) return;
+    const scrollY = window.scrollY;
+    const prevOverflow = document.body.style.overflow;
+    const prevPosition = document.body.style.position;
+    const prevTop = document.body.style.top;
+    const prevWidth = document.body.style.width;
+    const prevHtmlOverflow = document.documentElement.style.overflow;
+    document.documentElement.style.overflow = 'hidden';
+    document.body.style.overflow = 'hidden';
+    document.body.style.position = 'fixed';
+    document.body.style.top = `-${scrollY}px`;
+    document.body.style.width = '100%';
+    return () => {
+      document.documentElement.style.overflow = prevHtmlOverflow;
+      document.body.style.overflow = prevOverflow;
+      document.body.style.position = prevPosition;
+      document.body.style.top = prevTop;
+      document.body.style.width = prevWidth;
+      window.scrollTo({ top: scrollY, behavior: 'instant' as ScrollBehavior });
+    };
+  });
 
   function showToast(msg: string) {
     toastMsg = msg;
@@ -269,14 +328,22 @@
 
   function updateDocumentTitle(screen: Screen, tab: string) {
     const brand = uiConfig?.friendly_name ?? 'UPnPlay';
-    if (screen.kind === 'album' && albumDetail) {
+    if (screen.kind === 'album' && albumDetail && albumDetail.album.id === screen.id) {
       document.title = `${albumDetail.album.title} — ${brand}`;
-    } else if (screen.kind === 'artist' && artistDetail) {
+    } else if (screen.kind === 'artist' && artistDetail && artistDetail.artist.id === screen.id) {
       document.title = `${artistDetail.artist.name} — ${brand}`;
     } else if (screen.kind === 'artist_tracks') {
-      const name = screen.name || artistDetail?.artist.name || artistAllTracks[0]?.artist_name || 'Artist';
+      const name =
+        screen.name ||
+        (artistDetail?.artist.id === screen.id ? artistDetail.artist.name : '') ||
+        (artistAllTracksId === screen.id ? artistAllTracks[0]?.artist_name : '') ||
+        'Artist';
       document.title = `${name} — ${brand}`;
-    } else if ((screen.kind === 'playlist' || screen.kind === 'shared_playlist') && playlistDetail) {
+    } else if (
+      ((screen.kind === 'playlist' && playlistDetail?.playlist.id === screen.id) ||
+        (screen.kind === 'shared_playlist' && playlistDetail?.playlist.share_token === screen.token)) &&
+      playlistDetail
+    ) {
       document.title = `${playlistDetail.playlist.title} — ${brand}`;
     } else if (screen.kind === 'duplicates') {
       document.title = `Duplicates — ${brand}`;
@@ -301,23 +368,88 @@
     window.history.replaceState(state, '', window.location.pathname + window.location.search);
   }
 
-  async function loadScreenData(screen: Screen) {
-    if (screen.kind === 'main') {
-      await loadTabData();
-    } else if (screen.kind === 'album') {
-      albumDetail = await api.album(screen.id);
-    } else if (screen.kind === 'artist') {
-      artistDetail = await api.artist(screen.id);
-    } else if (screen.kind === 'artist_tracks') {
-      artistAllTracks = await api.artistTracks(screen.id, 'streams', 'desc');
-    } else if (screen.kind === 'playlist') {
-      playlistDetail = await api.playlist(screen.id);
-    } else if (screen.kind === 'shared_playlist') {
-      playlistDetail = await api.sharedPlaylist(screen.token);
-    } else if (screen.kind === 'duplicates') {
-      duplicates = await api.duplicates();
+  async function loadScreenData(screen: Screen, opts: { preserveExisting?: boolean } = {}) {
+    const seq = ++screenLoadSeq;
+    if (!opts.preserveExisting) {
+      if (screen.kind === 'album' && albumDetail?.album.id !== screen.id) albumDetail = null;
+      else if (screen.kind === 'artist' && artistDetail?.artist.id !== screen.id) artistDetail = null;
+      else if (screen.kind === 'artist_tracks' && artistAllTracksId !== screen.id) {
+        artistAllTracks = [];
+        artistAllTracksId = null;
+      } else if (screen.kind === 'playlist' && playlistDetail?.playlist.id !== screen.id) {
+        playlistDetail = null;
+      } else if (
+        screen.kind === 'shared_playlist' &&
+        playlistDetail?.playlist.share_token !== screen.token
+      ) {
+        playlistDetail = null;
+      }
     }
-    updateDocumentTitle(screen, activeTab);
+
+    try {
+      if (screen.kind === 'main') {
+        await loadTabData();
+      } else if (screen.kind === 'album') {
+        const data = await api.album(screen.id);
+        if (seq !== screenLoadSeq) return;
+        albumDetail = data;
+      } else if (screen.kind === 'artist') {
+        const data = await api.artist(screen.id);
+        if (seq !== screenLoadSeq) return;
+        artistDetail = data;
+      } else if (screen.kind === 'artist_tracks') {
+        const data = await api.artistTracks(screen.id, 'streams', 'desc');
+        if (seq !== screenLoadSeq) return;
+        artistAllTracks = data;
+        artistAllTracksId = screen.id;
+      } else if (screen.kind === 'playlist') {
+        const data = await api.playlist(screen.id);
+        if (seq !== screenLoadSeq) return;
+        playlistDetail = data;
+      } else if (screen.kind === 'shared_playlist') {
+        const data = await api.sharedPlaylist(screen.token);
+        if (seq !== screenLoadSeq) return;
+        playlistDetail = data;
+      } else if (screen.kind === 'duplicates') {
+        const data = await api.duplicates();
+        if (seq !== screenLoadSeq) return;
+        duplicates = data;
+      }
+    } catch (err) {
+      if (seq !== screenLoadSeq) return;
+      if (err instanceof ApiError && err.status === 404 && screen.kind !== 'main') {
+        if (screen.kind === 'album') albumDetail = null;
+        else if (screen.kind === 'artist') artistDetail = null;
+        else if (screen.kind === 'artist_tracks') {
+          artistAllTracks = [];
+          artistAllTracksId = null;
+        } else if (screen.kind === 'playlist' || screen.kind === 'shared_playlist') {
+          playlistDetail = null;
+        }
+        const label =
+          screen.kind === 'album'
+            ? 'Album'
+            : screen.kind === 'artist' || screen.kind === 'artist_tracks'
+              ? 'Artist'
+              : 'Playlist';
+        showToast(`${label} not found — it may have been updated or merged`);
+        const fallbackTab =
+          screen.kind === 'album'
+            ? 'albums'
+            : screen.kind === 'artist' || screen.kind === 'artist_tracks'
+              ? 'artists'
+              : 'playlists';
+        const allowedTabs = uiConfig?.tabs ?? [];
+        const nextTab = allowedTabs.includes(fallbackTab) ? fallbackTab : allowedTabs[0] || 'albums';
+        await navigate({ kind: 'main' }, { replace: true, tab: nextTab });
+        return;
+      }
+      throw err;
+    }
+
+    if (seq === screenLoadSeq) {
+      updateDocumentTitle(screen, activeTab);
+    }
   }
 
   async function navigate(
@@ -569,6 +701,117 @@
     });
   }
 
+  async function togglePreviewDuplicate(m: DuplicateMemberDto) {
+    if (currentTrack?.id === m.track_id) {
+      await togglePlayPause();
+      return;
+    }
+    const previewTrack: TrackDto = {
+      id: m.track_id,
+      title: m.title,
+      artist_id: m.artist_id,
+      artist_name: m.artist,
+      album_id: m.album_id,
+      album_title: m.album,
+      album_artist: null,
+      year: null,
+      disc_number: null,
+      disc_subtitle: null,
+      track_number: null,
+      duration_ms: m.duration_ms,
+      codec: m.codec,
+      sample_rate: m.sample_rate,
+      bit_depth: m.bit_depth,
+      bitrate_kbps: m.bitrate_kbps,
+      art_id: m.art_id,
+      stream_count: 0,
+      is_placeholder: m.is_placeholder,
+      dangling: false,
+      is_favorite: false,
+      has_duplicates: true,
+      has_cleared_duplicates: false,
+    };
+    await startQueue([previewTrack], 0, false);
+  }
+
+  async function openTrackDuplicatesModal(track: TrackDto) {
+    dupModal = {
+      trackId: track.id,
+      trackTitle: track.title,
+      groups: [],
+      loading: true,
+      busyKey: null,
+    };
+    try {
+      const groups = await api.trackDuplicates(track.id);
+      if (dupModal && dupModal.trackId === track.id) {
+        dupModal.groups = groups;
+        dupModal.loading = false;
+      }
+    } catch {
+      if (dupModal && dupModal.trackId === track.id) {
+        dupModal.loading = false;
+      }
+      showToast('Failed to load duplicate details');
+    }
+  }
+
+  async function refreshDupModal() {
+    if (!dupModal) return;
+    const tid = dupModal.trackId;
+    try {
+      const [groups] = await Promise.all([
+        api.trackDuplicates(tid),
+        loadScreenData(currentScreen, { preserveExisting: true }),
+      ]);
+      if (dupModal && dupModal.trackId === tid) {
+        dupModal.groups = groups;
+        dupModal.busyKey = null;
+      }
+    } catch {
+      if (dupModal && dupModal.trackId === tid) dupModal.busyKey = null;
+    }
+  }
+
+  async function dupModalKeep(groupId: number, trackId: number) {
+    if (!dupModal || dupModal.busyKey) return;
+    dupModal.busyKey = `keep-${groupId}-${trackId}`;
+    try {
+      await api.pruneDuplicate(groupId, trackId);
+      showToast('Kept selected copy; others linked to it');
+      await refreshDupModal();
+    } catch {
+      if (dupModal) dupModal.busyKey = null;
+      showToast('Failed to keep selected copy');
+    }
+  }
+
+  async function dupModalRestore(groupId: number, trackId: number) {
+    if (!dupModal || dupModal.busyKey) return;
+    dupModal.busyKey = `restore-${groupId}-${trackId}`;
+    try {
+      await api.restoreDuplicateMember(groupId, trackId);
+      showToast('Restored file from Trash');
+      await refreshDupModal();
+    } catch {
+      if (dupModal) dupModal.busyKey = null;
+      showToast('Failed to restore file from Trash');
+    }
+  }
+
+  async function dupModalDuplicate(groupId: number, trackId: number) {
+    if (!dupModal || dupModal.busyKey) return;
+    dupModal.busyKey = `dup-${groupId}-${trackId}`;
+    try {
+      await api.duplicateCanonicalMember(groupId, trackId);
+      showToast('Copied canonical file to this location');
+      await refreshDupModal();
+    } catch {
+      if (dupModal) dupModal.busyKey = null;
+      showToast('Failed to duplicate canonical file');
+    }
+  }
+
   async function togglePlayPause() {
     if (!currentTrack) return;
     if (activeRendererId) {
@@ -659,7 +902,7 @@
   function onPlayerBarPointerDown(e: PointerEvent) {
     if (e.button !== 0 || effectiveDuration <= 0) return;
     const el = e.target as HTMLElement | null;
-    if (el?.closest('button, input, .player-vol-wrap, .popover, .menu-anchor')) return;
+    if (el?.closest('button, a, input, .player-vol-wrap, .popover, .menu-anchor')) return;
     isSeeking = true;
     seekPreviewTime = seekTimeFromPointer(e.clientX);
     playerBarEl?.setPointerCapture(e.pointerId);
@@ -840,6 +1083,35 @@
     await startQueue(list, 0, shuffle);
   }
 
+  async function resolveAlbumTracks(albumId: number): Promise<TrackDto[]> {
+    if (currentScreen.kind === 'album' && albumDetail?.album.id === albumId) {
+      const sel = selectedFrom(albumDetail.tracks);
+      return sel.length ? sel : albumDetail.tracks;
+    }
+    const detail = await api.album(albumId);
+    return detail.tracks;
+  }
+
+  function insertPlayNext(list: TrackDto[]) {
+    if (!list.length) {
+      showToast('No tracks to add');
+      return;
+    }
+    if (!queue.length) {
+      queue = [...list];
+      queueIndex = 0;
+    } else {
+      const next = [...queue];
+      next.splice(queueIndex + 1, 0, ...list);
+      queue = next;
+    }
+    showToast(
+      list.length === 1
+        ? 'Playing next'
+        : `Playing ${list.length} tracks next`,
+    );
+  }
+
   async function bulkAddQueue() {
     const list = await resolveVisibleTracks();
     if (!list.length) {
@@ -871,7 +1143,7 @@
   }
 
   function hasContextMenuItems(kind: 'track' | 'album' | 'artist' | 'playlist'): boolean {
-    if (kind === 'track') return true;
+    if (kind === 'track' || kind === 'album') return true;
     if (kind === 'playlist') return Boolean(uiConfig?.features.playlists);
     return Boolean(uiConfig?.is_admin);
   }
@@ -942,7 +1214,10 @@
           statusBanner = null;
           showToast(msg.message);
         } else if (msg.type === 'library_updated') {
-          loadTabData();
+          loadTabData().catch(() => {});
+          if (currentScreen.kind !== 'main') {
+            loadScreenData(currentScreen, { preserveExisting: true }).catch(() => {});
+          }
         }
       } catch {}
     };
@@ -970,6 +1245,7 @@
     albumDetail = null;
     artistDetail = null;
     artistAllTracks = [];
+    artistAllTracksId = null;
     playlistDetail = null;
     duplicates = [];
     renderers = [];
@@ -1126,22 +1402,76 @@
     }
   }
 
+  function editModalFieldsSnapshot(m: {
+    title: string;
+    sort_name: string;
+    artist: string;
+    album: string;
+    year: string;
+    disc_number: string;
+    disc_subtitle: string;
+    track_number: string;
+  }): string {
+    return JSON.stringify([
+      m.title,
+      m.sort_name,
+      m.artist,
+      m.album,
+      m.year,
+      m.disc_number,
+      m.disc_subtitle,
+      m.track_number,
+    ]);
+  }
+
+  function isEditModalDirty(): boolean {
+    if (!editModal) return false;
+    if (editModalFieldsSnapshot(editModal) !== editModal.initialFieldsSnapshot) return true;
+    return JSON.stringify(editModal.pluginInputs) !== editModal.initialPluginSnapshot;
+  }
+
+  function isArtModalDirty(): boolean {
+    if (!artModal) return false;
+    return (
+      artModal.pendingSource !== null ||
+      artModal.urlInput.trim() !== '' ||
+      artModal.selectedCandidate !== ''
+    );
+  }
+
+  function onBackdropPointerDown(e: PointerEvent) {
+    backdropDownTarget = e.target;
+  }
+
+  function handleBackdropClick(e: MouseEvent, onClose: () => void, isDirty = false) {
+    const startedOnBackdrop = backdropDownTarget === e.currentTarget;
+    backdropDownTarget = null;
+    if (!startedOnBackdrop || e.target !== e.currentTarget) return;
+    if (isDirty) return;
+    onClose();
+  }
+
   async function openEditModal(kind: 'track' | 'album' | 'artist', it: any) {
-    editModal = {
-      kind,
-      id: it.id,
+    const fields = {
       title: it.title ?? it.name ?? '',
       sort_name: it.sort_name ?? '',
-      initialSortName: it.sort_name ?? '',
       artist: it.artist_name ?? '',
       album: it.album_title ?? '',
       year: it.year ? String(it.year) : '',
       disc_number: it.disc_number ? String(it.disc_number) : '',
       disc_subtitle: it.disc_subtitle ?? '',
       track_number: it.track_number ? String(it.track_number) : '',
+    };
+    editModal = {
+      kind,
+      id: it.id,
+      ...fields,
+      initialSortName: fields.sort_name,
       pluginInputs: {},
       pluginResolved: {},
       pluginPermalinks: {},
+      initialFieldsSnapshot: editModalFieldsSnapshot(fields),
+      initialPluginSnapshot: '{}',
     };
 
     if (!uiConfig?.features.plugins) return;
@@ -1181,6 +1511,7 @@
       editModal.pluginInputs = nextInputs;
       editModal.pluginResolved = nextResolved;
       editModal.pluginPermalinks = nextPermalinks;
+      editModal.initialPluginSnapshot = JSON.stringify(nextInputs);
     } catch {
       // Ignore if plugins endpoint unavailable
     }
@@ -1216,7 +1547,7 @@
         return;
       }
     } else {
-      showToast('Saved metadata override to SQLite');
+      showToast('Metadata saved');
     }
     await loadScreenData(currentScreen);
   }
@@ -1239,7 +1570,7 @@
         plugin_inputs,
       });
       editModal = null;
-      showToast('Saved metadata override to SQLite');
+      showToast('Metadata saved');
       await loadScreenData(currentScreen);
       return;
     }
@@ -1307,6 +1638,21 @@
     } catch {
       if (mergeConfirmModal) mergeConfirmModal.merging = false;
       showToast(`Failed to merge ${entityType}`);
+    }
+  }
+
+  async function submitDiscEdit(e: Event) {
+    e.preventDefault();
+    if (!discModal || discModal.saving) return;
+    discModal.saving = true;
+    try {
+      await api.editAlbumDisc(discModal.albumId, discModal.disc, discModal.subtitle.trim());
+      discModal = null;
+      showToast('Disc name saved');
+      await loadScreenData(currentScreen, { preserveExisting: true });
+    } catch {
+      if (discModal) discModal.saving = false;
+      showToast('Failed to save disc name');
     }
   }
 
@@ -1482,7 +1828,7 @@
       }
       closeArtModal();
       showToast('Art saved');
-      await Promise.all([loadScreenData(currentScreen), loadTabData()]);
+      await Promise.all([loadScreenData(currentScreen, { preserveExisting: true }), loadTabData()]);
     } catch {
       if (artModal) {
         artModal.error = 'Failed to save art. Check that the selected image or URL is valid.';
@@ -1612,6 +1958,7 @@
   </div>
 {:else if uiConfig}
 <div class="shell">
+  <div class="sticky-chrome">
   <!-- Top Header -->
   <header class="topbar">
     <div class="topbar-left">
@@ -1778,46 +2125,9 @@
           </button>
         {/if}
       </div>
-
-      <div class="sort-controls">
-        <select bind:value={sortField} onchange={loadTabData}>
-          {#if activeTab === 'albums'}
-            <option value="title">Title</option>
-            <option value="artist">Artist</option>
-            <option value="year">Year</option>
-          {:else if activeTab === 'artists'}
-            <option value="name">Name</option>
-            <option value="albums">Albums</option>
-            <option value="tracks">Tracks</option>
-          {:else if activeTab === 'tracks' || activeTab === 'files'}
-            <option value="title">Title</option>
-            {#if activeTab === 'files'}
-              <option value="filename">Filename</option>
-            {/if}
-            <option value="artist">Artist</option>
-            <option value="album">Album</option>
-            <option value="year">Year</option>
-            <option value="duration">Length</option>
-          {:else}
-            <option value="title">Title</option>
-            <option value="tracks">Tracks</option>
-            <option value="duration">Duration</option>
-          {/if}
-          {#if uiConfig.features.stream_counts}
-            <option value="streams">Streams</option>
-          {/if}
-        </select>
-        <button
-          class="circle-btn sm"
-          aria-label="Toggle sort direction"
-          title="Toggle sort direction"
-          onclick={() => { sortDir = sortDir === 'asc' ? 'desc' : 'asc'; loadTabData(); }}
-        >
-          <Icon name={sortDir === 'asc' ? 'sort-asc' : 'sort-desc'} size={15} />
-        </button>
-      </div>
     </div>
   {/if}
+  </div>
 
   <!-- Main Content Area -->
   <main class="content">
@@ -1827,7 +2137,7 @@
         {#if searchResults.albums.length}
           <h3>Albums</h3>
           <div class="tile-grid">
-            {#each searchResults.albums as al}
+            {#each searchResults.albums as al (al.id)}
               <div class="tile" onclick={() => { searchQuery = ''; searchResults = null; navigate({ kind: 'album', id: al.id }); }}>
                 <div class="art square">
                   {#if al.art_id}<img src={artUrl(al.art_id)} alt={al.title} loading="lazy" />{:else}<div class="art-ph"><Icon name="music" size={24} /></div>{/if}
@@ -1875,7 +2185,7 @@
         {#if activeTab === 'albums'}
           {#if viewMode === 'tiles'}
             <div class="tile-grid">
-              {#each albums as al}
+              {#each albums as al (al.id)}
                 <div class="tile" onclick={() => navigate({ kind: 'album', id: al.id })}>
                   <div class="art square">
                     {#if al.art_id}<img src={artUrl(al.art_id)} alt={al.title} loading="lazy" />{:else}<div class="art-ph"><Icon name="music" size={24} /></div>{/if}
@@ -1890,10 +2200,10 @@
               {/each}
             </div>
           {:else}
-            {#each albums as al}
+            {#each albums as al (al.id)}
               <div class="row" onclick={() => navigate({ kind: 'album', id: al.id })}>
                 <div class="art thumb">
-                  {#if al.art_id}<img src={artUrl(al.art_id)} alt="" loading="lazy" />{:else}<div class="art-ph"><Icon name="music" size={24} /></div>{/if}
+                  {#if al.art_id}<img src={artUrl(al.art_id, 'tiny')} alt="" loading="lazy" />{:else}<div class="art-ph"><Icon name="music" size={24} /></div>{/if}
                 </div>
                 <div class="row-meta">
                   <div class="row-title">{al.title}</div>
@@ -1910,7 +2220,7 @@
         {:else if activeTab === 'artists'}
           {#if viewMode === 'tiles'}
             <div class="tile-grid">
-              {#each artists as ar}
+              {#each artists as ar (ar.id)}
                 <div class="tile centered" onclick={() => navigate({ kind: 'artist', id: ar.id })}>
                   <div class="art circle">
                     {#if ar.art_id}<img src={artUrl(ar.art_id)} alt={ar.name} loading="lazy" />{:else}<div class="art-ph"><Icon name="artist" size={24} /></div>{/if}
@@ -1925,10 +2235,10 @@
               {/each}
             </div>
           {:else}
-            {#each artists as ar}
+            {#each artists as ar (ar.id)}
               <div class="row" onclick={() => navigate({ kind: 'artist', id: ar.id })}>
                 <div class="art thumb circle">
-                  {#if ar.art_id}<img src={artUrl(ar.art_id)} alt="" loading="lazy" />{:else}<div class="art-ph"><Icon name="artist" size={24} /></div>{/if}
+                  {#if ar.art_id}<img src={artUrl(ar.art_id, 'tiny')} alt="" loading="lazy" />{:else}<div class="art-ph"><Icon name="artist" size={24} /></div>{/if}
                 </div>
                 <div class="row-meta">
                   <div class="row-title">{ar.name}</div>
@@ -2045,7 +2355,7 @@
 
         {:else if activeTab === 'playlists'}
           <div class="tile-grid">
-            {#each playlists as pl}
+            {#each playlists as pl (pl.id)}
               <div class="tile" onclick={() => navigate({ kind: 'playlist', id: pl.id })}>
                 <div class="art square">
                   {#if pl.art_id}<img src={artUrl(pl.art_id)} alt={pl.title} loading="lazy" />{:else}<div class="art-ph"><Icon name="playlist" size={24} /></div>{/if}
@@ -2092,7 +2402,7 @@
           {#if favorites.albums.length}
             <h3>Favorite Albums</h3>
             <div class="tile-grid">
-              {#each favorites.albums as al}
+              {#each favorites.albums as al (al.id)}
                 <div class="tile" onclick={() => navigate({ kind: 'album', id: al.id })}>
                   <div class="art square">
                     {#if al.art_id}<img src={artUrl(al.art_id)} alt="" />{:else}<div class="art-ph"><Icon name="music" size={24} /></div>{/if}
@@ -2106,17 +2416,29 @@
         {/if}
       </div>
 
-    {:else if currentScreen.kind === 'album' && albumDetail}
+    {:else if currentScreen.kind === 'album' && albumDetail && albumDetail.album.id === currentScreen.id}
+      {#key albumDetail.album.id}
       {@const discs = groupByDisc(albumDetail.tracks)}
       <section in:fly={{ y: 12, duration: 220 }}>
         <div class="detail-header">
           <div class="art detail-art">
-            {#if albumDetail.album.art_id}<img src={artUrl(albumDetail.album.art_id, false)} alt={albumDetail.album.title} />{:else}<div class="art-ph"><Icon name="music" size={24} /></div>{/if}
+            {#if albumDetail.album.art_id}<ProgressiveArt artId={albumDetail.album.art_id} alt={albumDetail.album.title} />{:else}<div class="art-ph"><Icon name="music" size={24} /></div>{/if}
           </div>
           <div class="detail-info">
             <h1>{albumDetail.album.title}</h1>
             <p class="detail-sub tabular">
-              {albumDetail.album.artist_name} · {albumDetail.album.track_count} tracks · {formatDuration(albumDetail.album.total_duration_ms)}
+              {#if albumDetail.album.artist_id != null}
+                <a
+                  class="artist-link"
+                  href={`/artists/${albumDetail.album.artist_id}`}
+                  onclick={(e) => {
+                    e.preventDefault();
+                    navigate({ kind: 'artist', id: albumDetail!.album.artist_id! });
+                  }}
+                >{albumDetail.album.artist_name}</a>
+              {:else}
+                {albumDetail.album.artist_name}
+              {/if} · {albumDetail.album.track_count} tracks · {formatDuration(albumDetail.album.total_duration_ms)}
             </p>
             <div class="bulk-buttons">
               <button class="circle-btn primary" aria-label="Play album" title="Play" onclick={() => bulkPlay(false)}>
@@ -2125,16 +2447,6 @@
               <button class="circle-btn" aria-label="Shuffle album" title="Shuffle" onclick={() => bulkPlay(true)}>
                 <Icon name="shuffle" size={17} />
               </button>
-              <button class="action-pill" onclick={bulkAddQueue}>
-                <Icon name="queue-add" size={16} />
-                <span>Add to queue</span>
-              </button>
-              {#if uiConfig?.features.playlists}
-                <button class="action-pill" onclick={bulkAddPlaylist}>
-                  <Icon name="playlist-add" size={16} />
-                  <span>Add to playlist</span>
-                </button>
-              {/if}
               {#if uiConfig?.features.favorites}
                 <button class="circle-btn" class:active={albumDetail.album.is_favorite} aria-label="Toggle favorite" title={albumDetail.album.is_favorite ? 'Remove favorite' : 'Add to favorites'} onclick={() => toggleFavorite('album', albumDetail!.album.id, albumDetail!.album.is_favorite)}>
                   <Icon name="heart" size={17} filled={albumDetail.album.is_favorite} />
@@ -2150,7 +2462,12 @@
         </div>
 
         {#if albumDetail.label || albumDetail.release_date || albumDetail.genres.length || albumDetail.description || albumDetail.permalinks.length}
-          <div class="enriched-meta">
+          <details class="enriched-meta">
+            <summary class="enriched-summary">
+              <span>About this album</span>
+              <span class="enriched-chevron"><Icon name="chevron-right" size={15} /></span>
+            </summary>
+            <div class="enriched-body">
             {#if albumDetail.label || albumDetail.release_date}
               <div class="enriched-sub tabular">
                 {[albumDetail.label, albumDetail.release_date].filter(Boolean).join(' · ')}
@@ -2175,7 +2492,8 @@
                 {/each}
               </div>
             {/if}
-          </div>
+            </div>
+          </details>
         {/if}
 
         {#if albumDetail.tracks.length}
@@ -2196,7 +2514,29 @@
         {#each discs as d}
           <div class="disc-section" class:multi-disc={discs.length > 1}>
             {#if discs.length > 1 || d.subtitle}
-              <h3 class="disc-header">{d.subtitle || `Disc ${d.disc}`}</h3>
+              <h3 class="disc-header">
+                <span>{d.subtitle || `Disc ${d.disc}`}</span>
+                {#if uiConfig?.features.admin_ui && uiConfig.is_admin}
+                  <button
+                    type="button"
+                    class="disc-edit-btn"
+                    aria-label={`Edit Disc ${d.disc} name`}
+                    title={`Edit Disc ${d.disc} name`}
+                    onclick={() => {
+                      const sub = d.subtitle ?? '';
+                      discModal = {
+                        albumId: albumDetail!.album.id,
+                        disc: d.disc,
+                        subtitle: sub,
+                        initialSubtitle: sub,
+                        saving: false,
+                      };
+                    }}
+                  >
+                    <Icon name="edit" size={13} />
+                  </button>
+                {/if}
+              </h3>
             {/if}
             {#each d.tracks as tr, idx}
               {@const flatIdx = albumDetail.tracks.findIndex((x) => x.id === tr.id)}
@@ -2213,6 +2553,7 @@
                 onToggleFavorite={() => toggleFavorite('track', tr.id, tr.is_favorite)}
                 onToggleSelect={() => toggleTrackSelect(tr.id)}
                 onOpenMenu={(e) => openMenu(e, 'track', tr)}
+                onOpenDuplicates={uiConfig?.features.deduplication && uiConfig?.is_admin ? () => openTrackDuplicatesModal(tr) : null}
               />
             {/each}
           </div>
@@ -2221,7 +2562,7 @@
         {#if albumDetail.other_albums.length}
           <h3 class="section-heading">More from {albumDetail.album.artist_name}</h3>
           <div class="tile-grid">
-            {#each albumDetail.other_albums as al}
+            {#each albumDetail.other_albums as al (al.id)}
               <div class="tile" onclick={() => navigate({ kind: 'album', id: al.id })}>
                 <div class="art square">
                   {#if al.art_id}<img src={artUrl(al.art_id)} alt={al.title} loading="lazy" />{:else}<div class="art-ph"><Icon name="music" size={24} /></div>{/if}
@@ -2233,12 +2574,14 @@
           </div>
         {/if}
       </section>
+      {/key}
 
-    {:else if currentScreen.kind === 'artist' && artistDetail}
+    {:else if currentScreen.kind === 'artist' && artistDetail && artistDetail.artist.id === currentScreen.id}
+      {#key artistDetail.artist.id}
       <section in:fly={{ y: 12, duration: 220 }}>
         <div class="detail-header">
           <div class="art detail-art circle">
-            {#if artistDetail.artist.art_id}<img src={artUrl(artistDetail.artist.art_id, false)} alt={artistDetail.artist.name} />{:else}<div class="art-ph"><Icon name="artist" size={24} /></div>{/if}
+            {#if artistDetail.artist.art_id}<ProgressiveArt artId={artistDetail.artist.art_id} alt={artistDetail.artist.name} />{:else}<div class="art-ph"><Icon name="artist" size={24} /></div>{/if}
           </div>
           <div class="detail-info">
             <h1>{artistDetail.artist.name}</h1>
@@ -2272,7 +2615,12 @@
         </div>
 
         {#if artistDetail.country || artistDetail.active_years || artistDetail.genres.length || artistDetail.bio || artistDetail.permalinks.length}
-          <div class="enriched-meta">
+          <details class="enriched-meta">
+            <summary class="enriched-summary">
+              <span>About this artist</span>
+              <span class="enriched-chevron"><Icon name="chevron-right" size={15} /></span>
+            </summary>
+            <div class="enriched-body">
             {#if artistDetail.country || artistDetail.active_years}
               <div class="enriched-sub tabular">
                 {[artistDetail.country, artistDetail.active_years].filter(Boolean).join(' · ')}
@@ -2297,7 +2645,8 @@
                 {/each}
               </div>
             {/if}
-          </div>
+            </div>
+          </details>
         {/if}
 
         <div class="section-row">
@@ -2337,7 +2686,7 @@
 
         <h3 class="section-heading">Albums</h3>
         <div class="tile-grid">
-          {#each artistDetail.albums as al}
+          {#each artistDetail.albums as al (al.id)}
             <div class="tile" onclick={() => navigate({ kind: 'album', id: al.id })}>
               <div class="art square">
                 {#if al.art_id}<img src={artUrl(al.art_id)} alt={al.title} loading="lazy" />{:else}<div class="art-ph"><Icon name="music" size={24} /></div>{/if}
@@ -2348,6 +2697,7 @@
           {/each}
         </div>
       </section>
+      {/key}
 
     {:else if currentScreen.kind === 'artist_tracks'}
       <section in:fly={{ y: 12, duration: 220 }}>
@@ -2400,11 +2750,12 @@
         {/each}
       </section>
 
-    {:else if (currentScreen.kind === 'playlist' || currentScreen.kind === 'shared_playlist') && playlistDetail}
+    {:else if ((currentScreen.kind === 'playlist' && playlistDetail?.playlist.id === currentScreen.id) || (currentScreen.kind === 'shared_playlist' && playlistDetail?.playlist.share_token === currentScreen.token)) && playlistDetail}
+      {#key playlistDetail.playlist.id}
       <section in:fly={{ y: 12, duration: 220 }}>
         <div class="detail-header">
           <div class="art detail-art">
-            {#if playlistDetail.playlist.art_id}<img src={artUrl(playlistDetail.playlist.art_id, false)} alt="" />{:else}<div class="art-ph"><Icon name="playlist" size={24} /></div>{/if}
+            {#if playlistDetail.playlist.art_id}<ProgressiveArt artId={playlistDetail.playlist.art_id} alt={playlistDetail.playlist.title} />{:else}<div class="art-ph"><Icon name="playlist" size={24} /></div>{/if}
           </div>
           <div class="detail-info">
             <h1>{playlistDetail.playlist.title}</h1>
@@ -2493,14 +2844,26 @@
           />
         {/each}
       </section>
+      {/key}
 
     {:else if currentScreen.kind === 'duplicates'}
       <section in:fly={{ y: 12, duration: 220 }}>
         <h2>Duplicate Groups</h2>
+        <div class="dup-legend">
+          <p class="dup-legend-intro">
+            Select the copy you want to keep in each group.
+          </p>
+          <ul class="dup-legend-list">
+            <li><strong>Tier</strong> — Audio quality rank (lower is better; configured order, typically 0 = CD lossless, 1 = hi-res lossless, 2 = uncompressed, 3 = lossy).</li>
+            <li><strong>Meta</strong> — Tag completeness score (higher is better, 0–9 points for title, artist, album, album artist, year, track #, disc #, disc name, and embedded art).</li>
+            <li><strong>Dismiss</strong> — Keep all copies and hide this group from review.</li>
+            <li><strong>Keep selected</strong> — Keep the selected copy and move the unselected copies to Trash.</li>
+          </ul>
+        </div>
         {#if !duplicates.length}
           <p class="detail-sub">No active duplicate groups detected.</p>
         {/if}
-        {#each duplicates as grp}
+        {#each duplicates as grp (grp.id)}
           <div class="dup-card">
             <div class="dup-head">
               <strong>Group #{grp.id} ({grp.status}) — {(grp.similarity_score * 100).toFixed(0)}% title match</strong>
@@ -2509,20 +2872,57 @@
                   await api.dismissDuplicate(grp.id);
                   duplicates = await api.duplicates();
                 }}>Dismiss</button>
-                <button class="pill-btn primary" onclick={async () => {
-                  await api.pruneDuplicate(grp.id, grp.winner_track_id ?? undefined);
-                  duplicates = await api.duplicates();
-                  showToast('Duplicates moved to Trash & replaced with .upnplay');
-                }}>Prune</button>
+                <button
+                  class="pill-btn primary"
+                  disabled={grp.winner_track_id == null}
+                  onclick={async () => {
+                    await api.pruneDuplicate(grp.id, grp.winner_track_id ?? undefined);
+                    duplicates = await api.duplicates();
+                    showToast('Unselected duplicates moved to Trash');
+                  }}
+                >Keep selected</button>
               </div>
             </div>
-            {#each grp.members as m}
-              <label class="dup-member">
-                <input type="radio" name={`winner-${grp.id}`} checked={grp.winner_track_id === m.track_id} onchange={() => (grp.winner_track_id = m.track_id)} />
-                <div>
-                  <div><strong>{m.title}</strong> — {m.album} ({m.codec.toUpperCase()} {m.bitrate_kbps ? `${m.bitrate_kbps}kbps` : ''})</div>
-                  <div class="row-sub tabular">Tier {m.quality_tier} · Meta {m.metadata_score} · {m.media_folder_id}/{m.relative_path}</div>
+            {#each grp.members as m (m.track_id)}
+              {@const isKept = grp.winner_track_id === m.track_id}
+              {@const isThisPlaying = currentTrack?.id === m.track_id && isPlaying}
+              {@const qualityDetail = m.bitrate_kbps
+                ? `${m.bitrate_kbps} kbps`
+                : m.sample_rate && m.bit_depth
+                  ? `${(m.sample_rate / 1000).toFixed(1)}kHz/${m.bit_depth}b`
+                  : '—'}
+              <label class="dup-member" class:selected={isKept}>
+                <input type="radio" name={`winner-${grp.id}`} checked={isKept} onchange={() => (grp.winner_track_id = m.track_id)} />
+                <button
+                  type="button"
+                  class="circle-btn sm dup-play-btn"
+                  class:active={isThisPlaying}
+                  aria-label={isThisPlaying ? `Pause ${m.title}` : `Preview ${m.title}`}
+                  title={isThisPlaying ? 'Pause preview' : 'Play preview'}
+                  onclick={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    togglePreviewDuplicate(m);
+                  }}
+                >
+                  <Icon name={isThisPlaying ? 'pause' : 'play'} size={14} />
+                </button>
+                <div class="dup-member-info">
+                  <div class="dup-member-title"><strong>{m.title}</strong> — {m.album}</div>
+                  <div class="row-sub dup-member-path">{m.media_folder_id}/{m.relative_path}</div>
                 </div>
+                <div class="dup-tech tabular">
+                  <span class="dup-col-codec">{m.codec.toUpperCase()}</span>
+                  <span class="dup-col-rate">{qualityDetail}</span>
+                  <span class="dup-col-len">{formatDuration(m.duration_ms)}</span>
+                  <span class="dup-col-tier">Tier {m.quality_tier}</span>
+                  <span class="dup-col-meta">Meta {m.metadata_score}</span>
+                </div>
+                {#if grp.winner_track_id != null}
+                  <span class="dup-status-badge" class:keep={isKept} class:trash={!isKept}>
+                    {isKept ? 'Keep' : 'Trash'}
+                  </span>
+                {/if}
               </label>
             {/each}
           </div>
@@ -2533,91 +2933,41 @@
 
   <!-- Persistent Mini-Player Bar -->
   {#if currentTrack}
-    <footer
-      class="player-bar"
-      class:seeking={isSeeking}
-      bind:this={playerBarEl}
-      onpointerdown={onPlayerBarPointerDown}
-      onpointermove={onPlayerBarPointerMove}
-      onpointerup={onPlayerBarPointerUp}
-      onpointercancel={onPlayerBarPointerCancel}
-      transition:fly={{ y: 40, duration: 220 }}
-    >
-      <div class="player-progress-bg" style={`width: ${progressPct}%`} aria-hidden="true"></div>
-
-      <div class="player-info">
-        <div class="art thumb">
-          {#if currentTrack.art_id}<img src={artUrl(currentTrack.art_id)} alt="" />{:else}<div class="art-ph"><Icon name="music" size={24} /></div>{/if}
-        </div>
-        <div class="row-meta">
-          <div class="player-title-row">
-            <span class="player-title">{currentTrack.title}</span>
-            <span class="player-timer tabular">{formatDuration(displayedTime * 1000)} / {formatDuration(effectiveDuration * 1000)}</span>
-          </div>
-          <div class="row-sub">{currentTrack.artist_name}</div>
-        </div>
-      </div>
-
-      <div class="player-controls">
-        <button class="circle-btn sm" aria-label="Previous" onclick={() => stepTrack(-1)}>
-          <Icon name="prev" size={15} />
-        </button>
-        <button class="circle-btn primary" aria-label={isPlaying ? 'Pause' : 'Play'} onclick={togglePlayPause}>
-          <Icon name={isPlaying ? 'pause' : 'play'} size={18} />
-        </button>
-        <button class="circle-btn sm" aria-label="Next" onclick={() => stepTrack(1)}>
-          <Icon name="next" size={15} />
-        </button>
-      </div>
-
-      <div class="player-extra">
-        <div class="player-vol-wrap">
-          <Icon name="volume" size={14} />
-          <input class="player-vol" type="range" min="0" max="100" value={volume} aria-label="Volume" oninput={onVolume} />
-        </div>
-        <div class="player-extra-btns">
-          {#if uiConfig?.features.upnp_control_point}
-            <div class="menu-anchor">
-              <button
-                class="circle-btn sm"
-                class:active={activeRendererId !== null}
-                aria-label="Cast"
-                title={activeRendererId ? (renderers.find((r) => r.id === activeRendererId)?.friendly_name ?? 'Casting') : 'Cast to UPnP Renderer'}
-                onclick={async (e) => {
-                  e.stopPropagation();
-                  renderers = await api.renderers();
-                  showCastPicker = !showCastPicker;
-                }}
-              >
-                <Icon name="cast" size={15} />
-              </button>
-              {#if showCastPicker}
-                <div class="popover up" onclick={(e) => e.stopPropagation()}>
-                  <div class="popover-label">Playback Target</div>
-                  <button class:active={activeRendererId === null} onclick={() => { activeRendererId = null; showCastPicker = false; }}>
-                    This Browser
-                  </button>
-                  {#each renderers as r}
-                    <button class:active={activeRendererId === r.id} onclick={() => { activeRendererId = r.id; showCastPicker = false; showToast(`Casting to ${r.friendly_name}`); }}>
-                      {r.friendly_name}
-                    </button>
-                  {/each}
-                </div>
-              {/if}
-            </div>
-          {/if}
-          <button
-            class="circle-btn sm"
-            class:active={showQueueDrawer}
-            aria-label="Queue"
-            title="Queue"
-            onclick={() => (showQueueDrawer = !showQueueDrawer)}
-          >
-            <Icon name="queue" size={15} />
-          </button>
-        </div>
-      </div>
-    </footer>
+    <MiniPlayer
+      track={currentTrack}
+      {isPlaying}
+      displayedTime={currentTime}
+      {effectiveDuration}
+      {volume}
+      upnpEnabled={Boolean(uiConfig?.features.upnp_control_point)}
+      {renderers}
+      {activeRendererId}
+      {showCastPicker}
+      {showQueueDrawer}
+      onTogglePlayPause={togglePlayPause}
+      onPrev={() => stepTrack(-1)}
+      onNext={() => stepTrack(1)}
+      onSeek={commitSeek}
+      onVolume={onVolume}
+      onOpenAlbum={(albumId) => {
+        dupModal = null;
+        navigate({ kind: 'album', id: albumId });
+      }}
+      onOpenArtist={(artistId) => {
+        dupModal = null;
+        navigate({ kind: 'artist', id: artistId });
+      }}
+      onToggleCastPicker={async () => {
+        renderers = await api.renderers();
+        showCastPicker = !showCastPicker;
+      }}
+      onSelectRenderer={(r) => {
+        activeRendererId = r ? r.id : null;
+        showCastPicker = false;
+        if (r) showToast(`Casting to ${r.friendly_name}`);
+      }}
+      onToggleQueueDrawer={() => (showQueueDrawer = !showQueueDrawer)}
+    />
   {/if}
 
   <!-- Queue Drawer -->
@@ -2680,8 +3030,50 @@
         </button>
       {/if}
 
+      {#if contextMenu.kind === 'album'}
+        <button onclick={async () => {
+          const id = contextMenu!.item.id;
+          contextMenu = null;
+          insertPlayNext(await resolveAlbumTracks(id));
+        }}>
+          <Icon name="queue-next" size={15} />
+          <span>Play next</span>
+        </button>
+        <button onclick={async () => {
+          const id = contextMenu!.item.id;
+          contextMenu = null;
+          const list = await resolveAlbumTracks(id);
+          if (!list.length) {
+            showToast('No tracks to add');
+            return;
+          }
+          queue = [...queue, ...list];
+          showToast(`Added ${list.length} track${list.length === 1 ? '' : 's'} to queue`);
+        }}>
+          <Icon name="queue-add" size={15} />
+          <span>Play last</span>
+        </button>
+        {#if uiConfig?.features.playlists}
+          <button onclick={async () => {
+            const id = contextMenu!.item.id;
+            contextMenu = null;
+            const list = await resolveAlbumTracks(id);
+            if (!list.length) {
+              showToast('No tracks to add');
+              return;
+            }
+            playlistModalTrackIds = list.map((t) => t.id);
+            playlists = await api.playlists();
+            showPlaylistModal = true;
+          }}>
+            <Icon name="playlist-add" size={15} />
+            <span>Add to playlist</span>
+          </button>
+        {/if}
+      {/if}
+
       {#if uiConfig?.is_admin && contextMenu.kind !== 'playlist'}
-        {#if contextMenu.kind === 'track'}<hr />{/if}
+        {#if contextMenu.kind === 'track' || contextMenu.kind === 'album'}<hr />{/if}
         <button onclick={() => {
           openEditModal(contextMenu!.kind as any, contextMenu!.item);
           contextMenu = null;
@@ -2766,7 +3158,11 @@
 
   <!-- Add to Playlist Modal -->
   {#if showPlaylistModal}
-    <div class="modal-backdrop" onclick={() => (showPlaylistModal = false)}>
+    <div
+      class="modal-backdrop"
+      onpointerdown={onBackdropPointerDown}
+      onclick={(e) => handleBackdropClick(e, () => (showPlaylistModal = false), newPlaylistTitle.trim() !== '')}
+    >
       <div class="modal" onclick={(e) => e.stopPropagation()}>
         <div class="modal-header">
           <h3>Add to Playlist</h3>
@@ -2805,7 +3201,11 @@
 
   <!-- Edit Metadata Modal -->
   {#if editModal}
-    <div class="modal-backdrop" onclick={() => (editModal = null)}>
+    <div
+      class="modal-backdrop"
+      onpointerdown={onBackdropPointerDown}
+      onclick={(e) => handleBackdropClick(e, () => (editModal = null), isEditModalDirty())}
+    >
       <form class="modal" onclick={(e) => e.stopPropagation()} onsubmit={submitEdit}>
         <div class="modal-header">
           <h3>Edit {editModal.kind}</h3>
@@ -2877,7 +3277,7 @@
 
         <div class="modal-actions">
           <button type="button" class="pill-btn" onclick={() => (editModal = null)}>Cancel</button>
-          <button type="submit" class="pill-btn primary">Save to SQLite</button>
+          <button type="submit" class="pill-btn primary">Save</button>
         </div>
       </form>
     </div>
@@ -2885,7 +3285,11 @@
 
   <!-- Merge Confirmation Modal -->
   {#if mergeConfirmModal}
-    <div class="modal-backdrop" onclick={() => { if (!mergeConfirmModal?.merging) mergeConfirmModal = null; }}>
+    <div
+      class="modal-backdrop"
+      onpointerdown={onBackdropPointerDown}
+      onclick={(e) => handleBackdropClick(e, () => (mergeConfirmModal = null), Boolean(mergeConfirmModal?.merging))}
+    >
       <div class="modal" role="dialog" aria-modal="true" onclick={(e) => e.stopPropagation()}>
         <div class="modal-header">
           <h3>Merge {mergeConfirmModal.entityType}</h3>
@@ -2927,7 +3331,11 @@
   <!-- Modify Art Modal -->
   {#if artModal}
     {@const artPlugins = artCapablePlugins(artModal.kind)}
-    <div class="modal-backdrop" onclick={closeArtModal}>
+    <div
+      class="modal-backdrop"
+      onpointerdown={onBackdropPointerDown}
+      onclick={(e) => handleBackdropClick(e, closeArtModal, isArtModalDirty())}
+    >
       <form class="modal" onclick={(e) => e.stopPropagation()} onsubmit={saveArtModal}>
         <div class="modal-header">
           <h3>Modify Art</h3>
@@ -3024,9 +3432,201 @@
     </div>
   {/if}
 
+  <!-- Track Duplicates Modal -->
+  {#if dupModal}
+    <div
+      class="modal-backdrop"
+      onpointerdown={onBackdropPointerDown}
+      onclick={(e) => handleBackdropClick(e, () => (dupModal = null), Boolean(dupModal?.busyKey))}
+    >
+      <div class="modal dup-modal" role="dialog" aria-modal="true" onclick={(e) => e.stopPropagation()}>
+        <div class="modal-header">
+          <h3>Duplicates — {dupModal.trackTitle}</h3>
+          <button
+            type="button"
+            class="circle-btn sm"
+            aria-label="Close"
+            disabled={Boolean(dupModal.busyKey)}
+            onclick={() => (dupModal = null)}
+          >
+            <Icon name="close" size={15} />
+          </button>
+        </div>
+
+        {#if dupModal.loading}
+          <p class="detail-sub">Loading duplicate copies…</p>
+        {:else if !dupModal.groups.length}
+          <p class="detail-sub">No duplicate groups found for this track.</p>
+        {:else}
+          {#each dupModal.groups as grp (grp.id)}
+            {@const isCleared = grp.status === 'pruned' || grp.status === 'dismissed'}
+            {@const activeCount = grp.members.filter((x) => !x.is_placeholder).length}
+            <div class="dup-modal-group">
+              <div class="dup-modal-group-head">
+                <span class="dup-modal-group-title">
+                  Group #{grp.id} · {isCleared ? `Cleared (${grp.status})` : `${(grp.similarity_score * 100).toFixed(0)}% match`}
+                </span>
+              </div>
+              {#each grp.members as m (m.track_id)}
+                {@const isThisPlaying = currentTrack?.id === m.track_id && isPlaying}
+                {@const qualityDetail = m.bitrate_kbps
+                  ? `${m.bitrate_kbps} kbps`
+                  : m.sample_rate && m.bit_depth
+                    ? `${(m.sample_rate / 1000).toFixed(1)}kHz/${m.bit_depth}b`
+                    : '—'}
+                <div class="dup-modal-row" class:placeholder={m.is_placeholder}>
+                  <div class="art thumb">
+                    {#if m.art_id}
+                      <img src={artUrl(m.art_id, 'tiny')} alt="" loading="lazy" />
+                    {:else}
+                      <div class="art-ph"><Icon name="music" size={20} /></div>
+                    {/if}
+                  </div>
+                  <button
+                    type="button"
+                    class="circle-btn sm dup-play-btn"
+                    class:active={isThisPlaying}
+                    aria-label={isThisPlaying ? `Pause ${m.title}` : `Play ${m.title}`}
+                    title={isThisPlaying ? 'Pause' : 'Play'}
+                    onclick={() => togglePreviewDuplicate(m)}
+                  >
+                    <Icon name={isThisPlaying ? 'pause' : 'play'} size={14} />
+                  </button>
+                  <div class="dup-member-info">
+                    <div class="dup-member-title">
+                      <strong>{m.title}</strong>
+                      {#if m.is_placeholder}
+                        <span class="dup-link-tag">Link</span>
+                      {/if}
+                    </div>
+                    <div class="row-sub dup-member-path">
+                      {#if m.artist_id != null}
+                        <a
+                          class="player-artist-link"
+                          href={`/artists/${m.artist_id}`}
+                          onclick={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            dupModal = null;
+                            navigate({ kind: 'artist', id: m.artist_id! });
+                          }}
+                        >{m.artist}</a>
+                      {:else}
+                        {m.artist}
+                      {/if}
+                      ·
+                      {#if m.album_id != null}
+                        <a
+                          class="player-artist-link"
+                          href={`/albums/${m.album_id}`}
+                          onclick={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            dupModal = null;
+                            navigate({ kind: 'album', id: m.album_id! });
+                          }}
+                        >{m.album}</a>
+                      {:else}
+                        {m.album}
+                      {/if}
+                    </div>
+                    <div class="row-sub tabular dup-member-path">
+                      {m.codec.toUpperCase()} · {qualityDetail} · {formatDuration(m.duration_ms)} · Tier {m.quality_tier} · Meta {m.metadata_score}
+                    </div>
+                    <div class="row-sub dup-member-path">{m.media_folder_id}/{m.relative_path}</div>
+                  </div>
+                  <div class="dup-modal-action">
+                    {#if m.is_placeholder}
+                      {#if m.trash_exists}
+                        <button
+                          type="button"
+                          class="pill-btn sm"
+                          disabled={Boolean(dupModal.busyKey)}
+                          onclick={() => dupModalRestore(grp.id, m.track_id)}
+                        >
+                          {dupModal.busyKey === `restore-${grp.id}-${m.track_id}` ? 'Restoring…' : 'Restore'}
+                        </button>
+                      {:else}
+                        <button
+                          type="button"
+                          class="pill-btn sm"
+                          disabled={Boolean(dupModal.busyKey)}
+                          onclick={() => dupModalDuplicate(grp.id, m.track_id)}
+                        >
+                          {dupModal.busyKey === `dup-${grp.id}-${m.track_id}` ? 'Copying…' : 'Duplicate'}
+                        </button>
+                      {/if}
+                    {:else if activeCount > 1}
+                      <button
+                        type="button"
+                        class="pill-btn primary sm"
+                        disabled={Boolean(dupModal.busyKey)}
+                        onclick={() => dupModalKeep(grp.id, m.track_id)}
+                      >
+                        {dupModal.busyKey === `keep-${grp.id}-${m.track_id}` ? 'Saving…' : 'Keep'}
+                      </button>
+                    {:else}
+                      <span class="dup-status-badge keep">Active</span>
+                    {/if}
+                  </div>
+                </div>
+              {/each}
+            </div>
+          {/each}
+        {/if}
+
+        <div class="modal-actions">
+          <button
+            type="button"
+            class="pill-btn"
+            disabled={Boolean(dupModal.busyKey)}
+            onclick={() => (dupModal = null)}
+          >Close</button>
+        </div>
+      </div>
+    </div>
+  {/if}
+
+  <!-- Edit Disc Name Modal -->
+  {#if discModal}
+    <div
+      class="modal-backdrop"
+      onpointerdown={onBackdropPointerDown}
+      onclick={(e) =>
+        handleBackdropClick(
+          e,
+          () => (discModal = null),
+          Boolean(discModal && (discModal.saving || discModal.subtitle !== discModal.initialSubtitle)),
+        )}
+    >
+      <form class="modal" onclick={(e) => e.stopPropagation()} onsubmit={submitDiscEdit}>
+        <div class="modal-header">
+          <h3>Disc {discModal.disc}</h3>
+          <button type="button" class="circle-btn sm" aria-label="Close" onclick={() => (discModal = null)}>
+            <Icon name="close" size={15} />
+          </button>
+        </div>
+        <input
+          placeholder="Disc name (e.g. Music for Loving)"
+          bind:value={discModal.subtitle}
+        />
+        <div class="modal-actions">
+          <button type="button" class="pill-btn" onclick={() => (discModal = null)}>Cancel</button>
+          <button type="submit" class="pill-btn primary" disabled={discModal.saving}>
+            {discModal.saving ? 'Saving...' : 'Save'}
+          </button>
+        </div>
+      </form>
+    </div>
+  {/if}
+
   <!-- Re-scan Encoding Modal -->
   {#if encodingModal}
-    <div class="modal-backdrop" onclick={() => (encodingModal = null)}>
+    <div
+      class="modal-backdrop"
+      onpointerdown={onBackdropPointerDown}
+      onclick={(e) => handleBackdropClick(e, () => (encodingModal = null))}
+    >
       <form class="modal" onclick={(e) => e.stopPropagation()} onsubmit={submitEncoding}>
         <div class="modal-header">
           <h3>Re-scan Tag Encoding</h3>
@@ -3114,10 +3714,13 @@
     max-width: 1120px;
     margin: 0 auto;
   }
-  .topbar {
+  .sticky-chrome {
     position: sticky;
     top: 0;
     z-index: 20;
+    background: var(--bg-canvas);
+  }
+  .topbar {
     display: flex;
     align-items: center;
     gap: 12px;
@@ -3187,9 +3790,11 @@
     padding: 12px 16px;
     gap: 12px;
     flex-wrap: wrap;
+    border-bottom: 1px solid var(--border-subtle);
   }
   .action-bar.compact-bar {
     padding: 4px 0 12px;
+    border-bottom: none;
   }
   .select-all-bar {
     display: flex;
@@ -3248,6 +3853,7 @@
     flex-direction: column;
     gap: 4px;
     min-width: 0;
+    -webkit-tap-highlight-color: transparent;
   }
   .tile.centered {
     text-align: center;
@@ -3296,10 +3902,13 @@
     border-radius: 9999px;
   }
   .art.detail-art {
-    width: 150px;
-    height: 150px;
-    border-radius: 16px;
+    width: 175px;
+    height: 175px;
+    border-radius: 14px;
     flex-shrink: 0;
+  }
+  .art.detail-art.circle {
+    border-radius: 9999px;
   }
   .art-ph {
     display: inline-flex;
@@ -3321,6 +3930,9 @@
     align-items: center;
     justify-content: center;
     cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+    user-select: none;
+    -webkit-user-select: none;
   }
   .tile-title {
     font-size: 1.15rem;
@@ -3396,6 +4008,23 @@
     margin-bottom: 18px;
     flex-wrap: wrap;
   }
+  @media (max-width: 640px) {
+    .detail-header {
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+    }
+    .art.detail-art {
+      width: 75vw;
+      max-width: 360px;
+      height: auto;
+      aspect-ratio: 1;
+      margin: 0 auto;
+    }
+    .detail-header .bulk-buttons {
+      justify-content: center;
+    }
+  }
   .detail-info h1 {
     margin: 0 0 4px;
     font-size: 1.7rem;
@@ -3405,16 +4034,63 @@
     color: var(--text-secondary);
     font-weight: 300;
   }
+  .artist-link {
+    color: var(--text-primary);
+    text-decoration: none;
+    font-weight: 500;
+  }
+  .artist-link:hover {
+    text-decoration: underline;
+  }
+  .player-art-link {
+    cursor: pointer;
+    text-decoration: none;
+    transition: transform 140ms ease;
+  }
+  .player-art-link:hover {
+    transform: scale(1.04);
+  }
+  .player-artist-link {
+    color: inherit;
+    text-decoration: none;
+  }
+  .player-artist-link:hover {
+    color: var(--text-primary);
+    text-decoration: underline;
+  }
   .disc-section.multi-disc + .disc-section.multi-disc {
     margin-top: 24px;
   }
   .disc-header {
+    display: flex;
+    align-items: center;
+    gap: 8px;
     margin: 16px 0 8px;
     padding-bottom: 6px;
     border-bottom: 1px solid var(--border);
     font-size: 0.9rem;
     font-weight: 600;
     color: var(--text-secondary);
+  }
+  .disc-edit-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border: none;
+    border-radius: 9999px;
+    background: transparent;
+    color: var(--text-secondary);
+    cursor: pointer;
+    opacity: 0.7;
+    transition: opacity 0.15s, background 0.15s, color 0.15s;
+  }
+  .disc-edit-btn:hover {
+    opacity: 1;
+    background: var(--surface-hover, rgba(128, 128, 128, 0.16));
+    color: var(--text-primary);
   }
   .section-heading {
     margin: 20px 0 8px;
@@ -3449,7 +4125,7 @@
     left: 0;
     right: 0;
     bottom: 0;
-    z-index: 30;
+    z-index: 60;
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
     align-items: center;
@@ -3614,12 +4290,16 @@
   .modal-backdrop {
     position: fixed;
     inset: 0;
-    background: rgba(24, 21, 18, 0.45);
+    background: rgba(24, 21, 18, 0.58);
+    backdrop-filter: blur(4px);
+    -webkit-backdrop-filter: blur(4px);
+    overscroll-behavior: contain;
+    touch-action: none;
     z-index: 50;
     display: flex;
     align-items: center;
     justify-content: center;
-    padding: 16px;
+    padding: 16px 16px 88px;
   }
   .modal, .drawer {
     width: 100%;
@@ -3634,6 +4314,8 @@
     gap: 10px;
     max-height: 80vh;
     overflow-y: auto;
+    overscroll-behavior: contain;
+    touch-action: pan-y;
     box-sizing: border-box;
   }
   .modal-header {
@@ -3780,14 +4462,44 @@
     opacity: 0.85;
   }
   .enriched-meta {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
     margin: 0 0 18px;
-    padding: 12px 14px;
     border-radius: 14px;
     background: var(--bg-surface);
     border: 1px solid var(--border-subtle);
+  }
+  .enriched-summary {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 10px 14px;
+    font-size: 0.88rem;
+    font-weight: 600;
+    color: var(--text-secondary);
+    cursor: pointer;
+    list-style: none;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  .enriched-summary::-webkit-details-marker {
+    display: none;
+  }
+  .enriched-summary:hover {
+    color: var(--text-primary);
+  }
+  .enriched-chevron {
+    display: inline-flex;
+    transition: transform 160ms ease;
+  }
+  .enriched-meta[open] .enriched-chevron {
+    transform: rotate(90deg);
+  }
+  .enriched-body {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 0 14px 12px;
   }
   .enriched-sub {
     font-size: 0.85rem;
@@ -3827,6 +4539,81 @@
   .permalink-chip:hover {
     text-decoration: underline;
   }
+  .dup-modal {
+    max-width: 680px;
+  }
+  .dup-modal-group {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .dup-modal-group-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .dup-modal-group-title {
+    font-size: 0.82rem;
+    font-weight: 600;
+    color: var(--text-secondary);
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+  }
+  .dup-modal-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 10px;
+    border-radius: 12px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-canvas);
+  }
+  .dup-modal-row.placeholder {
+    opacity: 0.85;
+  }
+  .dup-link-tag {
+    display: inline-block;
+    margin-left: 6px;
+    font-size: 0.7rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    padding: 1px 6px;
+    border-radius: 9999px;
+    background: var(--bg-surface-alt);
+    color: var(--text-secondary);
+    vertical-align: middle;
+  }
+  .dup-modal-action {
+    flex-shrink: 0;
+  }
+  .pill-btn.sm {
+    padding: 5px 12px;
+    font-size: 0.82rem;
+  }
+  .dup-legend {
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    border-radius: 14px;
+    padding: 12px 16px;
+    margin-bottom: 14px;
+    font-size: 0.86rem;
+    color: var(--text-secondary);
+  }
+  .dup-legend-intro {
+    margin: 0 0 6px;
+    color: var(--text-primary);
+    font-weight: 500;
+  }
+  .dup-legend-list {
+    margin: 0;
+    padding-left: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .dup-legend-list strong {
+    color: var(--text-primary);
+  }
   .dup-card {
     background: var(--bg-surface);
     border: 1px solid var(--border-subtle);
@@ -3846,7 +4633,73 @@
     display: flex;
     gap: 10px;
     align-items: center;
-    padding: 6px 0;
+    padding: 8px 10px;
+    border-radius: 10px;
+    border: 1px solid transparent;
+    cursor: pointer;
+    transition: background-color 140ms ease, border-color 140ms ease;
+  }
+  .dup-member.selected {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+  }
+  .dup-play-btn {
+    flex-shrink: 0;
+  }
+  .dup-member-info {
+    flex: 1;
+    min-width: 0;
+  }
+  .dup-member-title,
+  .dup-member-path {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .dup-tech {
+    display: grid;
+    grid-template-columns: 52px 88px 46px 48px 54px;
+    gap: 8px;
+    align-items: center;
+    text-align: right;
+    font-size: 0.82rem;
+    color: var(--text-secondary);
+    flex-shrink: 0;
+  }
+  .dup-col-codec {
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+  .dup-status-badge {
+    font-size: 0.72rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    padding: 2px 8px;
+    border-radius: 9999px;
+    flex-shrink: 0;
+    min-width: 50px;
+    text-align: center;
+  }
+  .dup-status-badge.keep {
+    background: var(--accent);
+    color: var(--accent-fg);
+  }
+  .dup-status-badge.trash {
+    background: rgba(184, 68, 53, 0.14);
+    color: var(--danger);
+  }
+  @media (max-width: 720px) {
+    .dup-member {
+      flex-wrap: wrap;
+    }
+    .dup-tech {
+      width: 100%;
+      grid-template-columns: repeat(5, auto);
+      justify-content: flex-end;
+      text-align: right;
+      padding-left: 66px;
+    }
   }
   .vol-wrap {
     display: flex;

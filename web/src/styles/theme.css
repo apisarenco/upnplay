@@ -73,6 +73,17 @@ select {
   color: inherit;
 }
 
+button,
+a,
+[role='button'] {
+  -webkit-tap-highlight-color: transparent;
+}
+
+button {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
 select {
   appearance: none;
   -webkit-appearance: none;

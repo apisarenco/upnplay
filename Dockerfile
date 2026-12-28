@@ -1,8 +1,11 @@
+# syntax=docker/dockerfile:1
+
 # Stage 1: Build Svelte 5 SPA
 FROM node:24-slim AS web-builder
 WORKDIR /app/web
 COPY web/package.json web/package-lock.json ./
-RUN npm ci
+RUN --mount=type=cache,target=/root/.npm \
+    npm ci
 COPY web/ ./
 RUN npm run build
 
@@ -10,11 +13,31 @@ RUN npm run build
 FROM rust:1.97-slim-bookworm AS rust-builder
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends pkg-config && rm -rf /var/lib/apt/lists/*
+
+# Pre-build dependencies in a dedicated layer so changes to src/, migrations/, or web/
+# reuse compiled crates both locally and in GitHub Actions (type=gha layer cache).
 COPY Cargo.toml Cargo.lock ./
+RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git \
+    mkdir -p src/bin && \
+    echo "" > src/lib.rs && \
+    echo "fn main() {}" > src/main.rs && \
+    echo "fn main() {}" > src/bin/plugin_discogs.rs && \
+    cargo build --release --bins && \
+    rm -rf src \
+      target/release/upnplay \
+      target/release/upnplay-plugin-discogs \
+      target/release/deps/upnplay* \
+      target/release/deps/libupnplay* \
+      target/release/.fingerprint/upnplay-*
+
+# Now copy real source and embedded SPA; only the upnplay crate recompiles.
 COPY migrations ./migrations
 COPY src ./src
 COPY --from=web-builder /app/web/dist ./web/dist
-RUN cargo build --release --bins
+RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git \
+    cargo build --release --bins
 
 # Stage 3: Minimal runtime image
 FROM debian:bookworm-slim

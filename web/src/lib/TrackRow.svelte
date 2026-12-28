@@ -16,6 +16,7 @@
     onToggleFavorite,
     onToggleSelect = null,
     onOpenMenu,
+    onOpenDuplicates = null,
     onRemove = null,
   }: {
     track: TrackDto;
@@ -31,6 +32,7 @@
     onToggleFavorite: (e: MouseEvent) => void;
     onToggleSelect?: (() => void) | null;
     onOpenMenu: (e: MouseEvent) => void;
+    onOpenDuplicates?: ((e: MouseEvent) => void) | null;
     onRemove?: ((e: MouseEvent) => void) | null;
   } = $props();
 </script>
@@ -41,7 +43,7 @@
   {:else}
     <div class="art thumb">
       {#if track.art_id}
-        <img src={artUrl(track.art_id)} alt="" loading="lazy" />
+        <img src={artUrl(track.art_id, 'tiny')} alt="" loading="lazy" />
       {:else}
         <div class="art-ph"><Icon name="music" size={20} /></div>
       {/if}
@@ -58,8 +60,31 @@
         {/if}
         <span class="title-text">{track.title}</span>
       </span>
-      {#if track.has_duplicates}
-        <span class="dup-badge" title="Duplicate detected"><Icon name="copy" size={12} /></span>
+      {#if track.has_duplicates || track.has_cleared_duplicates}
+        {@const isCleared = !track.has_duplicates && track.has_cleared_duplicates}
+        {#if onOpenDuplicates}
+          <button
+            type="button"
+            class="dup-badge clickable"
+            class:cleared={isCleared}
+            aria-label={isCleared ? 'View cleared duplicates' : 'Manage duplicates'}
+            title={isCleared ? 'Duplicate cleared — click to review or restore' : 'Duplicate detected — click to manage'}
+            onclick={(e) => {
+              e.stopPropagation();
+              onOpenDuplicates(e);
+            }}
+          >
+            <Icon name="copy" size={12} />
+          </button>
+        {:else}
+          <span
+            class="dup-badge"
+            class:cleared={isCleared}
+            title={isCleared ? 'Duplicate cleared' : 'Duplicate detected'}
+          >
+            <Icon name="copy" size={12} />
+          </span>
+        {/if}
       {/if}
     </div>
     {#if subLine}
@@ -128,6 +153,7 @@
     padding: 8px 10px;
     border-radius: 12px;
     cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
     transition: background-color 150ms ease;
   }
   .row:hover {
@@ -202,10 +228,28 @@
     align-items: center;
     justify-content: center;
     padding: 3px 6px;
+    border: none;
     border-radius: 9999px;
     background: var(--accent-soft);
     color: var(--accent);
     flex-shrink: 0;
+  }
+  .dup-badge.cleared {
+    background: var(--bg-surface-alt);
+    color: var(--text-secondary);
+  }
+  .dup-badge.clickable {
+    cursor: pointer;
+    transition: transform 120ms ease, background-color 150ms ease;
+  }
+  .dup-badge.clickable:hover {
+    transform: scale(1.08);
+    background: var(--accent);
+    color: var(--accent-fg);
+  }
+  .dup-badge.cleared.clickable:hover {
+    background: var(--text-secondary);
+    color: var(--bg-canvas);
   }
   .row-actions {
     display: flex;

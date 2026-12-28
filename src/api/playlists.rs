@@ -104,6 +104,7 @@ async fn load_playlist_tracks(
         dangling: bool,
         is_favorite: bool,
         has_duplicates: bool,
+        has_cleared_duplicates: bool,
     }
 
     let rows: Vec<Row> = sqlx::query_as(
@@ -135,7 +136,12 @@ async fn load_playlist_tracks(
                 SELECT 1 FROM duplicate_members dm
                 JOIN duplicate_groups dg ON dg.id = dm.group_id
                 WHERE dm.track_id = t.id AND dg.status IN ('weak', 'strong')
-            ) AS has_duplicates
+            ) AS has_duplicates,
+            EXISTS(
+                SELECT 1 FROM duplicate_members dm
+                JOIN duplicate_groups dg ON dg.id = dm.group_id
+                WHERE dm.track_id = t.id AND dg.status IN ('dismissed', 'pruned')
+            ) AS has_cleared_duplicates
          FROM playlist_tracks pt
          JOIN tracks t ON t.id = pt.track_id
          JOIN media_files mf ON mf.id = t.media_file_id AND mf.missing = 0
@@ -178,6 +184,7 @@ async fn load_playlist_tracks(
                 dangling: r.dangling,
                 is_favorite: r.is_favorite,
                 has_duplicates: r.has_duplicates,
+                has_cleared_duplicates: r.has_cleared_duplicates,
             },
         })
         .collect())

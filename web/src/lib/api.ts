@@ -78,6 +78,7 @@ export interface TrackDto {
   dangling: boolean;
   is_favorite: boolean;
   has_duplicates: boolean;
+  has_cleared_duplicates: boolean;
 }
 
 export interface PlaylistDto {
@@ -218,7 +219,9 @@ export interface MediaRenderer {
 export interface DuplicateMemberDto {
   track_id: number;
   title: string;
+  artist_id: number | null;
   artist: string;
+  album_id: number | null;
   album: string;
   relative_path: string;
   media_folder_id: string;
@@ -230,6 +233,9 @@ export interface DuplicateMemberDto {
   quality_tier: number;
   metadata_score: number;
   plugin_match_count: number;
+  art_id: number | null;
+  is_placeholder: boolean;
+  trash_exists: boolean;
 }
 
 export interface DuplicateGroupDto {
@@ -405,6 +411,11 @@ export const api = {
     req<void>(`/api/admin/tracks/${id}`, { method: 'PATCH', body: JSON.stringify(data) }),
   editAlbum: (id: number, data: Record<string, unknown>) =>
     req<EditEntityResp>(`/api/admin/albums/${id}`, { method: 'PATCH', body: JSON.stringify(data) }),
+  editAlbumDisc: (albumId: number, discNumber: number, subtitle: string) =>
+    req<void>(`/api/admin/albums/${albumId}/discs/${discNumber}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ subtitle }),
+    }),
   editArtist: (id: number, data: Record<string, unknown>) =>
     req<EditEntityResp>(`/api/admin/artists/${id}`, { method: 'PATCH', body: JSON.stringify(data) }),
   uploadArt: (entityType: string, id: number, file: File) => {
@@ -445,6 +456,8 @@ export const api = {
   writeTags: (entityType: string, id: number) =>
     req<void>(`/api/admin/${entityType}/${id}/write-tags`, { method: 'POST' }),
   duplicates: () => req<DuplicateGroupDto[]>('/api/admin/duplicates'),
+  trackDuplicates: (trackId: number) =>
+    req<DuplicateGroupDto[]>(`/api/admin/tracks/${trackId}/duplicates`),
   dismissDuplicate: (groupId: number) =>
     req<void>(`/api/admin/duplicates/${groupId}/dismiss`, { method: 'POST' }),
   pruneDuplicate: (groupId: number, winner_track_id?: number) =>
@@ -452,6 +465,10 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ winner_track_id }),
     }),
+  restoreDuplicateMember: (groupId: number, trackId: number) =>
+    req<void>(`/api/admin/duplicates/${groupId}/members/${trackId}/restore`, { method: 'POST' }),
+  duplicateCanonicalMember: (groupId: number, trackId: number) =>
+    req<void>(`/api/admin/duplicates/${groupId}/members/${trackId}/duplicate`, { method: 'POST' }),
 };
 
 let currentLibraryId = '';
@@ -460,13 +477,40 @@ export function setLibraryId(id: string) {
   currentLibraryId = id;
 }
 
-export function artUrl(artId: number | null, thumb = true): string | null {
+export type ArtSize = 'tiny' | 'medium' | 'large';
+
+const ART_SIZE_RANK: Record<ArtSize, number> = {
+  tiny: 1,
+  medium: 2,
+  large: 3,
+};
+
+const cachedArtSizes = new Map<number, ArtSize>();
+
+export function artUrl(
+  artId: number | null,
+  size: ArtSize | boolean = 'medium',
+  trackCache = true,
+): string | null {
   if (!artId) return null;
+  const resolved: ArtSize =
+    typeof size === 'boolean' ? (size ? 'medium' : 'large') : size;
+  if (trackCache) {
+    const prev = cachedArtSizes.get(artId);
+    if (!prev || ART_SIZE_RANK[resolved] > ART_SIZE_RANK[prev]) {
+      cachedArtSizes.set(artId, resolved);
+    }
+  }
   const params = new URLSearchParams();
-  if (thumb) params.set('thumb', '1');
+  params.set('size', resolved);
   if (currentLibraryId) params.set('v', currentLibraryId);
-  const qs = params.toString();
-  return qs ? `/api/art/${artId}?${qs}` : `/api/art/${artId}`;
+  return `/api/art/${artId}?${params.toString()}`;
+}
+
+export function getBestCachedArtUrl(artId: number | null): string | null {
+  if (!artId) return null;
+  const size = cachedArtSizes.get(artId) ?? 'medium';
+  return artUrl(artId, size, false);
 }
 
 export function formatDuration(ms: number): string {

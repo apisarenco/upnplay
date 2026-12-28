@@ -57,6 +57,7 @@ pub struct TrackDto {
     pub dangling: bool,
     pub is_favorite: bool,
     pub has_duplicates: bool,
+    pub has_cleared_duplicates: bool,
 }
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
@@ -196,7 +197,12 @@ fn push_track_select(qb: &mut QueryBuilder<'_, Sqlite>, username: &str) {
                 SELECT 1 FROM duplicate_members dm
                 JOIN duplicate_groups dg ON dg.id = dm.group_id
                 WHERE dm.track_id = t.id AND dg.status IN ('weak', 'strong')
-            ) AS has_duplicates
+            ) AS has_duplicates,
+            EXISTS(
+                SELECT 1 FROM duplicate_members dm
+                JOIN duplicate_groups dg ON dg.id = dm.group_id
+                WHERE dm.track_id = t.id AND dg.status IN ('dismissed', 'pruned')
+            ) AS has_cleared_duplicates
          FROM tracks t
          JOIN media_files mf ON mf.id = t.media_file_id
          LEFT JOIN artists ar ON ar.id = t.artist_id

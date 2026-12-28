@@ -10,6 +10,7 @@
     | 'grid'
     | 'list'
     | 'queue-add'
+    | 'queue-next'
     | 'playlist-add'
     | 'queue'
     | 'heart'
@@ -100,6 +101,12 @@
     <line x1="3" y1="18" x2="11" y2="18" />
     <line x1="18" y1="14" x2="18" y2="20" />
     <line x1="15" y1="17" x2="21" y2="17" />
+  {:else if name === 'queue-next'}
+    <line x1="6" y1="3" x2="6" y2="9" />
+    <line x1="3" y1="6" x2="9" y2="6" />
+    <line x1="12" y1="6" x2="21" y2="6" />
+    <line x1="3" y1="12" x2="21" y2="12" />
+    <line x1="3" y1="18" x2="21" y2="18" />
   {:else if name === 'playlist-add'}
     <path d="M11 18a2 2 0 1 1-4 0 2 2 0 0 1 4 0Z" />
     <path d="M11 18V6l8-2v6" />

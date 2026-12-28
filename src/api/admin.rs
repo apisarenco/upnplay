@@ -242,18 +242,87 @@ pub async fn edit_track(
     .bind(body.album_artist)
     .bind(body.year)
     .bind(body.disc_number)
-    .bind(body.disc_subtitle)
+    .bind(body.disc_subtitle.as_deref())
     .bind(body.track_number)
     .bind(id)
     .execute(&state.db.write)
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
+    // Apply disc subtitle alias to every track on the same disc of the album
+    if let Some(sub) = body
+        .disc_subtitle
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let row: Option<(Option<i64>, i32)> = sqlx::query_as(
+            "SELECT album_id, COALESCE(override_disc_number, cached_disc_number, 1)
+             FROM tracks WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&state.db.read)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if let Some((Some(album_id), disc_num)) = row {
+            sqlx::query(
+                "UPDATE tracks SET
+                    override_disc_subtitle = ?,
+                    updated_at = datetime('now')
+                 WHERE album_id = ?
+                   AND COALESCE(override_disc_number, cached_disc_number, 1) = ?",
+            )
+            .bind(sub)
+            .bind(album_id)
+            .bind(disc_num)
+            .execute(&state.db.write)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        }
+    }
+
     if let Some(ref inputs) = body.plugin_inputs {
         save_plugin_inputs(&state, "track", id, inputs)
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     }
+
+    let _ = state.jobs.events.send(ServerEvent::LibraryUpdated);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+pub struct EditAlbumDiscReq {
+    pub subtitle: Option<String>,
+}
+
+pub async fn edit_album_disc(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path((album_id, disc_number)): Path<(i64, i32)>,
+    Json(body): Json<EditAlbumDiscReq>,
+) -> Result<StatusCode, StatusCode> {
+    require_admin(&state, &jar).await?;
+
+    let subtitle = body
+        .subtitle
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    sqlx::query(
+        "UPDATE tracks SET
+            override_disc_subtitle = ?,
+            updated_at = datetime('now')
+         WHERE album_id = ?
+           AND COALESCE(override_disc_number, cached_disc_number, 1) = ?",
+    )
+    .bind(subtitle)
+    .bind(album_id)
+    .bind(disc_number)
+    .execute(&state.db.write)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let _ = state.jobs.events.send(ServerEvent::LibraryUpdated);
     Ok(StatusCode::NO_CONTENT)
@@ -1402,6 +1471,50 @@ pub async fn prune_duplicate(
     let cfg = state.config.load();
     let winner = body.and_then(|Json(b)| b.winner_track_id);
     crate::dedup::prune_duplicate_group(&state.db, &cfg, group_id, winner)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let _ = state.jobs.events.send(ServerEvent::LibraryUpdated);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn list_track_duplicates(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path(track_id): Path<i64>,
+) -> Result<Json<Vec<crate::dedup::DuplicateGroupDto>>, StatusCode> {
+    require_admin(&state, &jar).await?;
+    require_feature(state.config.load().features.deduplication)?;
+    let cfg = state.config.load();
+    crate::dedup::get_track_duplicates(&state.db, &cfg, track_id)
+        .await
+        .map(Json)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+pub async fn restore_duplicate_member(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path((group_id, track_id)): Path<(i64, i64)>,
+) -> Result<StatusCode, StatusCode> {
+    require_admin(&state, &jar).await?;
+    require_feature(state.config.load().features.deduplication)?;
+    let cfg = state.config.load();
+    crate::dedup::restore_duplicate_member(&state.db, &cfg, group_id, track_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let _ = state.jobs.events.send(ServerEvent::LibraryUpdated);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn duplicate_canonical_member(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path((group_id, track_id)): Path<(i64, i64)>,
+) -> Result<StatusCode, StatusCode> {
+    require_admin(&state, &jar).await?;
+    require_feature(state.config.load().features.deduplication)?;
+    let cfg = state.config.load();
+    crate::dedup::copy_canonical_to_member(&state.db, &cfg, group_id, track_id)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let _ = state.jobs.events.send(ServerEvent::LibraryUpdated);

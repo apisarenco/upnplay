@@ -1,6 +1,6 @@
 use crate::api::external::RequestContext;
 use crate::api::{AppState, require_admin, require_feature, resolve_current_user};
-use crate::art::get_art_asset;
+use crate::art::{ArtSize, get_art_asset_sized};
 use crate::config::FeaturesConfig;
 use crate::db::library as db_lib;
 use crate::jobs::JobKind;
@@ -285,14 +285,13 @@ pub async fn search(
 
 #[derive(Deserialize)]
 pub struct ArtQuery {
+    pub size: Option<String>,
     pub thumb: Option<String>,
 }
 
 impl ArtQuery {
-    fn is_thumb(&self) -> bool {
-        self.thumb
-            .as_deref()
-            .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    fn art_size(&self) -> ArtSize {
+        ArtSize::from_query(self.size.as_deref(), self.thumb.as_deref())
     }
 }
 
@@ -302,7 +301,7 @@ pub async fn serve_art(
     Path(id): Path<i64>,
     Query(q): Query<ArtQuery>,
 ) -> Result<Response, StatusCode> {
-    let Some((path, mime, etag_hash)) = get_art_asset(&state.db, id, q.is_thumb())
+    let Some((path, mime, etag_hash)) = get_art_asset_sized(&state.db, id, q.art_size())
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     else {

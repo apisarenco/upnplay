@@ -214,6 +214,10 @@ pub fn build_api_router_with_external(state: AppState, force_external: bool) -> 
         )
         .route("/api/admin/tracks/{id}", patch(admin::edit_track))
         .route("/api/admin/albums/{id}", patch(admin::edit_album))
+        .route(
+            "/api/admin/albums/{id}/discs/{disc_number}",
+            patch(admin::edit_album_disc),
+        )
         .route("/api/admin/artists/{id}", patch(admin::edit_artist))
         .route("/api/admin/{entity_type}/{id}/art", post(admin::upload_art))
         .route(
@@ -243,6 +247,18 @@ pub fn build_api_router_with_external(state: AppState, force_external: bool) -> 
             post(admin::write_tags),
         )
         .route("/api/admin/duplicates", get(admin::list_duplicates))
+        .route(
+            "/api/admin/tracks/{id}/duplicates",
+            get(admin::list_track_duplicates),
+        )
+        .route(
+            "/api/admin/duplicates/{group_id}/members/{track_id}/restore",
+            post(admin::restore_duplicate_member),
+        )
+        .route(
+            "/api/admin/duplicates/{group_id}/members/{track_id}/duplicate",
+            post(admin::duplicate_canonical_member),
+        )
         .route(
             "/api/admin/duplicates/{group_id}/dismiss",
             post(admin::dismiss_duplicate),
