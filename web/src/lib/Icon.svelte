@@ -36,7 +36,8 @@
     | 'user'
     | 'folder'
     | 'chevron-right'
-    | 'external';
+    | 'external'
+    | 'info';
 
   let {
     name,
@@ -212,6 +213,10 @@
     <line x1="6.5" y1="4" x2="6.5" y2="20" />
     <circle cx="14.25" cy="12" r="5" />
     <circle cx="14.25" cy="12" r="1.4" fill="currentColor" stroke="none" />
+  {:else if name === 'info'}
+    <circle cx="12" cy="12" r="10" />
+    <line x1="12" y1="16" x2="12" y2="12" />
+    <line x1="12" y1="8" x2="12.01" y2="8" />
   {/if}
 </svg>
 

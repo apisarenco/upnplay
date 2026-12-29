@@ -95,6 +95,23 @@ export interface TrackDto {
   has_cleared_duplicates: boolean;
 }
 
+export interface TrackInfoDto {
+  id: number;
+  title: string;
+  artist_name: string;
+  album_title: string;
+  disc_number: number | null;
+  disc_subtitle: string | null;
+  track_number: number | null;
+  codec: string;
+  bitrate_kbps: number | null;
+  duration_ms: number;
+  sample_rate: number | null;
+  bit_depth: number | null;
+  size_bytes: number;
+  file_path: string;
+}
+
 export interface PlaylistDto {
   id: number;
   title: string;
@@ -427,6 +444,7 @@ export const api = {
       body: JSON.stringify({ directories, sort, dir }),
     }),
   markPlayed: (id: number) => req<void>(`/api/tracks/${id}/played`, { method: 'POST' }),
+  trackInfo: (id: number) => req<TrackInfoDto>(`/api/tracks/${id}/info`),
   search: (q: string) => req<SearchResultDto>(`/api/search?q=${encodeURIComponent(q)}`),
   refresh: () => req<void>('/api/scan/refresh', { method: 'POST' }),
 

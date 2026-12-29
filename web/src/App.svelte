@@ -22,6 +22,8 @@
   import MergeConfirmModal from './lib/modals/MergeConfirmModal.svelte';
   import ArtModal, { type ArtModalState } from './lib/modals/ArtModal.svelte';
   import ArtistLogoModal from './lib/modals/ArtistLogoModal.svelte';
+  import TrackInfoModal from './lib/modals/TrackInfoModal.svelte';
+  import BulkRenameModal from './lib/modals/BulkRenameModal.svelte';
   import TrackDuplicatesModal from './lib/modals/TrackDuplicatesModal.svelte';
   import DiscNameModal from './lib/modals/DiscNameModal.svelte';
   import EncodingModal from './lib/modals/EncodingModal.svelte';
@@ -173,6 +175,7 @@
     discTotal: string;
     saving: boolean;
   } | null>(null);
+  let bulkRenameTracks = $state<TrackDto[] | null>(null);
   let pluginTrackSyncModal = $state<{
     albumId: number;
     pluginName: string;
@@ -206,6 +209,11 @@
     name: string;
     currentLogoArtId: number | null;
     showNameWithLogo: boolean;
+  } | null>(null);
+  let trackInfoModal = $state<{
+    info: import('./lib/api').TrackInfoDto | null;
+    loading: boolean;
+    error: string | null;
   } | null>(null);
 
   const currentTrack = $derived(queue[queueIndex] ?? null);
@@ -2735,6 +2743,8 @@
             </nav>
           {/if}
           {#if filesTotalSelectable() > 0}
+            {@const filesTrackSel = filesListing ? selectedFrom(filesListing.tracks) : []}
+            {@const filesTrackSelCount = filesTrackSel.length}
             <div class="select-all-bar">
               <label class="select-all-control">
                 <span>{filesSelectedCount() ? `${filesSelectedCount()} selected` : 'Select all'}</span>
@@ -2746,6 +2756,59 @@
                   onchange={toggleSelectAllFiles}
                 />
               </label>
+              <div class="bulk-menu-wrap">
+                <button
+                  type="button"
+                  class="circle-btn sm"
+                  aria-label="Selected track actions"
+                  title={filesTrackSelCount ? 'Actions for selected tracks' : 'Select tracks for bulk actions'}
+                  disabled={!filesTrackSelCount}
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    showBulkMenu = !showBulkMenu;
+                  }}
+                >
+                  <Icon name="more" size={16} />
+                </button>
+                {#if showBulkMenu && filesTrackSelCount > 0}
+                  <div class="popover bulk-popover" onclick={(e) => e.stopPropagation()}>
+                    <button onclick={() => { insertPlayNext(filesTrackSel); showBulkMenu = false; }}>
+                      <Icon name="queue-next" size={15} />
+                      <span>Play next</span>
+                    </button>
+                    <button onclick={() => {
+                      queue = [...queue, ...filesTrackSel];
+                      showToast(`Added ${filesTrackSel.length} track${filesTrackSel.length === 1 ? '' : 's'} to end of queue`);
+                      showBulkMenu = false;
+                    }}>
+                      <Icon name="queue-add" size={15} />
+                      <span>Play last</span>
+                    </button>
+                    {#if uiConfig?.features.playlists}
+                      <button onclick={async () => {
+                        playlistModalTrackIds = filesTrackSel.map((t) => t.id);
+                        playlists = await api.playlists();
+                        showBulkMenu = false;
+                        showPlaylistModal = true;
+                      }}>
+                        <Icon name="playlist-add" size={15} />
+                        <span>Add to playlist</span>
+                      </button>
+                    {/if}
+                    {#if uiConfig?.is_admin}
+                      <hr />
+                      <button onclick={() => openBulkEditModal()}>
+                        <Icon name="edit" size={15} />
+                        <span>Edit Metadata ({filesTrackSelCount})</span>
+                      </button>
+                      <button onclick={() => { bulkRenameTracks = filesTrackSel; showBulkMenu = false; }}>
+                        <Icon name="edit" size={15} />
+                        <span>Rename ({filesTrackSelCount})</span>
+                      </button>
+                    {/if}
+                  </div>
+                {/if}
+              </div>
             </div>
           {/if}
           {#if filesListing}
@@ -3006,6 +3069,10 @@
                       <Icon name="edit" size={15} />
                       <span>Edit Metadata ({albumSelCount})</span>
                     </button>
+                    <button onclick={() => { bulkRenameTracks = selTracks; showBulkMenu = false; }}>
+                      <Icon name="edit" size={15} />
+                      <span>Rename ({albumSelCount})</span>
+                    </button>
                   {/if}
                 </div>
               {/if}
@@ -3169,8 +3236,9 @@
           <h3>Top Tracks</h3>
           <div class="section-row-right">
             {#if artistDetail.top_tracks.length}
+              {@const artistTopSelCount = selectedFrom(artistDetail.top_tracks).length}
               <label class="select-all-control">
-                <span>{selectedFrom(artistDetail.top_tracks).length ? `${selectedFrom(artistDetail.top_tracks).length} selected` : 'Select all'}</span>
+                <span>{artistTopSelCount ? `${artistTopSelCount} selected` : 'Select all'}</span>
                 <input
                   type="checkbox"
                   class="track-select-cb"
@@ -3179,6 +3247,60 @@
                   onchange={() => toggleSelectAll(artistDetail!.top_tracks)}
                 />
               </label>
+              <div class="bulk-menu-wrap">
+                <button
+                  type="button"
+                  class="circle-btn sm"
+                  aria-label="Selected track actions"
+                  title={artistTopSelCount ? 'Actions for selected tracks' : 'Select tracks for bulk actions'}
+                  disabled={!artistTopSelCount}
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    showBulkMenu = !showBulkMenu;
+                  }}
+                >
+                  <Icon name="more" size={16} />
+                </button>
+                {#if showBulkMenu && artistTopSelCount > 0}
+                  {@const selTracks = selectedFrom(artistDetail.top_tracks)}
+                  <div class="popover bulk-popover" onclick={(e) => e.stopPropagation()}>
+                    <button onclick={() => { insertPlayNext(selTracks); showBulkMenu = false; }}>
+                      <Icon name="queue-next" size={15} />
+                      <span>Play next</span>
+                    </button>
+                    <button onclick={() => {
+                      queue = [...queue, ...selTracks];
+                      showToast(`Added ${selTracks.length} track${selTracks.length === 1 ? '' : 's'} to end of queue`);
+                      showBulkMenu = false;
+                    }}>
+                      <Icon name="queue-add" size={15} />
+                      <span>Play last</span>
+                    </button>
+                    {#if uiConfig?.features.playlists}
+                      <button onclick={async () => {
+                        playlistModalTrackIds = selTracks.map((t) => t.id);
+                        playlists = await api.playlists();
+                        showBulkMenu = false;
+                        showPlaylistModal = true;
+                      }}>
+                        <Icon name="playlist-add" size={15} />
+                        <span>Add to playlist</span>
+                      </button>
+                    {/if}
+                    {#if uiConfig?.is_admin}
+                      <hr />
+                      <button onclick={() => openBulkEditModal()}>
+                        <Icon name="edit" size={15} />
+                        <span>Edit Metadata ({artistTopSelCount})</span>
+                      </button>
+                      <button onclick={() => { bulkRenameTracks = selTracks; showBulkMenu = false; }}>
+                        <Icon name="edit" size={15} />
+                        <span>Rename ({artistTopSelCount})</span>
+                      </button>
+                    {/if}
+                  </div>
+                {/if}
+              </div>
             {/if}
             <button class="pill-btn" onclick={() => navigate({ kind: 'artist_tracks', id: artistDetail!.artist.id, name: artistDetail!.artist.name })}>
               See All
@@ -3244,16 +3366,73 @@
             {/if}
           </div>
           {#if artistAllTracks.length}
-            <label class="select-all-control">
-              <span>{selectedFrom(artistAllTracks).length ? `${selectedFrom(artistAllTracks).length} selected` : 'Select all'}</span>
-              <input
-                type="checkbox"
-                class="track-select-cb"
-                checked={allTracksSelected(artistAllTracks)}
-                indeterminate={someTracksSelected(artistAllTracks)}
-                onchange={() => toggleSelectAll(artistAllTracks)}
-              />
-            </label>
+            {@const artistAllSelCount = selectedFrom(artistAllTracks).length}
+            <div class="section-row-right">
+              <label class="select-all-control">
+                <span>{artistAllSelCount ? `${artistAllSelCount} selected` : 'Select all'}</span>
+                <input
+                  type="checkbox"
+                  class="track-select-cb"
+                  checked={allTracksSelected(artistAllTracks)}
+                  indeterminate={someTracksSelected(artistAllTracks)}
+                  onchange={() => toggleSelectAll(artistAllTracks)}
+                />
+              </label>
+              <div class="bulk-menu-wrap">
+                <button
+                  type="button"
+                  class="circle-btn sm"
+                  aria-label="Selected track actions"
+                  title={artistAllSelCount ? 'Actions for selected tracks' : 'Select tracks for bulk actions'}
+                  disabled={!artistAllSelCount}
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    showBulkMenu = !showBulkMenu;
+                  }}
+                >
+                  <Icon name="more" size={16} />
+                </button>
+                {#if showBulkMenu && artistAllSelCount > 0}
+                  {@const selTracks = selectedFrom(artistAllTracks)}
+                  <div class="popover bulk-popover" onclick={(e) => e.stopPropagation()}>
+                    <button onclick={() => { insertPlayNext(selTracks); showBulkMenu = false; }}>
+                      <Icon name="queue-next" size={15} />
+                      <span>Play next</span>
+                    </button>
+                    <button onclick={() => {
+                      queue = [...queue, ...selTracks];
+                      showToast(`Added ${selTracks.length} track${selTracks.length === 1 ? '' : 's'} to end of queue`);
+                      showBulkMenu = false;
+                    }}>
+                      <Icon name="queue-add" size={15} />
+                      <span>Play last</span>
+                    </button>
+                    {#if uiConfig?.features.playlists}
+                      <button onclick={async () => {
+                        playlistModalTrackIds = selTracks.map((t) => t.id);
+                        playlists = await api.playlists();
+                        showBulkMenu = false;
+                        showPlaylistModal = true;
+                      }}>
+                        <Icon name="playlist-add" size={15} />
+                        <span>Add to playlist</span>
+                      </button>
+                    {/if}
+                    {#if uiConfig?.is_admin}
+                      <hr />
+                      <button onclick={() => openBulkEditModal()}>
+                        <Icon name="edit" size={15} />
+                        <span>Edit Metadata ({artistAllSelCount})</span>
+                      </button>
+                      <button onclick={() => { bulkRenameTracks = selTracks; showBulkMenu = false; }}>
+                        <Icon name="edit" size={15} />
+                        <span>Rename ({artistAllSelCount})</span>
+                      </button>
+                    {/if}
+                  </div>
+                {/if}
+              </div>
+            </div>
           {/if}
         </div>
         {#each artistAllTracks as tr, idx}
@@ -3546,6 +3725,15 @@
       onPlaylistShare={() => openShareModal(cm.item)}
       onOpenArt={() => openArtModal(cm.kind as any, cm.item.id, cm.item.art_id ?? null)}
       onOpenLogo={cm.kind === 'artist' ? () => openLogoModal(cm.item) : null}
+      onTrackInfo={cm.kind === 'track' ? async () => {
+        trackInfoModal = { info: null, loading: true, error: null };
+        try {
+          const info = await api.trackInfo(cm.item.id);
+          trackInfoModal = { info, loading: false, error: null };
+        } catch {
+          trackInfoModal = { info: null, loading: false, error: 'Failed to load track info.' };
+        }
+      } : null}
       onAlbumPlayNext={async () => {
         const tracksToAdd = await resolveAlbumTracks(cm.item.id);
         insertPlayNext(tracksToAdd);
@@ -3710,6 +3898,31 @@
         await loadTabData();
       }}
       onClose={() => (logoModal = null)}
+    />
+  {/if}
+
+  <!-- Track Info Modal -->
+  {#if trackInfoModal}
+    <TrackInfoModal
+      info={trackInfoModal.info}
+      loading={trackInfoModal.loading}
+      error={trackInfoModal.error}
+      {formatDuration}
+      onClose={() => (trackInfoModal = null)}
+    />
+  {/if}
+
+  <!-- Bulk Rename Modal -->
+  {#if bulkRenameTracks}
+    <BulkRenameModal
+      tracks={bulkRenameTracks}
+      onDone={async (count) => {
+        bulkRenameTracks = null;
+        showToast(`Renamed ${count} track${count === 1 ? '' : 's'}`);
+        await loadScreenData(currentScreen, { preserveExisting: true });
+        await loadTabData();
+      }}
+      onClose={() => (bulkRenameTracks = null)}
     />
   {/if}
 

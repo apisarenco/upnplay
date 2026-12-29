@@ -164,6 +164,7 @@ pub fn build_api_router_with_external(state: AppState, force_external: bool) -> 
         .route("/api/files", get(library::get_files))
         .route("/api/files/tracks", post(library::get_files_tracks))
         .route("/api/tracks/{id}/played", post(library::mark_track_played))
+        .route("/api/tracks/{id}/info", get(library::get_track_info))
         .route("/api/search", get(library::search))
         .route("/api/art/{id}", get(library::serve_art))
         .route("/api/scan/refresh", post(library::trigger_refresh))

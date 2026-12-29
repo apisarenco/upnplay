@@ -19,6 +19,7 @@
     onPlaylistShare,
     onOpenArt,
     onOpenLogo = null,
+    onTrackInfo = null,
     onAlbumPlayNext,
     onAlbumPlayLast,
     onAlbumAddToPlaylist,
@@ -45,6 +46,7 @@
     onPlaylistShare: () => void;
     onOpenArt: () => void;
     onOpenLogo?: (() => void) | null;
+    onTrackInfo?: (() => void) | null;
     onAlbumPlayNext: () => void;
     onAlbumPlayLast: () => void;
     onAlbumAddToPlaylist: () => void;
@@ -155,6 +157,12 @@
       <button onclick={() => { onOpenAlbum(item.album_id); }}>
         <Icon name="album" size={15} />
         <span>View Album</span>
+      </button>
+    {/if}
+    {#if onTrackInfo}
+      <button onclick={() => { onTrackInfo(); onClose(); }}>
+        <Icon name="info" size={15} />
+        <span>Info</span>
       </button>
     {/if}
   {/if}
