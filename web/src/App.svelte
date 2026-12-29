@@ -2141,6 +2141,10 @@
       selectedCandidate: '',
       selectedPlugin: '',
       queryingPlugin: false,
+      pluginOptions: [],
+      selectedPluginOptionIndex: null,
+      pluginPermalink: null,
+      pluginResultName: null,
       saving: false,
       error: null,
     };
@@ -2181,6 +2185,7 @@
     artModal.previewUrl = objectUrl;
     artModal.pendingSource = { kind: 'file', file, objectUrl };
     artModal.selectedCandidate = '';
+    artModal.selectedPluginOptionIndex = null;
     artModal.error = null;
   }
 
@@ -2195,6 +2200,7 @@
       artModal.previewUrl = api.artProxyUrl(trimmed);
       artModal.pendingSource = { kind: 'url', url: trimmed };
       artModal.selectedCandidate = '';
+      artModal.selectedPluginOptionIndex = null;
       artModal.error = null;
     }
   }
@@ -2208,6 +2214,28 @@
     }
     artModal.previewUrl = api.artCandidatePreviewUrl(cid);
     artModal.pendingSource = { kind: 'candidate', id: cid };
+    artModal.selectedPluginOptionIndex = null;
+    artModal.error = null;
+  }
+
+  function selectArtPluginOption(index: number) {
+    if (!artModal) return;
+    const opt = artModal.pluginOptions[index];
+    if (!opt) return;
+    if (artModal.pendingSource?.kind === 'file') {
+      URL.revokeObjectURL(artModal.pendingSource.objectUrl);
+    }
+    if (opt.url) {
+      artModal.previewUrl = api.artProxyUrl(opt.url);
+      artModal.pendingSource = { kind: 'url', url: opt.url };
+    } else if (opt.data_url) {
+      artModal.previewUrl = opt.data_url;
+      artModal.pendingSource = { kind: 'data_url', data_url: opt.data_url };
+    } else {
+      return;
+    }
+    artModal.selectedCandidate = '';
+    artModal.selectedPluginOptionIndex = index;
     artModal.error = null;
   }
 
@@ -2215,24 +2243,38 @@
     if (!artModal || !artModal.selectedPlugin || artModal.queryingPlugin) return;
     artModal.queryingPlugin = true;
     artModal.error = null;
+    const pluginName = artModal.selectedPlugin;
+    const pluginLabel =
+      adminPlugins.find((p) => p.name === pluginName)?.display_name || pluginName;
     try {
-      const res = await api.queryPluginArt(artModal.kind, artModal.id, artModal.selectedPlugin);
+      const res = await api.queryPluginArt(artModal.kind, artModal.id, pluginName);
       if (!artModal) return;
-      if (res.found && res.art_url) {
-        if (artModal.pendingSource?.kind === 'file') {
-          URL.revokeObjectURL(artModal.pendingSource.objectUrl);
-        }
-        artModal.previewUrl = api.artProxyUrl(res.art_url);
-        artModal.pendingSource = { kind: 'url', url: res.art_url };
-        artModal.selectedCandidate = '';
-      } else if (res.found && res.data_url) {
-        if (artModal.pendingSource?.kind === 'file') {
-          URL.revokeObjectURL(artModal.pendingSource.objectUrl);
-        }
-        artModal.previewUrl = res.data_url;
-        artModal.pendingSource = { kind: 'data_url', data_url: res.data_url };
-        artModal.selectedCandidate = '';
+      const opts = res.options ?? [];
+      if (res.found && opts.length > 0) {
+        artModal.pluginOptions = opts;
+        artModal.pluginPermalink = res.permalink ?? null;
+        artModal.pluginResultName = pluginLabel;
+        selectArtPluginOption(0);
+      } else if (res.found && (res.art_url || res.data_url)) {
+        artModal.pluginOptions = [
+          {
+            url: res.art_url,
+            data_url: res.data_url,
+            preview_url: null,
+            label: null,
+            width: null,
+            height: null,
+            likes: null,
+          },
+        ];
+        artModal.pluginPermalink = res.permalink ?? null;
+        artModal.pluginResultName = pluginLabel;
+        selectArtPluginOption(0);
       } else {
+        artModal.pluginOptions = [];
+        artModal.selectedPluginOptionIndex = null;
+        artModal.pluginPermalink = null;
+        artModal.pluginResultName = null;
         artModal.error = 'No art returned by this plugin.';
       }
     } catch {
@@ -3682,6 +3724,7 @@
       onUrlInput={onArtUrlInput}
       onCandidateSelected={onArtCandidateSelected}
       onQueryPlugin={queryArtFromPlugin}
+      onSelectPluginOption={selectArtPluginOption}
       onSave={saveArtModal}
       onClose={closeArtModal}
     />
@@ -4133,6 +4176,15 @@
     }
     .detail-header .bulk-buttons {
       justify-content: center;
+    }
+    .artist-title-with-logo {
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      gap: 8px;
+    }
+    .artist-logo {
+      margin: 0 auto;
     }
   }
   .detail-info h1 {

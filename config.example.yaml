@@ -106,6 +106,10 @@ plugins:
   # musicbrainz:
   #   enabled: true
   #   contact: "https://github.com/apisarenco/upnplay"
-  # fanarttv:
-  #   enabled: true
-  #   api_key: ""
+  fanarttv:
+    enabled: true
+    auto_mode: "full"
+    # Free Project API key from https://fanart.tv/get-an-api-key/
+    api_key: ""
+    # Optional Personal API key for faster access to newly uploaded artwork
+    # client_key: ""

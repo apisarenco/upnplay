@@ -23,10 +23,12 @@ RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
     echo "" > src/lib.rs && \
     echo "fn main() {}" > src/main.rs && \
     echo "fn main() {}" > src/bin/plugin_discogs.rs && \
+    echo "fn main() {}" > src/bin/plugin_fanarttv.rs && \
     cargo build --release --bins && \
     rm -rf src \
       target/release/upnplay \
       target/release/upnplay-plugin-discogs \
+      target/release/upnplay-plugin-fanarttv \
       target/release/deps/upnplay* \
       target/release/deps/libupnplay* \
       target/release/.fingerprint/upnplay-*
@@ -45,6 +47,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 WORKDIR /app
 COPY --from=rust-builder /app/target/release/upnplay /usr/local/bin/upnplay
 COPY --from=rust-builder /app/target/release/upnplay-plugin-discogs /usr/local/share/upnplay/plugins/upnplay-plugin-discogs
+COPY --from=rust-builder /app/target/release/upnplay-plugin-fanarttv /usr/local/share/upnplay/plugins/upnplay-plugin-fanarttv
 COPY config.example.yaml /etc/upnplay/config.yaml
 
 EXPOSE 8080/tcp

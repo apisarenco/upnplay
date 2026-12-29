@@ -1196,11 +1196,110 @@ pub struct QueryPluginArtReq {
 }
 
 #[derive(Serialize)]
+pub struct PluginArtOptionDto {
+    pub url: Option<String>,
+    pub data_url: Option<String>,
+    pub preview_url: Option<String>,
+    pub label: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub likes: Option<i64>,
+}
+
+#[derive(Serialize)]
 pub struct QueryPluginArtResp {
     pub found: bool,
     pub art_url: Option<String>,
     pub data_url: Option<String>,
     pub permalink: Option<String>,
+    pub options: Vec<PluginArtOptionDto>,
+}
+
+fn build_plugin_media_response(
+    primary_url: Option<&str>,
+    primary_path: Option<&str>,
+    primary_mime: Option<&str>,
+    fallback_mime: &str,
+    raw_options: &[crate::plugins::PluginMediaOption],
+    permalink: Option<String>,
+) -> QueryPluginArtResp {
+    let mut options: Vec<PluginArtOptionDto> = Vec::new();
+    let mut seen_urls = std::collections::HashSet::<String>::new();
+
+    for opt in raw_options {
+        let u = opt.url.trim();
+        if !(u.starts_with("http://") || u.starts_with("https://")) {
+            continue;
+        }
+        if !seen_urls.insert(u.to_string()) {
+            continue;
+        }
+        let preview_url = opt
+            .preview_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+            .map(ToString::to_string);
+        options.push(PluginArtOptionDto {
+            url: Some(u.to_string()),
+            data_url: None,
+            preview_url,
+            label: opt.label.clone(),
+            width: opt.width,
+            height: opt.height,
+            likes: opt.likes,
+        });
+    }
+
+    if let Some(u) = primary_url.map(str::trim)
+        && (u.starts_with("http://") || u.starts_with("https://"))
+        && seen_urls.insert(u.to_string())
+    {
+        options.insert(
+            0,
+            PluginArtOptionDto {
+                url: Some(u.to_string()),
+                data_url: None,
+                preview_url: None,
+                label: None,
+                width: None,
+                height: None,
+                likes: None,
+            },
+        );
+    }
+
+    let mut data_url: Option<String> = None;
+    if options.is_empty()
+        && let Some(p) = primary_path
+        && let Ok(bytes) = std::fs::read(p)
+        && !bytes.is_empty()
+    {
+        let mime = primary_mime.unwrap_or(fallback_mime);
+        let b64 = encode_base64(&bytes);
+        let du = format!("data:{mime};base64,{b64}");
+        options.push(PluginArtOptionDto {
+            url: None,
+            data_url: Some(du.clone()),
+            preview_url: None,
+            label: None,
+            width: None,
+            height: None,
+            likes: None,
+        });
+        data_url = Some(du);
+    }
+
+    let art_url = options.first().and_then(|o| o.url.clone());
+    let found = !options.is_empty();
+
+    QueryPluginArtResp {
+        found,
+        art_url,
+        data_url,
+        permalink,
+        options,
+    }
 }
 
 pub async fn query_plugin_art(
@@ -1234,40 +1333,18 @@ pub async fn query_plugin_art(
             art_url: None,
             data_url: None,
             permalink: None,
+            options: Vec::new(),
         }));
     };
 
-    if let Some(ref url) = resp.art_url
-        && (url.starts_with("http://") || url.starts_with("https://"))
-    {
-        return Ok(Json(QueryPluginArtResp {
-            found: true,
-            art_url: Some(url.clone()),
-            data_url: None,
-            permalink: resp.permalink,
-        }));
-    }
-
-    if let Some(ref art_p) = resp.art_path
-        && let Ok(bytes) = std::fs::read(art_p)
-        && !bytes.is_empty()
-    {
-        let mime = resp.art_mime.as_deref().unwrap_or("image/jpeg");
-        let b64 = encode_base64(&bytes);
-        return Ok(Json(QueryPluginArtResp {
-            found: true,
-            art_url: None,
-            data_url: Some(format!("data:{mime};base64,{b64}")),
-            permalink: resp.permalink,
-        }));
-    }
-
-    Ok(Json(QueryPluginArtResp {
-        found: false,
-        art_url: None,
-        data_url: None,
-        permalink: resp.permalink,
-    }))
+    Ok(Json(build_plugin_media_response(
+        resp.art_url.as_deref(),
+        resp.art_path.as_deref(),
+        resp.art_mime.as_deref(),
+        "image/jpeg",
+        &resp.art_options,
+        resp.permalink,
+    )))
 }
 
 pub async fn upload_artist_logo(
@@ -1343,37 +1420,7 @@ pub async fn save_artist_logo_from_url(
     Json(body): Json<SaveArtistLogoUrlReq>,
 ) -> Result<StatusCode, StatusCode> {
     require_admin(&state, &jar).await?;
-    let trimmed = body.url.trim();
-    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let resp = client
-        .get(trimmed)
-        .send()
-        .await
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
-    if !resp.status().is_success() {
-        return Err(StatusCode::BAD_GATEWAY);
-    }
-    let mime = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("image/png")
-        .split(';')
-        .next()
-        .unwrap_or("image/png")
-        .trim()
-        .to_string();
-    let bytes = resp.bytes().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
-    if bytes.is_empty() {
-        return Err(StatusCode::BAD_GATEWAY);
-    }
+    let (bytes, mime) = fetch_remote_image(&body.url).await?;
 
     let art_dir = state.config.load().paths.art_cache_dir.clone();
     let art_id = store_art_asset(&state.db, &art_dir, &bytes, &mime, "plugin")
@@ -1409,40 +1456,18 @@ pub async fn query_plugin_artist_logo(
             art_url: None,
             data_url: None,
             permalink: None,
+            options: Vec::new(),
         }));
     };
 
-    if let Some(ref url) = resp.logo_url
-        && (url.starts_with("http://") || url.starts_with("https://"))
-    {
-        return Ok(Json(QueryPluginArtResp {
-            found: true,
-            art_url: Some(url.clone()),
-            data_url: None,
-            permalink: resp.permalink,
-        }));
-    }
-
-    if let Some(ref logo_p) = resp.logo_path
-        && let Ok(bytes) = std::fs::read(logo_p)
-        && !bytes.is_empty()
-    {
-        let mime = resp.logo_mime.as_deref().unwrap_or("image/png");
-        let b64 = encode_base64(&bytes);
-        return Ok(Json(QueryPluginArtResp {
-            found: true,
-            art_url: None,
-            data_url: Some(format!("data:{mime};base64,{b64}")),
-            permalink: resp.permalink,
-        }));
-    }
-
-    Ok(Json(QueryPluginArtResp {
-        found: false,
-        art_url: None,
-        data_url: None,
-        permalink: resp.permalink,
-    }))
+    Ok(Json(build_plugin_media_response(
+        resp.logo_url.as_deref(),
+        resp.logo_path.as_deref(),
+        resp.logo_mime.as_deref(),
+        "image/png",
+        &resp.logo_options,
+        resp.permalink,
+    )))
 }
 
 #[derive(Deserialize)]
@@ -1584,16 +1609,24 @@ pub(crate) async fn fetch_remote_image(url: &str) -> Result<(Vec<u8>, String), S
     }
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
-        .user_agent("UPnPlay/0.1.0")
+        .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
         .build()
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     let resp = client
         .get(trimmed)
+        .header(
+            reqwest::header::ACCEPT,
+            "image/png,image/webp,image/jpeg,image/*;q=0.8,*/*;q=0.5",
+        )
         .send()
         .await
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        .map_err(|e| {
+            tracing::warn!(url = %trimmed, error = %e, "remote image proxy request failed");
+            StatusCode::BAD_GATEWAY
+        })?;
     if !resp.status().is_success() {
+        tracing::warn!(url = %trimmed, status = %resp.status(), "remote image proxy returned non-200");
         return Err(StatusCode::BAD_GATEWAY);
     }
     let header_mime = resp
@@ -1601,15 +1634,23 @@ pub(crate) async fn fetch_remote_image(url: &str) -> Result<(Vec<u8>, String), S
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.split(';').next().unwrap_or(s).trim().to_string());
-    let bytes = resp.bytes().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let bytes = resp.bytes().await.map_err(|e| {
+        tracing::warn!(url = %trimmed, error = %e, "failed to read remote image body");
+        StatusCode::BAD_GATEWAY
+    })?;
     if bytes.is_empty() || bytes.len() > 15 * 1024 * 1024 {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let guessed = image::guess_format(&bytes).ok().map(|f| f.to_mime_type().to_string());
-    let mime = match (header_mime, guessed) {
-        (Some(m), _) if m.starts_with("image/") => m,
-        (_, Some(g)) => g,
-        _ => return Err(StatusCode::BAD_REQUEST),
+    let guessed = image::guess_format(&bytes)
+        .ok()
+        .map(|f| f.to_mime_type().to_string());
+    let mime = match (guessed, header_mime) {
+        (Some(g), _) => g,
+        (None, Some(m)) if m.starts_with("image/") => m,
+        _ => {
+            tracing::warn!(url = %trimmed, "remote image payload is not a recognized image format");
+            return Err(StatusCode::BAD_REQUEST);
+        }
     };
     Ok((bytes.to_vec(), mime))
 }

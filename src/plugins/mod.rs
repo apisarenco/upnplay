@@ -149,6 +149,21 @@ pub struct PluginEntityMetadata {
     pub genres: Vec<String>,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct PluginMediaOption {
+    pub url: String,
+    #[serde(default)]
+    pub preview_url: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub likes: Option<i64>,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct PluginQueryResponse {
     pub matched: Option<bool>,
@@ -159,9 +174,13 @@ pub struct PluginQueryResponse {
     pub art_path: Option<String>,
     pub art_url: Option<String>,
     pub art_mime: Option<String>,
+    #[serde(default)]
+    pub art_options: Vec<PluginMediaOption>,
     pub logo_path: Option<String>,
     pub logo_url: Option<String>,
     pub logo_mime: Option<String>,
+    #[serde(default)]
+    pub logo_options: Vec<PluginMediaOption>,
     pub permalink: Option<String>,
     #[serde(default)]
     pub resolved_inputs: serde_json::Value,
@@ -836,6 +855,41 @@ async fn query_with_cache(
     Ok(Some(resp))
 }
 
+async fn fetch_remote_image(
+    http: &reqwest::Client,
+    url: &str,
+    default_mime: Option<&str>,
+    fallback_mime: &str,
+) -> Option<(Vec<u8>, String)> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return None;
+    }
+    match http.get(url).send().await {
+        Ok(r) if r.status().is_success() => {
+            let mime = r
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.split(';').next().unwrap_or(s).trim().to_string())
+                .or_else(|| default_mime.map(ToString::to_string))
+                .unwrap_or_else(|| fallback_mime.to_string());
+            if let Ok(bytes) = r.bytes().await
+                && !bytes.is_empty()
+                && bytes.len() <= MAX_REMOTE_ART_BYTES
+            {
+                return Some((bytes.to_vec(), mime));
+            }
+        }
+        Ok(r) => {
+            warn!(url = %url, status = %r.status(), "failed to download plugin image url");
+        }
+        Err(e) => {
+            warn!(url = %url, error = %e, "error downloading plugin image url");
+        }
+    }
+    None
+}
+
 async fn fetch_plugin_art(
     http: &reqwest::Client,
     resp: &PluginQueryResponse,
@@ -851,32 +905,38 @@ async fn fetch_plugin_art(
         return Some((bytes, mime));
     }
 
-    if let Some(ref url) = resp.art_url
-        && (url.starts_with("https://") || url.starts_with("http://"))
+    let url = resp
+        .art_url
+        .as_deref()
+        .or_else(|| resp.art_options.first().map(|o| o.url.as_str()));
+    if let Some(url) = url {
+        return fetch_remote_image(http, url, resp.art_mime.as_deref(), "image/jpeg").await;
+    }
+
+    None
+}
+
+async fn fetch_plugin_logo(
+    http: &reqwest::Client,
+    resp: &PluginQueryResponse,
+) -> Option<(Vec<u8>, String)> {
+    if let Some(ref logo_p) = resp.logo_path
+        && let Ok(bytes) = std::fs::read(logo_p)
+        && !bytes.is_empty()
     {
-        match http.get(url).send().await {
-            Ok(r) if r.status().is_success() => {
-                let mime = r
-                    .headers()
-                    .get(reqwest::header::CONTENT_TYPE)
-                    .and_then(|v| v.to_str().ok())
-                    .map(|s| s.split(';').next().unwrap_or(s).trim().to_string())
-                    .or_else(|| resp.art_mime.clone())
-                    .unwrap_or_else(|| "image/jpeg".to_string());
-                if let Ok(bytes) = r.bytes().await
-                    && !bytes.is_empty()
-                    && bytes.len() <= MAX_REMOTE_ART_BYTES
-                {
-                    return Some((bytes.to_vec(), mime));
-                }
-            }
-            Ok(r) => {
-                warn!(url = %url, status = %r.status(), "failed to download plugin art_url");
-            }
-            Err(e) => {
-                warn!(url = %url, error = %e, "error downloading plugin art_url");
-            }
-        }
+        let mime = resp
+            .logo_mime
+            .clone()
+            .unwrap_or_else(|| "image/png".to_string());
+        return Some((bytes, mime));
+    }
+
+    let url = resp
+        .logo_url
+        .as_deref()
+        .or_else(|| resp.logo_options.first().map(|o| o.url.as_str()));
+    if let Some(url) = url {
+        return fetch_remote_image(http, url, resp.logo_mime.as_deref(), "image/png").await;
     }
 
     None
@@ -930,6 +990,9 @@ async fn plugin_can_fill_missing(
     let provides_art = provides
         .map(|v| v.is_empty() || v.iter().any(|s| s == "art"))
         .unwrap_or(true);
+    let provides_logo = provides
+        .map(|v| v.iter().any(|s| s == "logo"))
+        .unwrap_or(false);
     let provides_meta = provides
         .map(|v| v.is_empty() || v.iter().any(|s| s == "metadata"))
         .unwrap_or(true);
@@ -953,9 +1016,10 @@ async fn plugin_can_fill_missing(
             (provides_art && missing_art) || (provides_meta && missing_meta)
         }
         "artist" => {
-            let row: Option<(bool, bool)> = sqlx::query_as(
+            let row: Option<(bool, bool, bool)> = sqlx::query_as(
                 "SELECT
                     (art_id IS NULL AND override_art_id IS NULL),
+                    (logo_art_id IS NULL),
                     (bio IS NULL OR country IS NULL OR active_years IS NULL OR genres IS NULL)
                  FROM artists WHERE id = ?",
             )
@@ -964,10 +1028,12 @@ async fn plugin_can_fill_missing(
             .await
             .ok()
             .flatten();
-            let Some((missing_art, missing_meta)) = row else {
+            let Some((missing_art, missing_logo, missing_meta)) = row else {
                 return false;
             };
-            (provides_art && missing_art) || (provides_meta && missing_meta)
+            (provides_art && missing_art)
+                || (provides_logo && missing_logo)
+                || (provides_meta && missing_meta)
         }
         _ => true,
     }
@@ -1140,6 +1206,30 @@ async fn apply_plugin_response(
                      WHERE id = ? AND override_art_id IS NULL",
                 )
                 .bind(aid)
+                .bind(entity_id)
+                .execute(&db.write)
+                .await;
+            }
+
+            let has_logo: bool = sqlx::query_scalar::<_, i64>(
+                "SELECT 1 FROM artists WHERE id = ? AND logo_art_id IS NOT NULL",
+            )
+            .bind(entity_id)
+            .fetch_optional(&db.read)
+            .await
+            .ok()
+            .flatten()
+            .is_some();
+            if !has_logo
+                && let Some((bytes, mime)) = fetch_plugin_logo(http, resp).await
+                && let Ok(logo_aid) =
+                    store_art_asset(db, &cfg.paths.art_cache_dir, &bytes, &mime, "plugin").await
+            {
+                let _ = sqlx::query(
+                    "UPDATE artists SET logo_art_id = ?, updated_at = datetime('now')
+                     WHERE id = ? AND logo_art_id IS NULL",
+                )
+                .bind(logo_aid)
                 .bind(entity_id)
                 .execute(&db.write)
                 .await;

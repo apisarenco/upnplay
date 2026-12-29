@@ -206,11 +206,22 @@ export interface ArtCandidateDto {
   mime: string;
 }
 
+export interface PluginArtOptionDto {
+  url: string | null;
+  data_url: string | null;
+  preview_url: string | null;
+  label: string | null;
+  width: number | null;
+  height: number | null;
+  likes: number | null;
+}
+
 export interface QueryPluginArtResp {
   found: boolean;
   art_url: string | null;
   data_url: string | null;
   permalink: string | null;
+  options: PluginArtOptionDto[];
 }
 
 export interface ArtistDetailDto {
@@ -552,7 +563,7 @@ export const api = {
       body: JSON.stringify({ url }),
     }),
   queryPluginArtistLogo: (id: number, pluginName: string) =>
-    req<{ found: boolean; art_url: string | null; data_url: string | null; permalink: string | null }>(
+    req<QueryPluginArtResp>(
       `/api/admin/artists/${id}/logo/query-plugin`,
       { method: 'POST', body: JSON.stringify({ plugin_name: pluginName }) },
     ),

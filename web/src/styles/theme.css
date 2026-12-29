@@ -431,6 +431,12 @@ select {
   max-width: 680px;
 }
 
+.modal.content-wide {
+  width: min(1120px, 96vw);
+  max-width: 1120px;
+  max-height: calc(100vh - 110px);
+}
+
 .modal-header {
   display: flex;
   align-items: center;

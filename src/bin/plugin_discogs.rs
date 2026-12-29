@@ -190,6 +190,7 @@ async fn query_album(client: &reqwest::Client, payload: &Value) -> Result<Value>
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
     let mut art_url = pick_best_image(&detail);
+    let mut art_options = collect_image_options(&detail);
     let mut label = detail
         .pointer("/labels/0/name")
         .and_then(|v| v.as_str())
@@ -233,6 +234,9 @@ async fn query_album(client: &reqwest::Client, payload: &Value) -> Result<Value>
     {
         if art_url.is_none() {
             art_url = pick_best_image(&rel);
+        }
+        if art_options.is_empty() {
+            art_options = collect_image_options(&rel);
         }
         if label.is_none() {
             label = rel
@@ -305,6 +309,7 @@ async fn query_album(client: &reqwest::Client, payload: &Value) -> Result<Value>
         "title": title,
         "year": year,
         "art_url": art_url,
+        "art_options": art_options,
         "permalink": permalink,
         "resolved_inputs": {
             "release_id": resolved_key
@@ -408,6 +413,7 @@ async fn query_artist(client: &reqwest::Client, payload: &Value) -> Result<Value
     };
 
     let art_url = pick_best_image(&detail);
+    let art_options = collect_image_options(&detail);
     let bio = detail
         .get("profile")
         .and_then(|v| v.as_str())
@@ -422,6 +428,7 @@ async fn query_artist(client: &reqwest::Client, payload: &Value) -> Result<Value
     Ok(json!({
         "matched": true,
         "art_url": art_url,
+        "art_options": art_options,
         "permalink": permalink,
         "resolved_inputs": {
             "artist_id": id.to_string()
@@ -483,6 +490,49 @@ fn pick_best_image(detail: &Value) -> Option<String> {
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
+}
+
+fn collect_image_options(detail: &Value) -> Vec<Value> {
+    let Some(images) = detail.get("images").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut ordered: Vec<&Value> = images
+        .iter()
+        .filter(|img| img.get("type").and_then(|v| v.as_str()) == Some("primary"))
+        .collect();
+    ordered.extend(
+        images
+            .iter()
+            .filter(|img| img.get("type").and_then(|v| v.as_str()) != Some("primary")),
+    );
+
+    ordered
+        .into_iter()
+        .filter_map(|img| {
+            let uri = img.get("uri").and_then(|v| v.as_str())?.trim();
+            if !(uri.starts_with("http://") || uri.starts_with("https://")) {
+                return None;
+            }
+            let preview_url = img
+                .get("uri150")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| s.starts_with("http://") || s.starts_with("https://"));
+            let label = match img.get("type").and_then(|v| v.as_str()) {
+                Some("primary") => "Primary",
+                _ => "Secondary",
+            };
+            let width = img.get("width").and_then(|v| v.as_u64());
+            let height = img.get("height").and_then(|v| v.as_u64());
+            Some(json!({
+                "url": uri,
+                "preview_url": preview_url,
+                "label": label,
+                "width": width,
+                "height": height,
+            }))
+        })
+        .collect()
 }
 
 fn extract_discogs_catno(detail: &Value) -> Option<String> {
