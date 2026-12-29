@@ -169,6 +169,11 @@
     confirmInput: string;
     deleting: boolean;
   } | null>(null);
+  let bulkEditModal = $state<{
+    trackIds: number[];
+    discNumber: string;
+    saving: boolean;
+  } | null>(null);
   let discModal = $state<{
     albumId: number;
     disc: number;
@@ -216,7 +221,8 @@
         discModal ||
         dupModal ||
         encodingModal ||
-        deleteModal,
+        deleteModal ||
+        bulkEditModal,
     ),
   );
 
@@ -1845,6 +1851,35 @@
     }
   }
 
+  function openBulkEditModal() {
+    const trackIds = Array.from(selectedTrackIds);
+    if (!trackIds.length) return;
+    bulkEditModal = { trackIds, discNumber: '', saving: false };
+  }
+
+  async function submitBulkEdit(e: Event) {
+    e.preventDefault();
+    if (!bulkEditModal || bulkEditModal.saving) return;
+    const raw = String(bulkEditModal.discNumber ?? '').trim();
+    const disc = Number(raw);
+    if (!Number.isInteger(disc) || disc < 1) {
+      showToast('Enter a valid disc number (1 or higher)');
+      return;
+    }
+    bulkEditModal.saving = true;
+    const ids = bulkEditModal.trackIds;
+    try {
+      await Promise.all(ids.map((id) => api.editTrack(id, { disc_number: disc })));
+      bulkEditModal = null;
+      selectedTrackIds = new Set();
+      showToast(`Moved ${ids.length} ${ids.length === 1 ? 'track' : 'tracks'} to Disk ${disc}`);
+      await loadScreenData(currentScreen, { preserveExisting: true });
+    } catch {
+      if (bulkEditModal) bulkEditModal.saving = false;
+      showToast('Failed to update selected tracks');
+    }
+  }
+
   async function submitEncoding(e: Event) {
     e.preventDefault();
     if (!encodingModal) return;
@@ -2208,6 +2243,16 @@
               {/each}
             </div>
             {#if uiConfig?.features.admin_ui}
+              {#if uiConfig.is_admin && selectedTrackIds.size > 0}
+                <hr />
+                <button onclick={() => {
+                  openBulkEditModal();
+                  showHamburger = false;
+                }}>
+                  <Icon name="edit" size={15} />
+                  <span>Mark as Disk # ({selectedTrackIds.size})</span>
+                </button>
+              {/if}
               {#if uiConfig.is_admin && ((currentScreen.kind === 'album' && albumDetail) || (currentScreen.kind === 'artist' && artistDetail))}
                 {@const activeKind = currentScreen.kind === 'album' ? 'album' : 'artist'}
                 {@const activeItem = currentScreen.kind === 'album' ? albumDetail!.album : artistDetail!.artist}
@@ -3373,6 +3418,15 @@
 
       {#if uiConfig?.is_admin && contextMenu.kind !== 'playlist'}
         {#if contextMenu.kind === 'track' || contextMenu.kind === 'album'}<hr />{/if}
+        {#if contextMenu.kind === 'track' && selectedTrackIds.size > 1 && selectedTrackIds.has(contextMenu.item.id)}
+          <button onclick={() => {
+            openBulkEditModal();
+            contextMenu = null;
+          }}>
+            <Icon name="edit" size={15} />
+            <span>Mark as Disk # ({selectedTrackIds.size})</span>
+          </button>
+        {/if}
         <button onclick={() => {
           openEditModal(contextMenu!.kind as any, contextMenu!.item);
           contextMenu = null;
@@ -3640,6 +3694,65 @@
         <div class="modal-actions">
           <button type="button" class="pill-btn" onclick={() => (editModal = null)}>Cancel</button>
           <button type="submit" class="pill-btn primary">Save</button>
+        </div>
+      </form>
+    </div>
+  {/if}
+
+  <!-- Bulk Mark as Disk # Modal -->
+  {#if bulkEditModal}
+    {@const discTrimmed = String(bulkEditModal.discNumber ?? '').trim()}
+    <div
+      class="modal-backdrop"
+      onpointerdown={onBackdropPointerDown}
+      onclick={(e) =>
+        handleBackdropClick(
+          e,
+          () => (bulkEditModal = null),
+          Boolean(discTrimmed || bulkEditModal?.saving),
+        )}
+    >
+      <form class="modal" role="dialog" aria-modal="true" onclick={(e) => e.stopPropagation()} onsubmit={submitBulkEdit}>
+        <div class="modal-header">
+          <h3>Mark as Disk # ({bulkEditModal.trackIds.length})</h3>
+          <button
+            type="button"
+            class="circle-btn sm"
+            aria-label="Close"
+            disabled={bulkEditModal.saving}
+            onclick={() => (bulkEditModal = null)}
+          >
+            <Icon name="close" size={15} />
+          </button>
+        </div>
+        <p class="modal-desc">
+          Move {bulkEditModal.trackIds.length} selected {bulkEditModal.trackIds.length === 1 ? 'track' : 'tracks'} to:
+        </p>
+        <input
+          type="number"
+          min="1"
+          step="1"
+          placeholder="Disk # (e.g. 1, 2)"
+          required
+          disabled={bulkEditModal.saving}
+          bind:value={bulkEditModal.discNumber}
+        />
+        <div class="modal-actions">
+          <button
+            type="button"
+            class="pill-btn"
+            disabled={bulkEditModal.saving}
+            onclick={() => (bulkEditModal = null)}
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            class="pill-btn primary"
+            disabled={bulkEditModal.saving || !discTrimmed}
+          >
+            {bulkEditModal.saving ? 'Saving…' : 'Save'}
+          </button>
         </div>
       </form>
     </div>
