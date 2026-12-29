@@ -75,6 +75,7 @@
   let sortDir = $state<'asc' | 'desc'>('asc');
   let searchQuery = $state<string>('');
   let searchResults = $state<SearchResultDto | null>(null);
+  let searchReqId = 0;
   let searchTimer: number | undefined;
 
   type RouteState = {
@@ -509,10 +510,18 @@
     }
   }
 
+  function clearSearch() {
+    window.clearTimeout(searchTimer);
+    searchReqId += 1;
+    searchQuery = '';
+    searchResults = null;
+  }
+
   async function navigate(
     screen: Screen,
     opts: { replace?: boolean; tab?: string; filesFolder?: string | null; filesPath?: string } = {},
   ) {
+    clearSearch();
     contextMenu = null;
     selectedTrackIds = new Set();
     selectedDirKeys = new Set();
@@ -567,6 +576,7 @@
   }
 
   async function onPopState(ev: PopStateEvent) {
+    clearSearch();
     contextMenu = null;
     showHamburger = false;
     showCastPicker = false;
@@ -595,6 +605,7 @@
   }
 
   function selectTab(tab: string) {
+    clearSearch();
     sortField = tab === 'artists' ? 'name' : 'title';
     sortDir = 'asc';
     if (tab === 'files') {
@@ -614,12 +625,18 @@
 
   function onSearchInput() {
     window.clearTimeout(searchTimer);
-    if (!searchQuery.trim()) {
+    const q = searchQuery.trim();
+    if (!q) {
+      searchReqId += 1;
       searchResults = null;
       return;
     }
+    const reqId = ++searchReqId;
     searchTimer = window.setTimeout(async () => {
-      searchResults = await api.search(searchQuery);
+      const res = await api.search(q);
+      if (reqId === searchReqId) {
+        searchResults = res;
+      }
     }, 200);
   }
 
@@ -2641,6 +2658,24 @@
     {#if searchResults}
       <section in:fade={{ duration: 180 }}>
         <h2>Search Results</h2>
+        {#if !searchResults.artists.length && !searchResults.albums.length && !searchResults.playlists.length && !searchResults.tracks.length}
+          <p class="detail-sub">No results found.</p>
+        {/if}
+
+        {#if searchResults.artists.length}
+          <h3>Artists</h3>
+          <div class="tile-grid">
+            {#each searchResults.artists as ar (ar.id)}
+              <ArtistTile
+                artist={ar}
+                showMenu={hasContextMenuItems('artist')}
+                onOpenArtist={() => navigate({ kind: 'artist', id: ar.id })}
+                onOpenMenu={(e) => openMenu(e, 'artist', ar)}
+              />
+            {/each}
+          </div>
+        {/if}
+
         {#if searchResults.albums.length}
           <h3>Albums</h3>
           <div class="tile-grid">
@@ -2648,12 +2683,29 @@
               <AlbumTile
                 album={al}
                 hideEmptySub={true}
-                onOpenAlbum={() => { searchQuery = ''; searchResults = null; navigate({ kind: 'album', id: al.id }); }}
-                onOpenArtist={(id) => { searchQuery = ''; searchResults = null; navigate({ kind: 'artist', id }); }}
+                showMenu={hasContextMenuItems('album')}
+                onOpenAlbum={() => navigate({ kind: 'album', id: al.id })}
+                onOpenArtist={(id) => navigate({ kind: 'artist', id })}
+                onOpenMenu={(e) => openMenu(e, 'album', al)}
               />
             {/each}
           </div>
         {/if}
+
+        {#if uiConfig?.features.playlists && searchResults.playlists.length}
+          <h3>Playlists</h3>
+          <div class="tile-grid">
+            {#each searchResults.playlists as pl (pl.id)}
+              <PlaylistTile
+                playlist={pl}
+                showMenu={hasContextMenuItems('playlist')}
+                onOpenPlaylist={() => navigate({ kind: 'playlist', id: pl.id })}
+                onOpenMenu={(e) => openMenu(e, 'playlist', pl)}
+              />
+            {/each}
+          </div>
+        {/if}
+
         {#if searchResults.tracks.length}
           <div class="section-row">
             <h3>Tracks</h3>
@@ -2675,11 +2727,7 @@
               {isPlaying}
               showArtists={true}
               subSuffix={`${tr.album_title}${tr.year ? ` | ${tr.year}` : ''}`}
-              onOpenArtist={(id) => {
-                searchQuery = '';
-                searchResults = null;
-                navigate({ kind: 'artist', id });
-              }}
+              onOpenArtist={(id) => navigate({ kind: 'artist', id })}
               showFavorite={Boolean(uiConfig?.features.favorites)}
               showCheckbox={selectedTrackIds.size > 0}
               selected={selectedTrackIds.has(tr.id)}
@@ -3401,6 +3449,7 @@
             subSuffix={tr.album_title}
             subLine={tr.album_title}
             onOpenArtist={(id) => navigate({ kind: 'artist', id })}
+            onOpenAlbum={(id) => navigate({ kind: 'album', id })}
             showFavorite={Boolean(uiConfig?.features.favorites)}
             showCheckbox={selectedTrackIds.size > 0}
               selected={selectedTrackIds.has(tr.id)}
@@ -3538,6 +3587,7 @@
             subSuffix={tr.album_title}
             subLine={tr.album_title}
             onOpenArtist={(id) => navigate({ kind: 'artist', id })}
+            onOpenAlbum={(id) => navigate({ kind: 'album', id })}
             showFavorite={Boolean(uiConfig?.features.favorites)}
             showCheckbox={selectedTrackIds.size > 0}
               selected={selectedTrackIds.has(tr.id)}
@@ -4171,6 +4221,11 @@
     padding-bottom: 92px;
     max-width: 1120px;
     margin: 0 auto;
+  }
+  @media (max-width: 680px) {
+    .shell {
+      padding-bottom: 136px;
+    }
   }
   .sticky-chrome {
     position: sticky;

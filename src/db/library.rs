@@ -694,24 +694,18 @@ pub async fn search_library(
 
     let mut al_qb = QueryBuilder::new("");
     push_album_select(&mut al_qb, &user.username);
-    al_qb.push(" AND (COALESCE(al.override_title, al.cached_title) LIKE ");
+    al_qb.push(" AND COALESCE(al.override_title, al.cached_title) LIKE ");
     al_qb.push_bind(like.clone());
-    al_qb.push(" COLLATE NOCASE OR COALESCE(ar.override_name, ar.cached_name, '') LIKE ");
-    al_qb.push_bind(like.clone());
-    al_qb.push(" COLLATE NOCASE)");
+    al_qb.push(" COLLATE NOCASE");
     user.path_filter.push_sql(&mut al_qb, "mf");
     al_qb.push(" GROUP BY al.id ORDER BY sort_name COLLATE NOCASE ASC LIMIT 20");
     let albums: Vec<AlbumDto> = al_qb.build_query_as().fetch_all(&db.read).await?;
 
     let mut tr_qb = QueryBuilder::new("");
     push_track_select(&mut tr_qb, &user.username);
-    tr_qb.push(" AND (COALESCE(t.override_title, t.cached_title) LIKE ");
+    tr_qb.push(" AND COALESCE(t.override_title, t.cached_title) LIKE ");
     tr_qb.push_bind(like.clone());
-    tr_qb.push(" COLLATE NOCASE OR COALESCE(t.override_artist, ar.override_name, t.cached_artist) LIKE ");
-    tr_qb.push_bind(like.clone());
-    tr_qb.push(" COLLATE NOCASE OR EXISTS (SELECT 1 FROM track_artists ta JOIN artists tar ON tar.id = ta.artist_id WHERE ta.track_id = t.id AND COALESCE(tar.override_name, tar.cached_name) LIKE ");
-    tr_qb.push_bind(like.clone());
-    tr_qb.push(" COLLATE NOCASE))");
+    tr_qb.push(" COLLATE NOCASE");
     user.path_filter.push_sql(&mut tr_qb, "mf");
     tr_qb.push(" ORDER BY t.stream_count DESC LIMIT 50");
     let mut tracks: Vec<TrackDto> = tr_qb.build_query_as().fetch_all(&db.read).await?;
@@ -736,6 +730,7 @@ pub async fn search_library(
              LEFT JOIN media_files mf ON mf.id = t.media_file_id AND mf.missing = 0
              WHERE p.owner_username = ? AND p.title LIKE ? COLLATE NOCASE
              GROUP BY p.id
+             ORDER BY p.title COLLATE NOCASE ASC
              LIMIT 20",
         )
         .bind(&user.username)

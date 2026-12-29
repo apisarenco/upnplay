@@ -20,6 +20,7 @@
     onToggleFavorite,
     onToggleSelect = null,
     onOpenArtist = null,
+    onOpenAlbum = null,
     onOpenMenu,
     onOpenDuplicates = null,
     onRemove = null,
@@ -41,6 +42,7 @@
     onToggleFavorite: (e: MouseEvent) => void;
     onToggleSelect?: (() => void) | null;
     onOpenArtist?: ((artistId: number) => void) | null;
+    onOpenAlbum?: ((albumId: number) => void) | null;
     onOpenMenu: (e: MouseEvent) => void;
     onOpenDuplicates?: ((e: MouseEvent) => void) | null;
     onRemove?: ((e: MouseEvent) => void) | null;
@@ -177,11 +179,38 @@
           {/if}
         {/each}
         {#if subSuffix}
-          <span> | {subSuffix}</span>
+          <span> | </span>
+          {#if onOpenAlbum && track.album_id != null && subSuffix === track.album_title}
+            <a
+              class="row-artist-link"
+              href={`/albums/${track.album_id}`}
+              onclick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                onOpenAlbum(track.album_id!);
+              }}
+            >{subSuffix}</a>
+          {:else}
+            <span>{subSuffix}</span>
+          {/if}
         {/if}
       </div>
     {:else if subLine}
-      <div class="row-sub">{subLine}</div>
+      <div class="row-sub">
+        {#if onOpenAlbum && track.album_id != null && subLine === track.album_title}
+          <a
+            class="row-artist-link"
+            href={`/albums/${track.album_id}`}
+            onclick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              onOpenAlbum(track.album_id!);
+            }}
+          >{subLine}</a>
+        {:else}
+          {subLine}
+        {/if}
+      </div>
     {/if}
     {#if showTech}
       <div class="row-sub tabular">{formatTech(track)}</div>

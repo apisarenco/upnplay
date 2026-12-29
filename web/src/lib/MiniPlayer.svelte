@@ -287,6 +287,7 @@
     cursor: pointer;
     user-select: none;
     touch-action: none;
+    -webkit-tap-highlight-color: transparent;
   }
   .player-bar.seeking {
     cursor: grabbing;
@@ -431,15 +432,16 @@
   }
   .popover {
     position: absolute;
+    top: auto;
     right: 0;
-    bottom: calc(100% + 8px);
+    bottom: calc(100% + 10px);
     min-width: 210px;
     background: var(--bg-surface);
     border: 1px solid var(--border-subtle);
     border-radius: 14px;
     box-shadow: var(--shadow-soft);
     padding: 6px;
-    z-index: 40;
+    z-index: 80;
     display: flex;
     flex-direction: column;
     gap: 2px;
@@ -472,8 +474,27 @@
   @media (max-width: 680px) {
     .player-bar {
       grid-template-columns: minmax(0, 1fr) auto;
+      grid-template-rows: auto auto;
+      row-gap: 8px;
+      column-gap: 10px;
+      padding: 10px 12px calc(10px + env(safe-area-inset-bottom, 0px));
+    }
+    .player-controls {
+      grid-column: 1 / -1;
+      grid-row: 1;
+      justify-content: center;
+    }
+    .player-info {
+      grid-column: 1;
+      grid-row: 2;
     }
     .player-extra {
+      grid-column: 2;
+      grid-row: 2;
+      display: flex;
+      justify-content: flex-end;
+    }
+    .player-vol-wrap {
       display: none;
     }
   }

@@ -407,6 +407,12 @@ select {
   padding: 16px 16px 88px;
 }
 
+@media (max-width: 680px) {
+  .modal-backdrop {
+    padding-bottom: 132px;
+  }
+}
+
 .modal,
 .drawer {
   width: 100%;
