@@ -32,10 +32,10 @@ async fn main() {
             "actions": {
                 "album": [
                     {
-                        "id": "update_tracks",
-                        "label": "Update tracks from Discogs",
+                        "id": "update_album",
+                        "label": "Update album from Discogs",
                         "kind": "sync_tracks",
-                        "description": "Match album tracks against the Discogs tracklist and update titles, disk numbers, and track numbers."
+                        "description": "Match this album against Discogs and update its title, metadata, and tracks."
                     }
                 ]
             },
@@ -183,11 +183,25 @@ async fn query_album(client: &reqwest::Client, payload: &Value) -> Result<Value>
         return Ok(json!({ "matched": false }));
     };
 
+    let title = detail
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
     let mut art_url = pick_best_image(&detail);
     let mut label = detail
         .pointer("/labels/0/name")
         .and_then(|v| v.as_str())
         .map(clean_discogs_name);
+    let mut catalog_number = extract_discogs_catno(&detail);
+    let mut release_country = detail
+        .get("country")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let mut release_format = map_discogs_format(&detail);
     let mut release_date = detail
         .get("released")
         .and_then(|v| v.as_str())
@@ -201,9 +215,15 @@ async fn query_album(client: &reqwest::Client, payload: &Value) -> Result<Value>
 
     let mut tracks = parse_discogs_tracklist(&detail);
 
-    // Masters don't always carry `labels`, `released`, or `tracklist`; enrich from `main_release` if helpful.
+    // Masters don't always carry `labels`, `released`, `country`, `formats`, or `tracklist`;
+    // enrich from `main_release` if helpful.
     if kind == AlbumRefKind::Master
-        && (label.is_none() || art_url.is_none() || tracks.is_empty())
+        && (label.is_none()
+            || catalog_number.is_none()
+            || release_country.is_none()
+            || release_format.is_none()
+            || art_url.is_none()
+            || tracks.is_empty())
         && let Some(main_rel_id) = detail.get("main_release").and_then(|v| v.as_u64())
         && let Ok(Some(rel)) = get_json(
             client,
@@ -219,6 +239,20 @@ async fn query_album(client: &reqwest::Client, payload: &Value) -> Result<Value>
                 .pointer("/labels/0/name")
                 .and_then(|v| v.as_str())
                 .map(clean_discogs_name);
+        }
+        if catalog_number.is_none() {
+            catalog_number = extract_discogs_catno(&rel);
+        }
+        if release_country.is_none() {
+            release_country = rel
+                .get("country")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+        }
+        if release_format.is_none() {
+            release_format = map_discogs_format(&rel);
         }
         if release_date.is_none() {
             release_date = rel
@@ -268,6 +302,7 @@ async fn query_album(client: &reqwest::Client, payload: &Value) -> Result<Value>
 
     Ok(json!({
         "matched": true,
+        "title": title,
         "year": year,
         "art_url": art_url,
         "permalink": permalink,
@@ -278,6 +313,9 @@ async fn query_album(client: &reqwest::Client, payload: &Value) -> Result<Value>
             "description": notes,
             "label": label,
             "release_date": release_date,
+            "country": release_country,
+            "catalog_number": catalog_number,
+            "release_format": release_format,
             "genres": genres
         },
         "tracks": tracks
@@ -445,6 +483,32 @@ fn pick_best_image(detail: &Value) -> Option<String> {
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
+}
+
+fn extract_discogs_catno(detail: &Value) -> Option<String> {
+    detail
+        .pointer("/labels/0/catno")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+        .map(ToString::to_string)
+}
+
+fn map_discogs_format(detail: &Value) -> Option<String> {
+    let raw = detail
+        .pointer("/formats/0/name")
+        .and_then(|v| v.as_str())?
+        .trim()
+        .to_ascii_lowercase();
+    if raw == "cd" || raw == "cdr" || raw.contains("compact disc") {
+        Some("CD".to_string())
+    } else if raw == "vinyl" || raw == "lp" || raw == "12\"" || raw == "7\"" {
+        Some("LP".to_string())
+    } else if raw == "file" || raw.contains("digital") {
+        Some("Digital".to_string())
+    } else {
+        None
+    }
 }
 
 fn collect_genres_and_styles(detail: &Value) -> Vec<String> {

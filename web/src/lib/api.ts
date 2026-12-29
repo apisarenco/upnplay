@@ -140,12 +140,36 @@ export interface PluginTrackMatchDto {
   changed: boolean;
 }
 
+export interface PluginAlbumMetadataPreviewDto {
+  current_title: string;
+  proposed_title: string | null;
+  current_year: number | null;
+  proposed_year: number | null;
+  current_label: string | null;
+  proposed_label: string | null;
+  current_release_date: string | null;
+  proposed_release_date: string | null;
+  current_release_country: string | null;
+  proposed_release_country: string | null;
+  current_catalog_number: string | null;
+  proposed_catalog_number: string | null;
+  current_release_format: string | null;
+  proposed_release_format: string | null;
+  current_description: string | null;
+  proposed_description: string | null;
+  current_genres: string[];
+  proposed_genres: string[];
+  changed: boolean;
+}
+
 export interface PluginTrackSyncPreviewDto {
   plugin_name: string;
   plugin_display_name: string;
   action_id: string;
   action_label: string;
   permalink: string | null;
+  matched: boolean;
+  album: PluginAlbumMetadataPreviewDto | null;
   remote_track_count: number;
   matches: PluginTrackMatchDto[];
 }
@@ -490,10 +514,21 @@ export const api = {
       track_number?: number | null;
       disc_subtitle?: string | null;
     }>,
+    album?: {
+      title?: string | null;
+      year?: number | null;
+      label?: string | null;
+      release_date?: string | null;
+      release_country?: string | null;
+      catalog_number?: string | null;
+      release_format?: string | null;
+      description?: string | null;
+      genres?: string[] | null;
+    } | null,
   ) =>
-    req<{ updated: number }>(`/api/admin/albums/${albumId}/apply-track-updates`, {
+    req<{ updated: number; album_updated?: boolean }>(`/api/admin/albums/${albumId}/apply-track-updates`, {
       method: 'POST',
-      body: JSON.stringify({ updates }),
+      body: JSON.stringify({ album: album ?? null, updates }),
     }),
   editArtist: (id: number, data: Record<string, unknown>) =>
     req<EditEntityResp>(`/api/admin/artists/${id}`, { method: 'PATCH', body: JSON.stringify(data) }),
@@ -597,6 +632,41 @@ export function formatTrackArtists(
 ): string {
   const names = [track.artist_name, ...(track.additional_artists ?? []).map((a) => a.name)];
   return names.filter((n) => n && n.trim() !== '').join(', ');
+}
+
+export function extractReleaseYear(
+  al: Pick<AlbumDto, 'year' | 'release_date'>,
+): string | number | null {
+  if (al.year != null) return al.year;
+  const rd = al.release_date?.trim();
+  if (!rd) return null;
+  const m = rd.match(/\b(\d{4})\b/);
+  return m ? m[1] : rd;
+}
+
+export function formatAlbumSub(
+  al: Pick<AlbumDto, 'year' | 'release_date' | 'release_country' | 'label'>,
+): string {
+  return [extractReleaseYear(al), al.release_country, al.label]
+    .filter((v) => v != null && String(v).trim() !== '')
+    .join(' · ');
+}
+
+export function formatAlbumReleaseLine(
+  al: Pick<
+    AlbumDto,
+    'year' | 'release_date' | 'release_country' | 'label' | 'catalog_number' | 'release_format'
+  >,
+): string {
+  return [
+    extractReleaseYear(al),
+    al.release_country,
+    al.label,
+    al.catalog_number,
+    al.release_format,
+  ]
+    .filter((v) => v != null && String(v).trim() !== '')
+    .join(' · ');
 }
 
 export function formatDuration(ms: number): string {

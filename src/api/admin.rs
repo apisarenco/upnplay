@@ -124,6 +124,7 @@ pub struct EditTrackReq {
     pub album_artist: Option<String>,
     pub year: Option<i32>,
     pub disc_number: Option<i32>,
+    pub disc_total: Option<i32>,
     pub disc_subtitle: Option<String>,
     pub track_number: Option<i32>,
     pub plugin_inputs: Option<HashMap<String, serde_json::Value>>,
@@ -249,6 +250,7 @@ pub async fn edit_track(
             override_album_artist = COALESCE(?, override_album_artist),
             override_year = COALESCE(?, override_year),
             override_disc_number = COALESCE(?, override_disc_number),
+            disc_total = COALESCE(?, disc_total),
             override_disc_subtitle = COALESCE(?, override_disc_subtitle),
             override_track_number = COALESCE(?, override_track_number),
             updated_at = datetime('now')
@@ -262,6 +264,7 @@ pub async fn edit_track(
     .bind(body.album_artist)
     .bind(body.year)
     .bind(body.disc_number)
+    .bind(body.disc_total.filter(|&n| n > 0))
     .bind(body.disc_subtitle.as_deref())
     .bind(body.track_number)
     .bind(id)
@@ -538,6 +541,7 @@ pub async fn edit_album(
                         cached_year = CASE WHEN ? != 0 THEN NULL ELSE cached_year END,
                         override_sort_name = CASE WHEN ? != 0 THEN ? ELSE override_sort_name END,
                         release_country = CASE WHEN ? != 0 THEN ? ELSE release_country END,
+                        label = CASE WHEN ? != 0 THEN ? ELSE label END,
                         override_label = CASE WHEN ? != 0 THEN ? ELSE override_label END,
                         catalog_number = CASE WHEN ? != 0 THEN ? ELSE catalog_number END,
                         release_format = CASE WHEN ? != 0 THEN ? ELSE release_format END,
@@ -551,6 +555,8 @@ pub async fn edit_album(
                 .bind(ovr_sort_val)
                 .bind(if country_set { 1 } else { 0 })
                 .bind(country_val)
+                .bind(if label_set { 1 } else { 0 })
+                .bind(label_val)
                 .bind(if label_set { 1 } else { 0 })
                 .bind(label_val)
                 .bind(if catalog_set { 1 } else { 0 })
@@ -641,6 +647,7 @@ pub async fn edit_album(
             override_year = CASE WHEN ? != 0 THEN NULL ELSE COALESCE(?, override_year) END,
             cached_year = CASE WHEN ? != 0 THEN NULL ELSE cached_year END,
             release_country = CASE WHEN ? != 0 THEN ? ELSE release_country END,
+            label = CASE WHEN ? != 0 THEN ? ELSE label END,
             override_label = CASE WHEN ? != 0 THEN ? ELSE override_label END,
             catalog_number = CASE WHEN ? != 0 THEN ? ELSE catalog_number END,
             release_format = CASE WHEN ? != 0 THEN ? ELSE release_format END,
@@ -659,6 +666,8 @@ pub async fn edit_album(
     .bind(if body.clear_year { 1 } else { 0 })
     .bind(if country_set { 1 } else { 0 })
     .bind(country_val)
+    .bind(if label_set { 1 } else { 0 })
+    .bind(label_val)
     .bind(if label_set { 1 } else { 0 })
     .bind(label_val)
     .bind(if catalog_set { 1 } else { 0 })
@@ -2025,13 +2034,30 @@ pub struct TrackUpdateItem {
 }
 
 #[derive(Deserialize)]
+pub struct AlbumMetadataUpdateItem {
+    pub title: Option<String>,
+    pub year: Option<i32>,
+    pub label: Option<String>,
+    pub release_date: Option<String>,
+    pub release_country: Option<String>,
+    pub catalog_number: Option<String>,
+    pub release_format: Option<String>,
+    pub description: Option<String>,
+    pub genres: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
 pub struct ApplyAlbumTrackUpdatesReq {
+    #[serde(default)]
+    pub album: Option<AlbumMetadataUpdateItem>,
+    #[serde(default)]
     pub updates: Vec<TrackUpdateItem>,
 }
 
 #[derive(Serialize)]
 pub struct ApplyAlbumTrackUpdatesResp {
     pub updated: usize,
+    pub album_updated: bool,
 }
 
 pub async fn apply_album_track_updates(
@@ -2048,6 +2074,87 @@ pub async fn apply_album_track_updates(
         .begin()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let mut album_updated = false;
+    if let Some(ref album_meta) = body.album {
+        let new_title = album_meta
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let new_label = album_meta
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let new_release_date = album_meta
+            .release_date
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let new_release_country = album_meta
+            .release_country
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let new_catalog_number = album_meta
+            .catalog_number
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let new_release_format = album_meta
+            .release_format
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| matches!(*s, "CD" | "LP" | "Digital"));
+        let new_description = album_meta
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let new_genres_json = album_meta
+            .genres
+            .as_ref()
+            .filter(|g| !g.is_empty())
+            .and_then(|g| serde_json::to_string(g).ok());
+        let new_norm_title = new_title.map(crate::db::merge::normalize_album_title);
+        let new_sort_name = new_title.map(compute_sort_name);
+
+        let res = sqlx::query(
+            "UPDATE albums SET
+                override_title = COALESCE(?, override_title),
+                normalized_title = COALESCE(?, normalized_title),
+                sort_name = COALESCE(?, sort_name),
+                override_year = COALESCE(?, override_year),
+                label = COALESCE(?, label),
+                override_label = COALESCE(?, override_label),
+                release_date = COALESCE(?, release_date),
+                release_country = COALESCE(?, release_country),
+                catalog_number = COALESCE(?, catalog_number),
+                release_format = COALESCE(?, release_format),
+                description = COALESCE(?, description),
+                genres = COALESCE(?, genres),
+                updated_at = datetime('now')
+             WHERE id = ?",
+        )
+        .bind(new_title)
+        .bind(new_norm_title)
+        .bind(new_sort_name)
+        .bind(album_meta.year.filter(|&y| y > 0))
+        .bind(new_label)
+        .bind(new_label)
+        .bind(new_release_date)
+        .bind(new_release_country)
+        .bind(new_catalog_number)
+        .bind(new_release_format)
+        .bind(new_description)
+        .bind(new_genres_json)
+        .bind(album_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        album_updated = res.rows_affected() > 0;
+    }
 
     let mut updated = 0usize;
     for item in &body.updates {
@@ -2089,9 +2196,12 @@ pub async fn apply_album_track_updates(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    if updated > 0 {
+    if updated > 0 || album_updated {
         let _ = state.jobs.events.send(ServerEvent::LibraryUpdated);
     }
 
-    Ok(Json(ApplyAlbumTrackUpdatesResp { updated }))
+    Ok(Json(ApplyAlbumTrackUpdatesResp {
+        updated,
+        album_updated,
+    }))
 }

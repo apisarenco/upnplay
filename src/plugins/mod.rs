@@ -76,12 +76,37 @@ pub struct PluginTrackMatchDto {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct PluginAlbumMetadataPreviewDto {
+    pub current_title: String,
+    pub proposed_title: Option<String>,
+    pub current_year: Option<i32>,
+    pub proposed_year: Option<i32>,
+    pub current_label: Option<String>,
+    pub proposed_label: Option<String>,
+    pub current_release_date: Option<String>,
+    pub proposed_release_date: Option<String>,
+    pub current_release_country: Option<String>,
+    pub proposed_release_country: Option<String>,
+    pub current_catalog_number: Option<String>,
+    pub proposed_catalog_number: Option<String>,
+    pub current_release_format: Option<String>,
+    pub proposed_release_format: Option<String>,
+    pub current_description: Option<String>,
+    pub proposed_description: Option<String>,
+    pub current_genres: Vec<String>,
+    pub proposed_genres: Vec<String>,
+    pub changed: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct PluginTrackSyncPreviewDto {
     pub plugin_name: String,
     pub plugin_display_name: String,
     pub action_id: String,
     pub action_label: String,
     pub permalink: Option<String>,
+    pub matched: bool,
+    pub album: Option<PluginAlbumMetadataPreviewDto>,
     pub remote_track_count: usize,
     pub matches: Vec<PluginTrackMatchDto>,
 }
@@ -118,6 +143,8 @@ pub struct PluginEntityMetadata {
     pub active_years: Option<String>,
     pub label: Option<String>,
     pub release_date: Option<String>,
+    pub catalog_number: Option<String>,
+    pub release_format: Option<String>,
     #[serde(default)]
     pub genres: Vec<String>,
 }
@@ -1270,19 +1297,54 @@ pub async fn preview_album_track_sync(
         return Ok(None);
     };
 
-    let album_row: Option<(String, Option<i32>, Option<String>)> = sqlx::query_as(
+    #[allow(clippy::type_complexity)]
+    let album_row: Option<(
+        String,
+        Option<i32>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )> = sqlx::query_as(
         "SELECT COALESCE(al.override_title, al.cached_title),
                 COALESCE(al.override_year, al.cached_year),
-                COALESCE(ar.override_name, ar.cached_name)
+                COALESCE(ar.override_name, ar.cached_name),
+                COALESCE(NULLIF(TRIM(al.override_label), ''), al.label),
+                al.release_date,
+                al.release_country,
+                al.catalog_number,
+                al.release_format,
+                al.description,
+                al.genres
          FROM albums al LEFT JOIN artists ar ON ar.id = al.album_artist_id
          WHERE al.id = ?",
     )
     .bind(album_id)
     .fetch_optional(&db.read)
     .await?;
-    let Some((title, year, artist_name)) = album_row else {
+    let Some((
+        title,
+        year,
+        artist_name,
+        cur_label,
+        cur_release_date,
+        cur_release_country,
+        cur_catalog_number,
+        cur_release_format,
+        cur_description,
+        cur_genres_json,
+    )) = album_row
+    else {
         return Ok(None);
     };
+    let cur_genres: Vec<String> = cur_genres_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
 
     let local_rows: Vec<(i64, String, Option<i32>, Option<i32>, i64)> = sqlx::query_as(
         "SELECT t.id,
@@ -1355,6 +1417,100 @@ pub async fn preview_album_track_sync(
         .await;
     }
 
+    let matched = resp.matched == Some(true);
+    let album_preview = if matched {
+        let meta = resp.metadata.as_ref();
+        let proposed_title = resp
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let proposed_year = resp.year.filter(|&y| y > 0);
+        let proposed_label = meta
+            .and_then(|m| m.label.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let proposed_release_date = meta
+            .and_then(|m| m.release_date.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let proposed_release_country = meta
+            .and_then(|m| m.country.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let proposed_catalog_number = meta
+            .and_then(|m| m.catalog_number.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let proposed_release_format = meta
+            .and_then(|m| m.release_format.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let proposed_description = meta
+            .and_then(|m| m.description.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let proposed_genres = meta.map(|m| m.genres.clone()).unwrap_or_default();
+
+        let title_changed = proposed_title
+            .as_deref()
+            .is_some_and(|p| p != title.as_str());
+        let year_changed = proposed_year.is_some() && proposed_year != year;
+        let label_changed = proposed_label.is_some() && proposed_label != cur_label;
+        let release_date_changed =
+            proposed_release_date.is_some() && proposed_release_date != cur_release_date;
+        let country_changed =
+            proposed_release_country.is_some() && proposed_release_country != cur_release_country;
+        let catno_changed =
+            proposed_catalog_number.is_some() && proposed_catalog_number != cur_catalog_number;
+        let format_changed =
+            proposed_release_format.is_some() && proposed_release_format != cur_release_format;
+        let desc_changed =
+            proposed_description.is_some() && proposed_description != cur_description;
+        let genres_changed = !proposed_genres.is_empty() && proposed_genres != cur_genres;
+
+        let changed = title_changed
+            || year_changed
+            || label_changed
+            || release_date_changed
+            || country_changed
+            || catno_changed
+            || format_changed
+            || desc_changed
+            || genres_changed;
+
+        Some(PluginAlbumMetadataPreviewDto {
+            current_title: title,
+            proposed_title,
+            current_year: year,
+            proposed_year,
+            current_label: cur_label,
+            proposed_label,
+            current_release_date: cur_release_date,
+            proposed_release_date,
+            current_release_country: cur_release_country,
+            proposed_release_country,
+            current_catalog_number: cur_catalog_number,
+            proposed_catalog_number,
+            current_release_format: cur_release_format,
+            proposed_release_format,
+            current_description: cur_description,
+            proposed_description,
+            current_genres: cur_genres,
+            proposed_genres,
+            changed,
+        })
+    } else {
+        None
+    };
+
     let matches = match_album_tracks(&local_tracks, &resp.tracks);
     Ok(Some(PluginTrackSyncPreviewDto {
         plugin_name: plugin.info.name.clone(),
@@ -1366,6 +1522,8 @@ pub async fn preview_album_track_sync(
         action_id: action_def.id,
         action_label: action_def.label,
         permalink: resp.permalink,
+        matched,
+        album: album_preview,
         remote_track_count: resp.tracks.len(),
         matches,
     }))

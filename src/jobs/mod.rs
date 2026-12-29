@@ -12,9 +12,10 @@ use arc_swap::ArcSwap;
 use chrono::Utc;
 use cron::Schedule;
 use serde::Serialize;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::sync::{Semaphore, broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
@@ -43,8 +44,93 @@ pub enum ServerEvent {
     CastStateChanged { renderer_id: String, state: serde_json::Value },
 }
 
+#[derive(Default)]
+struct PendingFlags {
+    full_scan: bool,
+    dedup_pass: bool,
+    plugin_enrich: bool,
+    db_maintenance: bool,
+    playlist_collages: HashSet<i64>,
+}
+
+impl PendingFlags {
+    /// Returns `true` if the job should be enqueued, or `false` if an identical
+    /// pending job is already waiting in the queue.
+    fn try_mark(&mut self, job: &JobKind) -> bool {
+        match job {
+            JobKind::FullScan => {
+                if self.full_scan {
+                    false
+                } else {
+                    self.full_scan = true;
+                    true
+                }
+            }
+            JobKind::DedupPass => {
+                if self.dedup_pass {
+                    false
+                } else {
+                    self.dedup_pass = true;
+                    true
+                }
+            }
+            JobKind::PluginEnrich => {
+                if self.plugin_enrich {
+                    false
+                } else {
+                    self.plugin_enrich = true;
+                    true
+                }
+            }
+            JobKind::DbMaintenance => {
+                if self.db_maintenance {
+                    false
+                } else {
+                    self.db_maintenance = true;
+                    true
+                }
+            }
+            JobKind::PlaylistCollage(id) => self.playlist_collages.insert(*id),
+            JobKind::IncrementalPaths(_)
+            | JobKind::EncodingRescan { .. }
+            | JobKind::EntityRescan { .. }
+            | JobKind::WriteTags { .. } => true,
+        }
+    }
+
+    fn clear(&mut self, job: &JobKind) {
+        match job {
+            JobKind::FullScan => self.full_scan = false,
+            JobKind::DedupPass => self.dedup_pass = false,
+            JobKind::PluginEnrich => self.plugin_enrich = false,
+            JobKind::DbMaintenance => self.db_maintenance = false,
+            JobKind::PlaylistCollage(id) => {
+                self.playlist_collages.remove(id);
+            }
+            JobKind::IncrementalPaths(_)
+            | JobKind::EncodingRescan { .. }
+            | JobKind::EntityRescan { .. }
+            | JobKind::WriteTags { .. } => {}
+        }
+    }
+}
+
+impl JobKind {
+    fn is_interactive(&self) -> bool {
+        matches!(
+            self,
+            JobKind::EntityRescan { .. }
+                | JobKind::EncodingRescan { .. }
+                | JobKind::WriteTags { .. }
+                | JobKind::PlaylistCollage(_)
+        )
+    }
+}
+
 pub struct JobExecutor {
-    tx: mpsc::UnboundedSender<JobKind>,
+    interactive_tx: mpsc::UnboundedSender<JobKind>,
+    bg_tx: mpsc::UnboundedSender<JobKind>,
+    pending: Arc<Mutex<PendingFlags>>,
     pub events: broadcast::Sender<ServerEvent>,
 }
 
@@ -54,46 +140,45 @@ impl JobExecutor {
         config: Arc<ArcSwap<AppConfig>>,
         shutdown: CancellationToken,
     ) -> Arc<Self> {
-        let (tx, mut rx) = mpsc::unbounded_channel::<JobKind>();
+        let (interactive_tx, interactive_rx) = mpsc::unbounded_channel::<JobKind>();
+        let (bg_tx, bg_rx) = mpsc::unbounded_channel::<JobKind>();
         let (events, _) = broadcast::channel::<ServerEvent>(256);
         let max_conc = config.load().scanning.job_concurrency.max(1);
-        let semaphore = Arc::new(Semaphore::new(max_conc));
+        let interactive_sem = Arc::new(Semaphore::new(max_conc));
+        let bg_sem = Arc::new(Semaphore::new(max_conc.min(2)));
+        let pending = Arc::new(Mutex::new(PendingFlags::default()));
 
         let executor = Arc::new(Self {
-            tx,
+            interactive_tx,
+            bg_tx,
+            pending: pending.clone(),
             events: events.clone(),
         });
 
-        // Main job dispatch loop
-        let worker_db = db.clone();
-        let worker_cfg = config.clone();
-        let worker_events = events.clone();
-        let worker_shutdown = shutdown.clone();
-        let worker_exec = executor.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = worker_shutdown.cancelled() => {
-                        info!("async job executor shutting down");
-                        break;
-                    }
-                    Some(job) = rx.recv() => {
-                        let permit = match semaphore.clone().acquire_owned().await {
-                            Ok(p) => p,
-                            Err(_) => break,
-                        };
-                        let db = worker_db.clone();
-                        let cfg = worker_cfg.clone();
-                        let ev = worker_events.clone();
-                        let exec = worker_exec.clone();
-                        tokio::spawn(async move {
-                            let _permit = permit;
-                            run_job(db, cfg, ev, exec, job).await;
-                        });
-                    }
-                }
-            }
-        });
+        // Two isolated dispatch lanes so bulk background work never starves
+        // user-triggered interactive actions.
+        spawn_lane(
+            "interactive",
+            interactive_rx,
+            interactive_sem,
+            db.clone(),
+            config.clone(),
+            events.clone(),
+            shutdown.clone(),
+            executor.clone(),
+            pending.clone(),
+        );
+        spawn_lane(
+            "background",
+            bg_rx,
+            bg_sem,
+            db.clone(),
+            config.clone(),
+            events.clone(),
+            shutdown.clone(),
+            executor.clone(),
+            pending,
+        );
 
         // Daily cron scheduler
         let cron_cfg = config.clone();
@@ -122,8 +207,64 @@ impl JobExecutor {
     }
 
     pub fn enqueue(&self, job: JobKind) {
-        let _ = self.tx.send(job);
+        let should_send = match self.pending.lock() {
+            Ok(mut guard) => guard.try_mark(&job),
+            Err(poisoned) => poisoned.into_inner().try_mark(&job),
+        };
+        if !should_send {
+            return;
+        }
+        if job.is_interactive() {
+            let _ = self.interactive_tx.send(job);
+        } else {
+            let _ = self.bg_tx.send(job);
+        }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_lane(
+    lane_name: &'static str,
+    mut rx: mpsc::UnboundedReceiver<JobKind>,
+    semaphore: Arc<Semaphore>,
+    db: Database,
+    config: Arc<ArcSwap<AppConfig>>,
+    events: broadcast::Sender<ServerEvent>,
+    shutdown: CancellationToken,
+    exec: Arc<JobExecutor>,
+    pending: Arc<Mutex<PendingFlags>>,
+) {
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => {
+                    info!(lane = lane_name, "async job lane shutting down");
+                    break;
+                }
+                Some(job) = rx.recv() => {
+                    let permit = match semaphore.clone().acquire_owned().await {
+                        Ok(p) => p,
+                        Err(_) => break,
+                    };
+                    let db = db.clone();
+                    let cfg = config.clone();
+                    let ev = events.clone();
+                    let exec = exec.clone();
+                    let pending = pending.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        // Clear pending flag right before execution so a new event arriving
+                        // mid-run schedules exactly one follow-up pass.
+                        match pending.lock() {
+                            Ok(mut guard) => guard.clear(&job),
+                            Err(poisoned) => poisoned.into_inner().clear(&job),
+                        }
+                        run_job(db, cfg, ev, exec, job).await;
+                    });
+                }
+            }
+        }
+    });
 }
 
 async fn run_job(
@@ -479,4 +620,47 @@ pub async fn regenerate_playlist_collage(
         .await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_flags_coalesce_duplicate_bulk_and_collage_jobs() {
+        let mut p = PendingFlags::default();
+
+        assert!(p.try_mark(&JobKind::FullScan));
+        assert!(!p.try_mark(&JobKind::FullScan));
+        p.clear(&JobKind::FullScan);
+        assert!(p.try_mark(&JobKind::FullScan));
+
+        assert!(p.try_mark(&JobKind::DedupPass));
+        assert!(!p.try_mark(&JobKind::DedupPass));
+        assert!(p.try_mark(&JobKind::PluginEnrich));
+        assert!(!p.try_mark(&JobKind::PluginEnrich));
+        assert!(p.try_mark(&JobKind::DbMaintenance));
+        assert!(!p.try_mark(&JobKind::DbMaintenance));
+
+        assert!(p.try_mark(&JobKind::PlaylistCollage(1)));
+        assert!(!p.try_mark(&JobKind::PlaylistCollage(1)));
+        assert!(p.try_mark(&JobKind::PlaylistCollage(2)));
+        p.clear(&JobKind::PlaylistCollage(1));
+        assert!(p.try_mark(&JobKind::PlaylistCollage(1)));
+        assert!(!p.try_mark(&JobKind::PlaylistCollage(2)));
+    }
+
+    #[test]
+    fn job_lanes_prioritize_user_triggered_actions() {
+        assert!(JobKind::EntityRescan { entity_type: "album".into(), entity_id: 1 }.is_interactive());
+        assert!(JobKind::EncodingRescan { track_ids: vec![1], encoding: "windows-1251".into() }.is_interactive());
+        assert!(JobKind::WriteTags { track_ids: vec![1] }.is_interactive());
+        assert!(JobKind::PlaylistCollage(1).is_interactive());
+
+        assert!(!JobKind::FullScan.is_interactive());
+        assert!(!JobKind::IncrementalPaths(vec![]).is_interactive());
+        assert!(!JobKind::DedupPass.is_interactive());
+        assert!(!JobKind::PluginEnrich.is_interactive());
+        assert!(!JobKind::DbMaintenance.is_interactive());
+    }
 }

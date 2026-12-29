@@ -5,10 +5,30 @@
   import MiniPlayer from './lib/MiniPlayer.svelte';
   import ProgressiveArt from './lib/ProgressiveArt.svelte';
   import TrackRow from './lib/TrackRow.svelte';
+  import AlbumTile from './lib/components/AlbumTile.svelte';
+  import AlbumRow from './lib/components/AlbumRow.svelte';
+  import ArtistTile from './lib/components/ArtistTile.svelte';
+  import ArtistRow from './lib/components/ArtistRow.svelte';
+  import PlaylistTile from './lib/components/PlaylistTile.svelte';
+  import QueueDrawer from './lib/components/QueueDrawer.svelte';
+  import ContextMenu from './lib/components/ContextMenu.svelte';
+  import LoginModal from './lib/modals/LoginModal.svelte';
+  import SharePlaylistModal from './lib/modals/SharePlaylistModal.svelte';
+  import PlaylistPickerModal from './lib/modals/PlaylistPickerModal.svelte';
+  import EditMetadataModal, { type EditModalState } from './lib/modals/EditMetadataModal.svelte';
+  import PluginTrackSyncModal from './lib/modals/PluginTrackSyncModal.svelte';
+  import BulkDiscModal from './lib/modals/BulkDiscModal.svelte';
+  import DeleteConfirmModal from './lib/modals/DeleteConfirmModal.svelte';
+  import MergeConfirmModal from './lib/modals/MergeConfirmModal.svelte';
+  import ArtModal, { type ArtModalState } from './lib/modals/ArtModal.svelte';
+  import TrackDuplicatesModal from './lib/modals/TrackDuplicatesModal.svelte';
+  import DiscNameModal from './lib/modals/DiscNameModal.svelte';
+  import EncodingModal from './lib/modals/EncodingModal.svelte';
   import {
     ApiError,
     api,
     artUrl,
+    formatAlbumReleaseLine,
     formatDuration,
     formatTech,
     formatTrackArtists,
@@ -125,35 +145,7 @@
   } | null>(null);
   let adminPlugins = $state<PluginInfo[]>([]);
   let adminPluginsLoaded = $state<boolean>(false);
-  let editModal = $state<{
-    kind: 'track' | 'album' | 'artist';
-    id: number;
-    title: string;
-    artist: string;
-    additional_artists: string[];
-    initialAdditionalArtists: string[];
-    newAdditionalArtist: string;
-    album: string;
-    year: string;
-    initialYear: string;
-    release_country: string;
-    initialReleaseCountry: string;
-    label: string;
-    initialLabel: string;
-    catalog_number: string;
-    initialCatalogNumber: string;
-    release_format: string;
-    initialReleaseFormat: string;
-    disc_number: string;
-    disc_subtitle: string;
-    track_number: string;
-    pluginInputs: Record<string, Record<string, string>>;
-    pluginResolved: Record<string, Record<string, string>>;
-    pluginPermalinks: Record<string, string | null>;
-    initialFieldsSnapshot: string;
-    initialPluginSnapshot: string;
-  } | null>(null);
-  let backdropDownTarget: EventTarget | null = null;
+  let editModal = $state<EditModalState | null>(null);
   let mergeConfirmModal = $state<{
     entityType: 'album' | 'artist';
     targetId: number;
@@ -171,9 +163,13 @@
     confirmInput: string;
     deleting: boolean;
   } | null>(null);
+  let showBulkMenu = $state(false);
   let bulkEditModal = $state<{
     trackIds: number[];
+    artist: string;
+    album: string;
     discNumber: string;
+    discTotal: string;
     saving: boolean;
   } | null>(null);
   let pluginTrackSyncModal = $state<{
@@ -186,6 +182,7 @@
     applying: boolean;
     error: string | null;
     preview: PluginTrackSyncPreviewDto | null;
+    applyAlbumMetadata: boolean;
     selectedTrackIds: Set<number>;
   } | null>(null);
   let discModal = $state<{
@@ -202,24 +199,7 @@
     loading: boolean;
     busyKey: string | null;
   } | null>(null);
-  let artModal = $state<{
-    kind: 'track' | 'album' | 'artist' | 'playlist';
-    id: number;
-    previewUrl: string | null;
-    pendingSource:
-      | { kind: 'file'; file: File; objectUrl: string }
-      | { kind: 'url'; url: string }
-      | { kind: 'candidate'; id: string }
-      | { kind: 'data_url'; data_url: string }
-      | null;
-    urlInput: string;
-    candidates: ArtCandidateDto[];
-    selectedCandidate: string;
-    selectedPlugin: string;
-    queryingPlugin: boolean;
-    saving: boolean;
-    error: string | null;
-  } | null>(null);
+  let artModal = $state<ArtModalState | null>(null);
 
   const currentTrack = $derived(queue[queueIndex] ?? null);
   const needsAuth = $derived(Boolean(uiConfig?.auth_required && !uiConfig?.is_authenticated));
@@ -1211,9 +1191,10 @@
     }
     showHamburger = false;
     showCastPicker = false;
+    showBulkMenu = false;
     contextMenu = {
-      x: Math.min(e.clientX, window.innerWidth - 220),
-      y: Math.min(e.clientY, window.innerHeight - 320),
+      x: e.clientX,
+      y: e.clientY,
       kind,
       item,
     };
@@ -1246,7 +1227,24 @@
     }
   }
 
+  let libraryRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function scheduleLibraryRefresh() {
+    if (libraryRefreshTimer) clearTimeout(libraryRefreshTimer);
+    libraryRefreshTimer = setTimeout(() => {
+      libraryRefreshTimer = null;
+      loadTabData().catch(() => {});
+      if (currentScreen.kind !== 'main') {
+        loadScreenData(currentScreen, { preserveExisting: true }).catch(() => {});
+      }
+    }, 750);
+  }
+
   function disconnectWebSocket() {
+    if (libraryRefreshTimer) {
+      clearTimeout(libraryRefreshTimer);
+      libraryRefreshTimer = null;
+    }
     if (wsConn) {
       try {
         wsConn.close();
@@ -1262,16 +1260,23 @@
     ws.onmessage = (ev) => {
       try {
         const msg = JSON.parse(ev.data);
-        if (msg.type === 'job_started') statusBanner = `Running ${msg.job}...`;
-        else if (msg.type === 'job_progress') statusBanner = msg.message;
-        else if (msg.type === 'job_completed') {
-          statusBanner = null;
-          showToast(msg.message);
-        } else if (msg.type === 'library_updated') {
-          loadTabData().catch(() => {});
-          if (currentScreen.kind !== 'main') {
-            loadScreenData(currentScreen, { preserveExisting: true }).catch(() => {});
+        const isScanJob =
+          msg.job === 'full_scan' ||
+          msg.job === 'encoding_rescan' ||
+          msg.job === 'entity_rescan' ||
+          msg.job === 'dedup_pass' ||
+          msg.job === 'plugin_enrich';
+        if (msg.type === 'job_started') {
+          if (!isScanJob) statusBanner = `Running ${msg.job}...`;
+        } else if (msg.type === 'job_progress') {
+          if (!isScanJob) statusBanner = msg.message;
+        } else if (msg.type === 'job_completed') {
+          if (!isScanJob) {
+            statusBanner = null;
+            showToast(msg.message);
           }
+        } else if (msg.type === 'library_updated') {
+          scheduleLibraryRefresh();
         }
       } catch {}
     };
@@ -1456,26 +1461,6 @@
     }
   }
 
-  function extractReleaseYear(al: AlbumDto): string | number | null {
-    if (al.year != null) return al.year;
-    const rd = al.release_date?.trim();
-    if (!rd) return null;
-    const m = rd.match(/\b(\d{4})\b/);
-    return m ? m[1] : rd;
-  }
-
-  function formatAlbumSub(al: AlbumDto): string {
-    return [extractReleaseYear(al), al.release_country, al.label]
-      .filter((v) => v != null && String(v).trim() !== '')
-      .join(' · ');
-  }
-
-  function formatAlbumReleaseLine(al: AlbumDto): string {
-    return [extractReleaseYear(al), al.release_country, al.label, al.catalog_number, al.release_format]
-      .filter((v) => v != null && String(v).trim() !== '')
-      .join(' · ');
-  }
-
   function editModalFieldsSnapshot(m: {
     title: string;
     artist: string;
@@ -1521,18 +1506,6 @@
       artModal.urlInput.trim() !== '' ||
       artModal.selectedCandidate !== ''
     );
-  }
-
-  function onBackdropPointerDown(e: PointerEvent) {
-    backdropDownTarget = e.target;
-  }
-
-  function handleBackdropClick(e: MouseEvent, onClose: () => void, isDirty = false) {
-    const startedOnBackdrop = backdropDownTarget === e.currentTarget;
-    backdropDownTarget = null;
-    if (!startedOnBackdrop || e.target !== e.currentTarget) return;
-    if (isDirty) return;
-    onClose();
   }
 
   function addEditAdditionalArtist() {
@@ -1907,6 +1880,7 @@
       applying: false,
       error: null,
       preview: null,
+      applyAlbumMetadata: false,
       selectedTrackIds: new Set(),
     };
     try {
@@ -1920,6 +1894,7 @@
         ...pluginTrackSyncModal,
         loading: false,
         preview,
+        applyAlbumMetadata: Boolean(preview.album?.changed),
         selectedTrackIds: preselected,
       };
     } catch {
@@ -1927,9 +1902,14 @@
       pluginTrackSyncModal = {
         ...pluginTrackSyncModal,
         loading: false,
-        error: `Failed to fetch tracklist from ${pluginDisplayName}. Check plugin configuration and try again.`,
+        error: `Failed to fetch album details from ${pluginDisplayName}. Check plugin configuration and try again.`,
       };
     }
+  }
+
+  function togglePluginSyncAlbumMetadata() {
+    if (!pluginTrackSyncModal) return;
+    pluginTrackSyncModal.applyAlbumMetadata = !pluginTrackSyncModal.applyAlbumMetadata;
   }
 
   function togglePluginSyncTrack(trackId: number) {
@@ -1942,7 +1922,21 @@
 
   async function applyPluginTrackSync() {
     if (!pluginTrackSyncModal || pluginTrackSyncModal.applying || !pluginTrackSyncModal.preview) return;
-    const { albumId, preview, selectedTrackIds, pluginDisplayName } = pluginTrackSyncModal;
+    const { albumId, preview, applyAlbumMetadata, selectedTrackIds, pluginDisplayName } = pluginTrackSyncModal;
+    const albumPayload =
+      applyAlbumMetadata && preview.album
+        ? {
+            title: preview.album.proposed_title,
+            year: preview.album.proposed_year,
+            label: preview.album.proposed_label,
+            release_date: preview.album.proposed_release_date,
+            release_country: preview.album.proposed_release_country,
+            catalog_number: preview.album.proposed_catalog_number,
+            release_format: preview.album.proposed_release_format,
+            description: preview.album.proposed_description,
+            genres: preview.album.proposed_genres,
+          }
+        : null;
     const updates = preview.matches
       .filter((m) => m.matched && selectedTrackIds.has(m.track_id))
       .map((m) => ({
@@ -1952,13 +1946,18 @@
         track_number: m.proposed_track_number,
         disc_subtitle: m.proposed_disc_subtitle,
       }));
-    if (!updates.length) return;
+    if (!albumPayload && !updates.length) return;
     pluginTrackSyncModal.applying = true;
     try {
-      const res = await api.applyAlbumTrackUpdates(albumId, updates);
+      const res = await api.applyAlbumTrackUpdates(albumId, updates, albumPayload);
       pluginTrackSyncModal = null;
+      const parts: string[] = [];
+      if (res.album_updated) parts.push('album metadata');
+      if (res.updated > 0) parts.push(`${res.updated} ${res.updated === 1 ? 'track' : 'tracks'}`);
       showToast(
-        `Updated ${res.updated} ${res.updated === 1 ? 'track' : 'tracks'} from ${pluginDisplayName}`,
+        parts.length > 0
+          ? `Updated ${parts.join(' and ')} from ${pluginDisplayName}`
+          : `No changes applied from ${pluginDisplayName}`,
       );
       await loadScreenData(currentScreen, { preserveExisting: true });
     } catch {
@@ -1967,28 +1966,87 @@
     }
   }
 
+  $effect(() => {
+    if (!showHamburger && !showCastPicker && !showBulkMenu) return;
+    const closePopovers = (ev?: Event) => {
+      if (ev?.type === 'scroll' && ev.target instanceof Element && ev.target.closest('.popover')) {
+        return;
+      }
+      if (ev?.type === 'visibilitychange' && !document.hidden) return;
+      showHamburger = false;
+      showCastPicker = false;
+      showBulkMenu = false;
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') closePopovers();
+    };
+    document.addEventListener('scroll', closePopovers, { capture: true, passive: true });
+    window.addEventListener('blur', closePopovers);
+    window.addEventListener('resize', closePopovers);
+    document.addEventListener('visibilitychange', closePopovers);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('scroll', closePopovers, { capture: true } as any);
+      window.removeEventListener('blur', closePopovers);
+      window.removeEventListener('resize', closePopovers);
+      document.removeEventListener('visibilitychange', closePopovers);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  });
+
   function openBulkEditModal() {
     const trackIds = Array.from(selectedTrackIds);
     if (!trackIds.length) return;
-    bulkEditModal = { trackIds, discNumber: '', saving: false };
+    showBulkMenu = false;
+    bulkEditModal = {
+      trackIds,
+      artist: '',
+      album: '',
+      discNumber: '',
+      discTotal: '',
+      saving: false,
+    };
   }
 
   async function submitBulkEdit(e: Event) {
     e.preventDefault();
     if (!bulkEditModal || bulkEditModal.saving) return;
-    const raw = String(bulkEditModal.discNumber ?? '').trim();
-    const disc = Number(raw);
-    if (!Number.isInteger(disc) || disc < 1) {
-      showToast('Enter a valid disc number (1 or higher)');
+    const payload: Record<string, unknown> = {};
+    const artist = bulkEditModal.artist.trim();
+    const album = bulkEditModal.album.trim();
+    const discRaw = String(bulkEditModal.discNumber ?? '').trim();
+    const totalRaw = String(bulkEditModal.discTotal ?? '').trim();
+
+    if (artist) payload.artist = artist;
+    if (album) payload.album = album;
+    if (discRaw) {
+      const disc = Number(discRaw);
+      if (!Number.isInteger(disc) || disc < 1) {
+        showToast('Enter a valid disk number (1 or higher)');
+        return;
+      }
+      payload.disc_number = disc;
+    }
+    if (totalRaw) {
+      const total = Number(totalRaw);
+      if (!Number.isInteger(total) || total < 1) {
+        showToast('Enter a valid total disks number (1 or higher)');
+        return;
+      }
+      payload.disc_total = total;
+    }
+    if (Object.keys(payload).length === 0) {
+      showToast('Enter at least one field to update');
       return;
     }
+
     bulkEditModal.saving = true;
     const ids = bulkEditModal.trackIds;
     try {
-      await Promise.all(ids.map((id) => api.editTrack(id, { disc_number: disc })));
+      await Promise.all(ids.map((id) => api.editTrack(id, payload)));
       bulkEditModal = null;
       selectedTrackIds = new Set();
-      showToast(`Moved ${ids.length} ${ids.length === 1 ? 'track' : 'tracks'} to Disk ${disc}`);
+      showToast(`Updated ${ids.length} ${ids.length === 1 ? 'track' : 'tracks'}`);
       await loadScreenData(currentScreen, { preserveExisting: true });
     } catch {
       if (bulkEditModal) bulkEditModal.saving = false;
@@ -2222,7 +2280,7 @@
 </script>
 
 <svelte:window
-  onclick={() => { contextMenu = null; showHamburger = false; showCastPicker = false; }}
+  onclick={() => { contextMenu = null; showHamburger = false; showCastPicker = false; showBulkMenu = false; }}
   onpopstate={onPopState}
 />
 
@@ -2366,7 +2424,7 @@
                   showHamburger = false;
                 }}>
                   <Icon name="edit" size={15} />
-                  <span>Mark as Disk # ({selectedTrackIds.size})</span>
+                  <span>Edit Metadata ({selectedTrackIds.size})</span>
                 </button>
               {/if}
               {#if uiConfig.is_admin && ((currentScreen.kind === 'album' && albumDetail) || (currentScreen.kind === 'artist' && artistDetail))}
@@ -2505,31 +2563,12 @@
           <h3>Albums</h3>
           <div class="tile-grid">
             {#each searchResults.albums as al (al.id)}
-              <div class="tile" onclick={() => { searchQuery = ''; searchResults = null; navigate({ kind: 'album', id: al.id }); }}>
-                <div class="art square">
-                  {#if al.art_id}<img src={artUrl(al.art_id)} alt={al.title} loading="lazy" />{:else}<div class="art-ph"><Icon name="music" size={24} /></div>{/if}
-                  <span class="tile-count-badge tabular" title={`${al.track_count} ${al.track_count === 1 ? 'track' : 'tracks'}`}>{al.track_count}</span>
-                </div>
-                <div class="tile-title">{al.title}</div>
-                <div class="tile-sub">
-                  {#if al.artist_id != null}
-                    <a
-                      class="artist-link"
-                      href={`/artists/${al.artist_id}`}
-                      onclick={(e) => {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        searchQuery = '';
-                        searchResults = null;
-                        navigate({ kind: 'artist', id: al.artist_id! });
-                      }}
-                    >{al.artist_name}</a>
-                  {:else}
-                    {al.artist_name}
-                  {/if}
-                </div>
-                {#if formatAlbumSub(al)}<div class="tile-sub tabular">{formatAlbumSub(al)}</div>{/if}
-              </div>
+              <AlbumTile
+                album={al}
+                hideEmptySub={true}
+                onOpenAlbum={() => { searchQuery = ''; searchResults = null; navigate({ kind: 'album', id: al.id }); }}
+                onOpenArtist={(id) => { searchQuery = ''; searchResults = null; navigate({ kind: 'artist', id }); }}
+              />
             {/each}
           </div>
         {/if}
@@ -2576,63 +2615,24 @@
           {#if viewMode === 'tiles'}
             <div class="tile-grid">
               {#each albums as al (al.id)}
-                <div class="tile" onclick={() => navigate({ kind: 'album', id: al.id })}>
-                  <div class="art square">
-                    {#if al.art_id}<img src={artUrl(al.art_id)} alt={al.title} loading="lazy" />{:else}<div class="art-ph"><Icon name="music" size={24} /></div>{/if}
-                    <span class="tile-count-badge tabular" title={`${al.track_count} ${al.track_count === 1 ? 'track' : 'tracks'}`}>{al.track_count}</span>
-                    {#if hasContextMenuItems('album')}
-                      <button class="tile-menu-btn" onclick={(e) => openMenu(e, 'album', al)}><Icon name="more" size={16} /></button>
-                    {/if}
-                  </div>
-                  <div class="tile-title">{al.title}</div>
-                  <div class="tile-sub">
-                    {#if al.artist_id != null}
-                      <a
-                        class="artist-link"
-                        href={`/artists/${al.artist_id}`}
-                        onclick={(e) => {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          navigate({ kind: 'artist', id: al.artist_id! });
-                        }}
-                      >{al.artist_name}</a>
-                    {:else}
-                      {al.artist_name}
-                    {/if}
-                  </div>
-                  <div class="tile-sub tabular">{formatAlbumSub(al)}</div>
-                </div>
+                <AlbumTile
+                  album={al}
+                  showMenu={hasContextMenuItems('album')}
+                  onOpenAlbum={() => navigate({ kind: 'album', id: al.id })}
+                  onOpenArtist={(id) => navigate({ kind: 'artist', id })}
+                  onOpenMenu={(e) => openMenu(e, 'album', al)}
+                />
               {/each}
             </div>
           {:else}
             {#each albums as al (al.id)}
-              <div class="row" onclick={() => navigate({ kind: 'album', id: al.id })}>
-                <div class="art thumb">
-                  {#if al.art_id}<img src={artUrl(al.art_id, 'tiny')} alt="" loading="lazy" />{:else}<div class="art-ph"><Icon name="music" size={24} /></div>{/if}
-                </div>
-                <div class="row-meta">
-                  <div class="row-title">{al.title}</div>
-                  <div class="row-sub">
-                    {#if al.artist_id != null}
-                      <a
-                        class="artist-link"
-                        href={`/artists/${al.artist_id}`}
-                        onclick={(e) => {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          navigate({ kind: 'artist', id: al.artist_id! });
-                        }}
-                      >{al.artist_name}</a>
-                    {:else}
-                      {al.artist_name}
-                    {/if}
-                  </div>
-                  <div class="row-sub tabular">{formatAlbumSub(al)}</div>
-                </div>
-                {#if hasContextMenuItems('album')}
-                  <button class="circle-btn sm" onclick={(e) => openMenu(e, 'album', al)}><Icon name="more" size={16} /></button>
-                {/if}
-              </div>
+              <AlbumRow
+                album={al}
+                showMenu={hasContextMenuItems('album')}
+                onOpenAlbum={() => navigate({ kind: 'album', id: al.id })}
+                onOpenArtist={(id) => navigate({ kind: 'artist', id })}
+                onOpenMenu={(e) => openMenu(e, 'album', al)}
+              />
             {/each}
           {/if}
 
@@ -2640,34 +2640,22 @@
           {#if viewMode === 'tiles'}
             <div class="tile-grid">
               {#each artists as ar (ar.id)}
-                <div class="tile centered" onclick={() => navigate({ kind: 'artist', id: ar.id })}>
-                  <div class="art circle">
-                    {#if ar.art_id}<img src={artUrl(ar.art_id)} alt={ar.name} loading="lazy" />{:else}<div class="art-ph"><Icon name="artist" size={24} /></div>{/if}
-                    {#if hasContextMenuItems('artist')}
-                      <button class="tile-menu-btn" onclick={(e) => openMenu(e, 'artist', ar)}><Icon name="more" size={16} /></button>
-                    {/if}
-                  </div>
-                  <div class="tile-title">{ar.name}</div>
-                  <div class="tile-sub tabular">{ar.album_count} albums</div>
-                  <div class="tile-sub tabular">{ar.track_count} tracks</div>
-                </div>
+                <ArtistTile
+                  artist={ar}
+                  showMenu={hasContextMenuItems('artist')}
+                  onOpenArtist={() => navigate({ kind: 'artist', id: ar.id })}
+                  onOpenMenu={(e) => openMenu(e, 'artist', ar)}
+                />
               {/each}
             </div>
           {:else}
             {#each artists as ar (ar.id)}
-              <div class="row" onclick={() => navigate({ kind: 'artist', id: ar.id })}>
-                <div class="art thumb circle">
-                  {#if ar.art_id}<img src={artUrl(ar.art_id, 'tiny')} alt="" loading="lazy" />{:else}<div class="art-ph"><Icon name="artist" size={24} /></div>{/if}
-                </div>
-                <div class="row-meta">
-                  <div class="row-title">{ar.name}</div>
-                  <div class="row-sub tabular">{ar.album_count} albums</div>
-                  <div class="row-sub tabular">{ar.track_count} tracks</div>
-                </div>
-                {#if hasContextMenuItems('artist')}
-                  <button class="circle-btn sm" onclick={(e) => openMenu(e, 'artist', ar)}><Icon name="more" size={16} /></button>
-                {/if}
-              </div>
+              <ArtistRow
+                artist={ar}
+                showMenu={hasContextMenuItems('artist')}
+                onOpenArtist={() => navigate({ kind: 'artist', id: ar.id })}
+                onOpenMenu={(e) => openMenu(e, 'artist', ar)}
+              />
             {/each}
           {/if}
 
@@ -2787,16 +2775,12 @@
         {:else if activeTab === 'playlists'}
           <div class="tile-grid">
             {#each playlists as pl (pl.id)}
-              <div class="tile" onclick={() => navigate({ kind: 'playlist', id: pl.id })}>
-                <div class="art square">
-                  {#if pl.art_id}<img src={artUrl(pl.art_id)} alt={pl.title} loading="lazy" />{:else}<div class="art-ph"><Icon name="playlist" size={24} /></div>{/if}
-                  {#if hasContextMenuItems('playlist')}
-                    <button class="tile-menu-btn" onclick={(e) => openMenu(e, 'playlist', pl)}><Icon name="more" size={16} /></button>
-                  {/if}
-                </div>
-                <div class="tile-title">{pl.title}</div>
-                <div class="tile-sub tabular">{pl.track_count} tracks | {formatDuration(pl.total_duration_ms)}</div>
-              </div>
+              <PlaylistTile
+                playlist={pl}
+                showMenu={hasContextMenuItems('playlist')}
+                onOpenPlaylist={() => navigate({ kind: 'playlist', id: pl.id })}
+                onOpenMenu={(e) => openMenu(e, 'playlist', pl)}
+              />
             {/each}
           </div>
 
@@ -2840,28 +2824,12 @@
             <h3>Favorite Albums</h3>
             <div class="tile-grid">
               {#each favorites.albums as al (al.id)}
-                <div class="tile" onclick={() => navigate({ kind: 'album', id: al.id })}>
-                  <div class="art square">
-                    {#if al.art_id}<img src={artUrl(al.art_id)} alt="" />{:else}<div class="art-ph"><Icon name="music" size={24} /></div>{/if}
-                    <span class="tile-count-badge tabular" title={`${al.track_count} ${al.track_count === 1 ? 'track' : 'tracks'}`}>{al.track_count}</span>
-                  </div>
-                  <div class="tile-title">{al.title}</div>
-                  <div class="tile-sub">
-                    {#if al.artist_id != null}
-                      <a
-                        class="artist-link"
-                        href={`/artists/${al.artist_id}`}
-                        onclick={(e) => {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          navigate({ kind: 'artist', id: al.artist_id! });
-                        }}
-                      >{al.artist_name}</a>
-                    {:else}
-                      {al.artist_name}
-                    {/if}
-                  </div>
-                </div>
+                <AlbumTile
+                  album={al}
+                  hideEmptySub={true}
+                  onOpenAlbum={() => navigate({ kind: 'album', id: al.id })}
+                  onOpenArtist={(id) => navigate({ kind: 'artist', id })}
+                />
               {/each}
             </div>
           {/if}
@@ -2952,9 +2920,10 @@
         {/if}
 
         {#if albumDetail.tracks.length}
+          {@const albumSelCount = selectedFrom(albumDetail.tracks).length}
           <div class="select-all-bar">
             <label class="select-all-control">
-              <span>{selectedFrom(albumDetail.tracks).length ? `${selectedFrom(albumDetail.tracks).length} selected` : 'Select all'}</span>
+              <span>{albumSelCount ? `${albumSelCount} selected` : 'Select all'}</span>
               <input
                 type="checkbox"
                 class="track-select-cb"
@@ -2963,6 +2932,29 @@
                 onchange={() => toggleSelectAll(albumDetail!.tracks)}
               />
             </label>
+            <div class="bulk-menu-wrap">
+              <button
+                type="button"
+                class="circle-btn sm"
+                aria-label="Selected track actions"
+                title={albumSelCount ? 'Actions for selected tracks' : 'Select tracks for bulk actions'}
+                disabled={!albumSelCount || !uiConfig?.is_admin}
+                onclick={(e) => {
+                  e.stopPropagation();
+                  showBulkMenu = !showBulkMenu;
+                }}
+              >
+                <Icon name="more" size={16} />
+              </button>
+              {#if showBulkMenu && albumSelCount > 0 && uiConfig?.is_admin}
+                <div class="popover bulk-popover" onclick={(e) => e.stopPropagation()}>
+                  <button onclick={() => openBulkEditModal()}>
+                    <Icon name="edit" size={15} />
+                    <span>Edit Metadata ({albumSelCount})</span>
+                  </button>
+                </div>
+              {/if}
+            </div>
           </div>
         {/if}
 
@@ -3019,14 +3011,11 @@
           <h3 class="section-heading">More from {albumDetail.album.artist_name}</h3>
           <div class="tile-grid">
             {#each albumDetail.other_albums as al (al.id)}
-              <div class="tile" onclick={() => navigate({ kind: 'album', id: al.id })}>
-                <div class="art square">
-                  {#if al.art_id}<img src={artUrl(al.art_id)} alt={al.title} loading="lazy" />{:else}<div class="art-ph"><Icon name="music" size={24} /></div>{/if}
-                  <span class="tile-count-badge tabular" title={`${al.track_count} ${al.track_count === 1 ? 'track' : 'tracks'}`}>{al.track_count}</span>
-                </div>
-                <div class="tile-title">{al.title}</div>
-                <div class="tile-sub tabular">{formatAlbumSub(al)}</div>
-              </div>
+              <AlbumTile
+                album={al}
+                showArtist={false}
+                onOpenAlbum={() => navigate({ kind: 'album', id: al.id })}
+              />
             {/each}
           </div>
         {/if}
@@ -3148,14 +3137,11 @@
           <h3 class="section-heading">Albums</h3>
           <div class="tile-grid">
             {#each artistDetail.albums as al (al.id)}
-              <div class="tile" onclick={() => navigate({ kind: 'album', id: al.id })}>
-                <div class="art square">
-                  {#if al.art_id}<img src={artUrl(al.art_id)} alt={al.title} loading="lazy" />{:else}<div class="art-ph"><Icon name="music" size={24} /></div>{/if}
-                  <span class="tile-count-badge tabular" title={`${al.track_count} ${al.track_count === 1 ? 'track' : 'tracks'}`}>{al.track_count}</span>
-                </div>
-                <div class="tile-title">{al.title}</div>
-                <div class="tile-sub tabular">{formatAlbumSub(al)}</div>
-              </div>
+              <AlbumTile
+                album={al}
+                showArtist={false}
+                onOpenAlbum={() => navigate({ kind: 'album', id: al.id })}
+              />
             {/each}
           </div>
         {/if}
@@ -3440,1023 +3426,249 @@
 
   <!-- Queue Drawer -->
   {#if showQueueDrawer}
-    <div class="modal-backdrop" onclick={() => (showQueueDrawer = false)}>
-      <div class="drawer" transition:fly={{ y: 60, duration: 220 }} onclick={(e) => e.stopPropagation()}>
-        <div class="section-row">
-          <h3>Queue ({queue.length})</h3>
-          <div class="vol-wrap">
-            <Icon name="volume" size={16} />
-            <input type="range" min="0" max="100" value={volume} oninput={onVolume} />
-          </div>
-          <button class="circle-btn sm" aria-label="Close queue" onclick={() => (showQueueDrawer = false)}>
-            <Icon name="close" size={15} />
-          </button>
-        </div>
-        {#each queue as t, i}
-          <div class="row compact" class:playing={i === queueIndex} onclick={() => startQueue(queue, i)}>
-            <div class="track-num tabular">{i + 1}</div>
-            <div class="row-meta">
-              <div class="row-title">{t.title}</div>
-              <div class="row-sub">{formatTrackArtists(t)}</div>
-            </div>
-          </div>
-        {/each}
-      </div>
-    </div>
+    <QueueDrawer
+      {queue}
+      {queueIndex}
+      {volume}
+      onPlayIndex={(i) => startQueue(queue, i)}
+      onVolume={onVolume}
+      onClose={() => (showQueueDrawer = false)}
+    />
   {/if}
 
   <!-- Context Menu -->
   {#if contextMenu}
-    <div class="popover floating" style={`left:${contextMenu.x}px;top:${contextMenu.y}px`} onclick={(e) => e.stopPropagation()}>
-      {#if contextMenu.kind === 'track'}
-        <button onclick={() => { queue.splice(queueIndex + 1, 0, contextMenu!.item); queue = [...queue]; contextMenu = null; showToast('Playing next'); }}>Play next</button>
-        <button onclick={() => { queue = [...queue, contextMenu!.item]; contextMenu = null; showToast('Added to end of queue'); }}>Play last</button>
-        {#if uiConfig?.features.favorites}
-          <button onclick={() => { toggleFavorite('track', contextMenu!.item.id, contextMenu!.item.is_favorite); contextMenu = null; }}>
-            {contextMenu.item.is_favorite ? 'Remove favorite' : 'Add to favorites'}
-          </button>
-        {/if}
-        {#if uiConfig?.features.playlists}
-          <button onclick={async () => { playlistModalTrackIds = [contextMenu!.item.id]; playlists = await api.playlists(); showPlaylistModal = true; contextMenu = null; }}>Add to playlist</button>
-        {/if}
-        {#if contextMenu.item.artist_id}
-          <button onclick={() => { navigate({ kind: 'artist', id: contextMenu!.item.artist_id }); }}>
-            {(contextMenu.item.additional_artists?.length ?? 0) > 0
-              ? `View ${contextMenu.item.artist_name}`
-              : 'View Artist'}
-          </button>
-        {/if}
-        {#each contextMenu.item.additional_artists ?? [] as extra (extra.id)}
-          <button onclick={() => { navigate({ kind: 'artist', id: extra.id }); }}>
-            View {extra.name}
-          </button>
-        {/each}
-        {#if contextMenu.item.album_id}
-          <button onclick={() => { navigate({ kind: 'album', id: contextMenu!.item.album_id }); }}>View Album</button>
-        {/if}
-      {/if}
-
-      {#if contextMenu.kind === 'playlist' && contextMenu.item.is_owner}
-        <button onclick={() => { openShareModal(contextMenu!.item); contextMenu = null; }}>
-          <Icon name="share" size={15} />
-          <span>Share</span>
-        </button>
-        <button onclick={() => { openArtModal('playlist', contextMenu!.item.id, contextMenu!.item.art_id ?? null); contextMenu = null; }}>
-          <Icon name="image" size={15} />
-          <span>Modify Art</span>
-        </button>
-      {/if}
-
-      {#if contextMenu.kind === 'album'}
-        <button onclick={async () => {
-          const id = contextMenu!.item.id;
-          contextMenu = null;
-          insertPlayNext(await resolveAlbumTracks(id));
-        }}>
-          <Icon name="queue-next" size={15} />
-          <span>Play next</span>
-        </button>
-        <button onclick={async () => {
-          const id = contextMenu!.item.id;
-          contextMenu = null;
-          const list = await resolveAlbumTracks(id);
-          if (!list.length) {
-            showToast('No tracks to add');
-            return;
-          }
-          queue = [...queue, ...list];
-          showToast(`Added ${list.length} track${list.length === 1 ? '' : 's'} to queue`);
-        }}>
-          <Icon name="queue-add" size={15} />
-          <span>Play last</span>
-        </button>
-        {#if uiConfig?.features.playlists}
-          <button onclick={async () => {
-            const id = contextMenu!.item.id;
-            contextMenu = null;
-            const list = await resolveAlbumTracks(id);
-            if (!list.length) {
-              showToast('No tracks to add');
-              return;
-            }
-            playlistModalTrackIds = list.map((t) => t.id);
-            playlists = await api.playlists();
-            showPlaylistModal = true;
-          }}>
-            <Icon name="playlist-add" size={15} />
-            <span>Add to playlist</span>
-          </button>
-        {/if}
-      {/if}
-
-      {#if uiConfig?.is_admin && contextMenu.kind !== 'playlist'}
-        {#if contextMenu.kind === 'track' || contextMenu.kind === 'album'}<hr />{/if}
-        {#if contextMenu.kind === 'track' && selectedTrackIds.size > 1 && selectedTrackIds.has(contextMenu.item.id)}
-          <button onclick={() => {
-            openBulkEditModal();
-            contextMenu = null;
-          }}>
-            <Icon name="edit" size={15} />
-            <span>Mark as Disk # ({selectedTrackIds.size})</span>
-          </button>
-        {/if}
-        <button onclick={() => {
-          openEditModal(contextMenu!.kind as any, contextMenu!.item);
-          contextMenu = null;
-        }}>
-          <Icon name="edit" size={15} />
-          <span>Edit metadata</span>
-        </button>
-        <button onclick={() => { openArtModal(contextMenu!.kind as any, contextMenu!.item.id, contextMenu!.item.art_id ?? null); contextMenu = null; }}>
-          <Icon name="image" size={15} />
-          <span>Modify Art</span>
-        </button>
-        {#if contextMenu.kind === 'album' || contextMenu.kind === 'artist'}
-          <button onclick={() => { triggerEntityRescan(contextMenu!.kind as 'album' | 'artist', contextMenu!.item.id); contextMenu = null; }}>
-            <Icon name="refresh" size={15} />
-            <span>Re-scan</span>
-          </button>
-        {/if}
-        {#if contextMenu.kind === 'track' || contextMenu.kind === 'album'}
-          <button onclick={() => { encodingModal = { kind: contextMenu!.kind as any, id: contextMenu!.item.id, encoding: 'koi8-r' }; contextMenu = null; }}>
-            <Icon name="charset" size={15} />
-            <span>Re-scan encoding</span>
-          </button>
-        {/if}
-        {#if uiConfig.features.tag_writeback}
-          <button onclick={() => { triggerWriteTags(contextMenu!.kind as any, contextMenu!.item.id); contextMenu = null; }}>
-            <Icon name="save" size={15} />
-            <span>Write tags to file</span>
-          </button>
-        {/if}
-        {#if contextMenu.kind === 'album' && pluginActionsFor('album').length}
-          <hr />
-          {#each pluginActionsFor('album') as { plugin, action } (`${plugin.name}:${action.id}`)}
-            <button
-              class="ext-menu-item"
-              title={`External plugin: ${plugin.display_name || plugin.name}`}
-              onclick={() => {
-                const aid = contextMenu!.item.id;
-                contextMenu = null;
-                triggerAlbumPluginAction(aid, plugin, action);
-              }}
-            >
-              <Icon name="external" size={15} />
-              <span class="ext-menu-label">{action.label}</span>
-              <span class="ext-badge">Ext</span>
-            </button>
-          {/each}
-        {/if}
-        {#if contextMenu.kind === 'track' || contextMenu.kind === 'album'}
-          <hr />
-          <button
-            class="danger"
-            onclick={() => {
-              openDeleteModal(contextMenu!.kind as 'track' | 'album', contextMenu!.item);
-              contextMenu = null;
-            }}
-          >
-            <Icon name="trash" size={15} />
-            <span>Delete</span>
-          </button>
-        {/if}
-      {/if}
-    </div>
+    {@const cm = contextMenu}
+    <ContextMenu
+      x={cm.x}
+      y={cm.y}
+      kind={cm.kind}
+      item={cm.item}
+      {uiConfig}
+      albumPluginActions={pluginActionsFor('album')}
+      onClose={() => (contextMenu = null)}
+      onTrackPlayNext={() => {
+        queue.splice(queueIndex + 1, 0, cm.item);
+        queue = [...queue];
+        showToast('Playing next');
+      }}
+      onTrackPlayLast={() => {
+        queue = [...queue, cm.item];
+        showToast('Added to end of queue');
+      }}
+      onToggleFavorite={() => toggleFavorite('track', cm.item.id, cm.item.is_favorite)}
+      onTrackAddToPlaylist={async () => {
+        playlistModalTrackIds = [cm.item.id];
+        playlists = await api.playlists();
+        showPlaylistModal = true;
+      }}
+      onOpenArtist={(id) => navigate({ kind: 'artist', id })}
+      onOpenAlbum={(id) => navigate({ kind: 'album', id })}
+      onPlaylistShare={() => openShareModal(cm.item)}
+      onOpenArt={() => openArtModal(cm.kind as any, cm.item.id, cm.item.art_id ?? null)}
+      onAlbumPlayNext={async () => {
+        const tracksToAdd = await resolveAlbumTracks(cm.item.id);
+        insertPlayNext(tracksToAdd);
+      }}
+      onAlbumPlayLast={async () => {
+        const tracksToAdd = await resolveAlbumTracks(cm.item.id);
+        if (tracksToAdd.length) {
+          queue = [...queue, ...tracksToAdd];
+          showToast(`Added ${tracksToAdd.length} tracks to end of queue`);
+        }
+      }}
+      onAlbumAddToPlaylist={async () => {
+        const tracksToAdd = await resolveAlbumTracks(cm.item.id);
+        if (!tracksToAdd.length) return;
+        playlistModalTrackIds = tracksToAdd.map((t) => t.id);
+        playlists = await api.playlists();
+        showPlaylistModal = true;
+      }}
+      onEdit={() => openEditModal(cm.kind as any, cm.item)}
+      onRescan={() => triggerEntityRescan(cm.kind as 'album' | 'artist', cm.item.id)}
+      onRescanEncoding={() => {
+        encodingModal = { kind: cm.kind as any, id: cm.item.id, encoding: 'koi8-r' };
+      }}
+      onWriteTags={() => triggerWriteTags(cm.kind as any, cm.item.id)}
+      onRunAlbumPluginAction={(plugin, action) =>
+        triggerAlbumPluginAction(cm.item.id, plugin, action)}
+      onDelete={() => openDeleteModal(cm.kind as 'track' | 'album', cm.item)}
+    />
   {/if}
 
   <!-- Sign In Modal -->
   {#if showLoginModal}
-    <div class="modal-backdrop" onclick={() => (showLoginModal = false)}>
-      <form class="modal" onclick={(e) => e.stopPropagation()} onsubmit={handleLogin}>
-        <div class="modal-header">
-          <h3>Sign In</h3>
-          <button type="button" class="circle-btn sm" aria-label="Close" onclick={() => (showLoginModal = false)}>
-            <Icon name="close" size={15} />
-          </button>
-        </div>
-        <input placeholder="Username" bind:value={loginUser} required />
-        <input type="password" placeholder="Password" bind:value={loginPass} required />
-        <div class="modal-actions">
-          <button type="button" class="pill-btn" onclick={() => (showLoginModal = false)}>Cancel</button>
-          <button type="submit" class="pill-btn primary">Sign In</button>
-        </div>
-      </form>
-    </div>
+    <LoginModal
+      bind:username={loginUser}
+      bind:password={loginPass}
+      onSubmit={handleLogin}
+      onClose={() => (showLoginModal = false)}
+    />
   {/if}
 
   <!-- Share Playlist Modal -->
   {#if shareModal}
-    <div class="modal-backdrop" onclick={() => (shareModal = null)}>
-      <div class="modal" onclick={(e) => e.stopPropagation()}>
-        <div class="modal-header">
-          <h3>Share "{shareModal.title}"</h3>
-          <button type="button" class="circle-btn sm" aria-label="Close" onclick={() => (shareModal = null)}>
-            <Icon name="close" size={15} />
-          </button>
-        </div>
-        {#if shareModal.loading}
-          <p class="detail-sub">Generating secret link…</p>
-        {:else if shareModal.token}
-          <p class="detail-sub">Anyone with this secret link can view and play this playlist.</p>
-          <input
-            readonly
-            value={`${window.location.origin}/playlists/shared/${encodeURIComponent(shareModal.token)}`}
-            onclick={(e) => (e.currentTarget as HTMLInputElement).select()}
-          />
-          <div class="modal-actions">
-            <button type="button" class="pill-btn danger" onclick={revokeShareLink}>Revoke</button>
-            <button type="button" class="pill-btn" onclick={regenerateShareLink}>Regenerate</button>
-            <button type="button" class="pill-btn primary" onclick={() => copyShareLink(shareModal!.token!)}>Copy link</button>
-          </div>
-        {/if}
-      </div>
-    </div>
+    <SharePlaylistModal
+      title={shareModal.title}
+      token={shareModal.token}
+      loading={shareModal.loading}
+      onCopy={copyShareLink}
+      onRegenerate={regenerateShareLink}
+      onRevoke={revokeShareLink}
+      onClose={() => (shareModal = null)}
+    />
   {/if}
 
   <!-- Add to Playlist Modal -->
   {#if showPlaylistModal}
-    <div
-      class="modal-backdrop"
-      onpointerdown={onBackdropPointerDown}
-      onclick={(e) => handleBackdropClick(e, () => (showPlaylistModal = false), newPlaylistTitle.trim() !== '')}
-    >
-      <div class="modal" onclick={(e) => e.stopPropagation()}>
-        <div class="modal-header">
-          <h3>Add to Playlist</h3>
-          <button type="button" class="circle-btn sm" aria-label="Close" onclick={() => (showPlaylistModal = false)}>
-            <Icon name="close" size={15} />
-          </button>
-        </div>
-        {#if playlists.length}
-          <div class="playlist-picker-list">
-            {#each playlists as pl}
-              <button class="pill-btn full" onclick={async () => {
-                await api.addPlaylistTracks(pl.id, playlistModalTrackIds);
-                showPlaylistModal = false;
-                showToast(`Added to ${pl.title}`);
-              }}>{pl.title}</button>
-            {/each}
-          </div>
-          <hr class="modal-sep" />
-        {/if}
-        <form class="modal-form" onsubmit={async (e) => {
-          e.preventDefault();
-          if (!newPlaylistTitle.trim()) return;
-          const { id } = await api.createPlaylist(newPlaylistTitle);
-          await api.addPlaylistTracks(id, playlistModalTrackIds);
-          newPlaylistTitle = '';
-          showPlaylistModal = false;
-          showToast('Created playlist');
-          await loadTabData();
-        }}>
-          <input placeholder="New playlist title..." bind:value={newPlaylistTitle} />
-          <button type="submit" class="pill-btn primary full">Create & Add</button>
-        </form>
-      </div>
-    </div>
+    <PlaylistPickerModal
+      {playlists}
+      bind:newPlaylistTitle={newPlaylistTitle}
+      onSelectPlaylist={async (pl) => {
+        await api.addPlaylistTracks(pl.id, playlistModalTrackIds);
+        showPlaylistModal = false;
+        showToast(`Added to ${pl.title}`);
+      }}
+      onCreatePlaylist={async (e) => {
+        e.preventDefault();
+        if (!newPlaylistTitle.trim()) return;
+        const { id } = await api.createPlaylist(newPlaylistTitle);
+        await api.addPlaylistTracks(id, playlistModalTrackIds);
+        newPlaylistTitle = '';
+        showPlaylistModal = false;
+        showToast('Created playlist');
+        await loadTabData();
+      }}
+      onClose={() => (showPlaylistModal = false)}
+    />
   {/if}
 
   <!-- Edit Metadata Modal -->
   {#if editModal}
-    <div
-      class="modal-backdrop"
-      onpointerdown={onBackdropPointerDown}
-      onclick={(e) => handleBackdropClick(e, () => (editModal = null), isEditModalDirty())}
-    >
-      <form class="modal" onclick={(e) => e.stopPropagation()} onsubmit={submitEdit}>
-        <div class="modal-header">
-          <h3>Edit {editModal.kind}</h3>
-          <button type="button" class="circle-btn sm" aria-label="Close" onclick={() => (editModal = null)}>
-            <Icon name="close" size={15} />
-          </button>
-        </div>
-        <input placeholder={editModal.kind === 'artist' ? 'Artist name' : 'Title'} bind:value={editModal.title} required />
-        {#if editModal.kind === 'album'}
-          <input placeholder="Album artist" bind:value={editModal.artist} />
-          <div class="modal-row">
-            <input placeholder="Year" bind:value={editModal.year} />
-            <select bind:value={editModal.release_format} aria-label="Release format">
-              <option value="">Format (unspecified)</option>
-              <option value="CD">CD</option>
-              <option value="LP">LP</option>
-              <option value="Digital">Digital</option>
-            </select>
-          </div>
-          <input placeholder="Country (e.g. Germany, US, Japan)" bind:value={editModal.release_country} />
-          <input placeholder="Label (e.g. Harvest, Mercury)" bind:value={editModal.label} />
-          <input placeholder="Catalog # (e.g. CDP 7 46025 2)" bind:value={editModal.catalog_number} />
-        {:else if editModal.kind === 'track'}
-          <input placeholder="Main artist" bind:value={editModal.artist} list="known-artists-list" />
-          <div class="extra-artists-field">
-            <span class="extra-artists-label">Additional artists</span>
-            {#if editModal.additional_artists.length}
-              <div class="extra-artist-chips">
-                {#each editModal.additional_artists as extraName, idx (extraName + idx)}
-                  <span class="extra-artist-chip">
-                    <span>{extraName}</span>
-                    <button
-                      type="button"
-                      class="chip-remove"
-                      aria-label={`Remove ${extraName}`}
-                      onclick={() => removeEditAdditionalArtist(idx)}
-                    >×</button>
-                  </span>
-                {/each}
-              </div>
-            {/if}
-            <div class="extra-artist-add-row">
-              <input
-                placeholder="Add contributing artist (e.g. Meja, Deadmau5)"
-                list="known-artists-list"
-                bind:value={editModal.newAdditionalArtist}
-                onkeydown={(ev) => {
-                  if (ev.key === 'Enter') {
-                    ev.preventDefault();
-                    addEditAdditionalArtist();
-                  }
-                }}
-              />
-              <button
-                type="button"
-                class="pill-btn sm"
-                disabled={!editModal.newAdditionalArtist.trim()}
-                onclick={addEditAdditionalArtist}
-              >Add</button>
-            </div>
-            <datalist id="known-artists-list">
-              {#each artists as ar (ar.id)}
-                <option value={ar.name}></option>
-              {/each}
-            </datalist>
-          </div>
-          <input placeholder="Album" bind:value={editModal.album} />
-          <input placeholder="Year" bind:value={editModal.year} />
-          <div class="modal-row">
-            <input placeholder="Disc #" bind:value={editModal.disc_number} />
-            <input placeholder="Track #" bind:value={editModal.track_number} />
-          </div>
-          <input placeholder="Disc subtitle (e.g. Music for Loving)" bind:value={editModal.disc_subtitle} />
-        {/if}
-        {#if adminPlugins.some((p) => (p.inputs?.[editModal!.kind]?.length ?? 0) > 0)}
-          <hr class="modal-sep" />
-          <div class="plugin-inputs-section">
-            <div class="plugin-section-title">External Providers</div>
-            {#each adminPlugins.filter((p) => (p.inputs?.[editModal!.kind]?.length ?? 0) > 0) as plugin}
-              <div class="plugin-group">
-                <div class="plugin-group-header">
-                  <span>{plugin.display_name || plugin.name}</span>
-                  {#if editModal.pluginPermalinks[plugin.name]}
-                    <a
-                      class="plugin-link"
-                      href={editModal.pluginPermalinks[plugin.name]!}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                    >
-                      Open ↗
-                    </a>
-                  {/if}
-                </div>
-                {#each plugin.inputs?.[editModal.kind] ?? [] as field}
-                  {@const resolvedVal = editModal.pluginResolved[plugin.name]?.[field.key]}
-                  <label class="plugin-field">
-                    <span class="plugin-field-label">{field.label}</span>
-                    <input
-                      type={field.kind === 'url' ? 'url' : 'text'}
-                      placeholder={field.placeholder ?? ''}
-                      value={editModal.pluginInputs[plugin.name]?.[field.key] ?? ''}
-                      oninput={(ev) => {
-                        if (!editModal) return;
-                        if (!editModal.pluginInputs[plugin.name]) editModal.pluginInputs[plugin.name] = {};
-                        editModal.pluginInputs[plugin.name][field.key] = (ev.currentTarget as HTMLInputElement).value;
-                      }}
-                    />
-                    {#if resolvedVal && !(editModal.pluginInputs[plugin.name]?.[field.key] ?? '').trim()}
-                      <span class="plugin-field-hint">Auto-matched: {resolvedVal}</span>
-                    {:else if field.help}
-                      <span class="plugin-field-hint">{field.help}</span>
-                    {/if}
-                  </label>
-                {/each}
-              </div>
-            {/each}
-          </div>
-        {/if}
-
-        <div class="modal-actions">
-          <button type="button" class="pill-btn" onclick={() => (editModal = null)}>Cancel</button>
-          <button type="submit" class="pill-btn primary">Save</button>
-        </div>
-      </form>
-    </div>
+    <EditMetadataModal
+      bind:modal={editModal}
+      {artists}
+      {adminPlugins}
+      isDirty={isEditModalDirty()}
+      onAddAdditionalArtist={addEditAdditionalArtist}
+      onRemoveAdditionalArtist={removeEditAdditionalArtist}
+      onSubmit={submitEdit}
+      onClose={() => (editModal = null)}
+    />
   {/if}
 
-  <!-- Plugin Track Sync Preview Modal -->
+  <!-- Plugin Album Sync Preview Modal -->
   {#if pluginTrackSyncModal}
-    <div
-      class="modal-backdrop"
-      onpointerdown={onBackdropPointerDown}
-      onclick={(e) =>
-        handleBackdropClick(
-          e,
-          () => (pluginTrackSyncModal = null),
-          Boolean(pluginTrackSyncModal?.applying),
-        )}
-    >
-      <div class="modal wide" role="dialog" aria-modal="true" onclick={(e) => e.stopPropagation()}>
-        <div class="modal-header">
-          <div>
-            <h3>{pluginTrackSyncModal.actionLabel}</h3>
-            <div class="modal-sub">
-              External plugin: {pluginTrackSyncModal.pluginDisplayName}
-              {#if pluginTrackSyncModal.preview?.permalink}
-                · <a
-                    class="plugin-link"
-                    href={pluginTrackSyncModal.preview.permalink}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                  >View source ↗</a>
-              {/if}
-            </div>
-          </div>
-          <button
-            type="button"
-            class="circle-btn sm"
-            aria-label="Close"
-            disabled={pluginTrackSyncModal.applying}
-            onclick={() => (pluginTrackSyncModal = null)}
-          >
-            <Icon name="close" size={15} />
-          </button>
-        </div>
-
-        {#if pluginTrackSyncModal.loading}
-          <p class="modal-desc">Fetching tracklist from {pluginTrackSyncModal.pluginDisplayName}…</p>
-        {:else if pluginTrackSyncModal.error}
-          <p class="modal-desc error-text">{pluginTrackSyncModal.error}</p>
-        {:else if pluginTrackSyncModal.preview}
-          {@const preview = pluginTrackSyncModal.preview}
-          {@const matchedCount = preview.matches.filter((m) => m.matched).length}
-          {#if preview.remote_track_count === 0}
-            <p class="modal-desc">No matching tracklist was found on {pluginTrackSyncModal.pluginDisplayName}.</p>
-          {:else}
-            <p class="modal-desc">
-              Matched <strong>{matchedCount}</strong> of <strong>{preview.matches.length}</strong> local tracks
-              against {preview.remote_track_count} tracks from {pluginTrackSyncModal.pluginDisplayName}.
-            </p>
-            <div class="sync-match-list">
-              {#each preview.matches as m (m.track_id)}
-                <label class="sync-match-row" class:unmatched={!m.matched}>
-                  <input
-                    type="checkbox"
-                    disabled={!m.matched || pluginTrackSyncModal.applying}
-                    checked={pluginTrackSyncModal.selectedTrackIds.has(m.track_id)}
-                    onchange={() => togglePluginSyncTrack(m.track_id)}
-                  />
-                  <div class="sync-match-body">
-                    <div class="sync-match-line current">
-                      <span class="sync-pos tabular">D{m.current_disc_number ?? '–'}·#{m.current_track_number ?? '–'}</span>
-                      <span class="sync-title">{m.current_title}</span>
-                    </div>
-                    {#if m.matched}
-                      <div class="sync-match-line proposed" class:changed={m.changed}>
-                        <span class="sync-pos tabular">→ D{m.proposed_disc_number ?? '–'}·#{m.proposed_track_number ?? '–'}</span>
-                        <span class="sync-title">{m.proposed_title}</span>
-                      </div>
-                    {:else}
-                      <div class="sync-match-line unmatched-label">No match found</div>
-                    {/if}
-                  </div>
-                  <div class="sync-match-right tabular">
-                    {#if m.matched}
-                      <span class="sync-score" class:unchanged={!m.changed}>
-                        {m.changed ? `${Math.round(m.similarity * 100)}%` : 'Same'}
-                      </span>
-                    {:else}
-                      <span class="sync-score unchanged">—</span>
-                    {/if}
-                  </div>
-                </label>
-              {/each}
-            </div>
-          {/if}
-        {/if}
-
-        <div class="modal-actions">
-          <button
-            type="button"
-            class="pill-btn"
-            disabled={pluginTrackSyncModal.applying}
-            onclick={() => (pluginTrackSyncModal = null)}
-          >
-            Cancel
-          </button>
-          {#if pluginTrackSyncModal.preview && pluginTrackSyncModal.preview.remote_track_count > 0}
-            <button
-              type="button"
-              class="pill-btn primary"
-              disabled={pluginTrackSyncModal.applying || pluginTrackSyncModal.selectedTrackIds.size === 0}
-              onclick={applyPluginTrackSync}
-            >
-              {pluginTrackSyncModal.applying
-                ? 'Applying…'
-                : `Apply (${pluginTrackSyncModal.selectedTrackIds.size})`}
-            </button>
-          {/if}
-        </div>
-      </div>
-    </div>
+    <PluginTrackSyncModal
+      actionLabel={pluginTrackSyncModal.actionLabel}
+      pluginDisplayName={pluginTrackSyncModal.pluginDisplayName}
+      loading={pluginTrackSyncModal.loading}
+      applying={pluginTrackSyncModal.applying}
+      error={pluginTrackSyncModal.error}
+      preview={pluginTrackSyncModal.preview}
+      applyAlbumMetadata={pluginTrackSyncModal.applyAlbumMetadata}
+      selectedTrackIds={pluginTrackSyncModal.selectedTrackIds}
+      onToggleAlbumMetadata={togglePluginSyncAlbumMetadata}
+      onToggleTrack={togglePluginSyncTrack}
+      onApply={applyPluginTrackSync}
+      onClose={() => (pluginTrackSyncModal = null)}
+    />
   {/if}
 
-  <!-- Bulk Mark as Disk # Modal -->
+  <!-- Bulk Edit Metadata Modal -->
   {#if bulkEditModal}
-    {@const discTrimmed = String(bulkEditModal.discNumber ?? '').trim()}
-    <div
-      class="modal-backdrop"
-      onpointerdown={onBackdropPointerDown}
-      onclick={(e) =>
-        handleBackdropClick(
-          e,
-          () => (bulkEditModal = null),
-          Boolean(discTrimmed || bulkEditModal?.saving),
-        )}
-    >
-      <form class="modal" role="dialog" aria-modal="true" onclick={(e) => e.stopPropagation()} onsubmit={submitBulkEdit}>
-        <div class="modal-header">
-          <h3>Mark as Disk # ({bulkEditModal.trackIds.length})</h3>
-          <button
-            type="button"
-            class="circle-btn sm"
-            aria-label="Close"
-            disabled={bulkEditModal.saving}
-            onclick={() => (bulkEditModal = null)}
-          >
-            <Icon name="close" size={15} />
-          </button>
-        </div>
-        <p class="modal-desc">
-          Move {bulkEditModal.trackIds.length} selected {bulkEditModal.trackIds.length === 1 ? 'track' : 'tracks'} to:
-        </p>
-        <input
-          type="number"
-          min="1"
-          step="1"
-          placeholder="Disk # (e.g. 1, 2)"
-          required
-          disabled={bulkEditModal.saving}
-          bind:value={bulkEditModal.discNumber}
-        />
-        <div class="modal-actions">
-          <button
-            type="button"
-            class="pill-btn"
-            disabled={bulkEditModal.saving}
-            onclick={() => (bulkEditModal = null)}
-          >
-            Cancel
-          </button>
-          <button
-            type="submit"
-            class="pill-btn primary"
-            disabled={bulkEditModal.saving || !discTrimmed}
-          >
-            {bulkEditModal.saving ? 'Saving…' : 'Save'}
-          </button>
-        </div>
-      </form>
-    </div>
+    <BulkDiscModal
+      trackCount={bulkEditModal.trackIds.length}
+      artists={artists}
+      bind:artist={bulkEditModal.artist}
+      bind:album={bulkEditModal.album}
+      bind:discNumber={bulkEditModal.discNumber}
+      bind:discTotal={bulkEditModal.discTotal}
+      saving={bulkEditModal.saving}
+      onSubmit={submitBulkEdit}
+      onClose={() => (bulkEditModal = null)}
+    />
   {/if}
 
   <!-- Delete Confirmation Modal -->
   {#if deleteModal}
-    {@const nameMatches = deleteModal.confirmInput.trim() === deleteModal.name.trim()}
-    <div
-      class="modal-backdrop"
-      onpointerdown={onBackdropPointerDown}
-      onclick={(e) =>
-        handleBackdropClick(
-          e,
-          () => (deleteModal = null),
-          Boolean(deleteModal?.confirmInput.trim() || deleteModal?.deleting),
-        )}
-    >
-      <form class="modal" role="dialog" aria-modal="true" onclick={(e) => e.stopPropagation()} onsubmit={submitDelete}>
-        <div class="modal-header">
-          <h3>Delete {deleteModal.kind}</h3>
-          <button
-            type="button"
-            class="circle-btn sm"
-            aria-label="Close"
-            disabled={deleteModal.deleting}
-            onclick={() => (deleteModal = null)}
-          >
-            <Icon name="close" size={15} />
-          </button>
-        </div>
-        <p class="modal-desc">
-          This will permanently delete <strong>{deleteModal.trackCount} {deleteModal.trackCount === 1 ? 'track' : 'tracks'}</strong> from disk.
-          Enter <strong>{deleteModal.name}</strong> to confirm:
-        </p>
-        <input
-          placeholder={deleteModal.name}
-          autocomplete="off"
-          disabled={deleteModal.deleting}
-          bind:value={deleteModal.confirmInput}
-        />
-        <div class="modal-actions">
-          <button
-            type="button"
-            class="pill-btn"
-            disabled={deleteModal.deleting}
-            onclick={() => (deleteModal = null)}
-          >
-            Cancel
-          </button>
-          <button
-            type="submit"
-            class="pill-btn danger"
-            disabled={!nameMatches || deleteModal.deleting}
-          >
-            {deleteModal.deleting ? 'Deleting…' : 'Confirm'}
-          </button>
-        </div>
-      </form>
-    </div>
+    <DeleteConfirmModal
+      kind={deleteModal.kind}
+      name={deleteModal.name}
+      trackCount={deleteModal.trackCount}
+      bind:confirmInput={deleteModal.confirmInput}
+      deleting={deleteModal.deleting}
+      onSubmit={submitDelete}
+      onClose={() => (deleteModal = null)}
+    />
   {/if}
 
   <!-- Merge Confirmation Modal -->
   {#if mergeConfirmModal}
-    <div
-      class="modal-backdrop"
-      onpointerdown={onBackdropPointerDown}
-      onclick={(e) => handleBackdropClick(e, () => (mergeConfirmModal = null), Boolean(mergeConfirmModal?.merging))}
-    >
-      <div class="modal" role="dialog" aria-modal="true" onclick={(e) => e.stopPropagation()}>
-        <div class="modal-header">
-          <h3>Merge {mergeConfirmModal.entityType}</h3>
-          <button
-            type="button"
-            class="circle-btn sm"
-            aria-label="Close"
-            disabled={mergeConfirmModal.merging}
-            onclick={() => (mergeConfirmModal = null)}
-          >
-            <Icon name="close" size={15} />
-          </button>
-        </div>
-        <p class="modal-desc">
-          There is already {mergeConfirmModal.entityType} {mergeConfirmModal.targetName}, do you want to merge the contents?
-        </p>
-        <div class="modal-actions">
-          <button
-            type="button"
-            class="pill-btn"
-            disabled={mergeConfirmModal.merging}
-            onclick={() => (mergeConfirmModal = null)}
-          >
-            Cancel
-          </button>
-          {#if mergeConfirmModal.entityType === 'album'}
-            <button
-              type="button"
-              class="pill-btn"
-              disabled={mergeConfirmModal.merging}
-              onclick={keepAsSeparateVariant}
-            >
-              Keep as separate variants
-            </button>
-          {/if}
-          <button
-            type="button"
-            class="pill-btn primary"
-            disabled={mergeConfirmModal.merging}
-            onclick={confirmMerge}
-          >
-            {mergeConfirmModal.merging ? 'Merging…' : 'Yes'}
-          </button>
-        </div>
-      </div>
-    </div>
+    <MergeConfirmModal
+      entityType={mergeConfirmModal.entityType}
+      targetName={mergeConfirmModal.targetName}
+      merging={mergeConfirmModal.merging}
+      onConfirmMerge={confirmMerge}
+      onKeepSeparate={mergeConfirmModal.entityType === 'album' ? keepAsSeparateVariant : null}
+      onClose={() => (mergeConfirmModal = null)}
+    />
   {/if}
 
   <!-- Modify Art Modal -->
   {#if artModal}
-    {@const artPlugins = artCapablePlugins(artModal.kind)}
-    <div
-      class="modal-backdrop"
-      onpointerdown={onBackdropPointerDown}
-      onclick={(e) => handleBackdropClick(e, closeArtModal, isArtModalDirty())}
-    >
-      <form class="modal" onclick={(e) => e.stopPropagation()} onsubmit={saveArtModal}>
-        <div class="modal-header">
-          <h3>Modify Art</h3>
-          <button type="button" class="circle-btn sm" aria-label="Close" onclick={closeArtModal}>
-            <Icon name="close" size={15} />
-          </button>
-        </div>
-
-        <div class="art-preview-box" class:circle={artModal.kind === 'artist'}>
-          {#if artModal.previewUrl}
-            <img
-              src={artModal.previewUrl}
-              alt="Art preview"
-              onerror={() => {
-                if (artModal) artModal.error = 'Could not load preview image.';
-              }}
-            />
-          {:else}
-            <div class="art-ph">
-              <Icon name={artModal.kind === 'artist' ? 'artist' : 'music'} size={36} />
-            </div>
-          {/if}
-        </div>
-
-        {#if artModal.error}
-          <div class="modal-error">{artModal.error}</div>
-        {/if}
-
-        <label class="art-option">
-          <span class="plugin-field-label">Upload file</span>
-          <input type="file" accept="image/*" onchange={onArtFilePicked} />
-        </label>
-
-        <label class="art-option">
-          <span class="plugin-field-label">Paste image URL</span>
-          <input
-            type="url"
-            placeholder="https://..."
-            value={artModal.urlInput}
-            oninput={(ev) => onArtUrlInput((ev.currentTarget as HTMLInputElement).value)}
-          />
-        </label>
-
-        {#if artModal.kind !== 'artist'}
-          <label class="art-option">
-            <span class="plugin-field-label">Existing images (tags &amp; directory)</span>
-            <select
-              value={artModal.selectedCandidate}
-              disabled={artModal.candidates.length === 0}
-              onchange={(ev) => onArtCandidateSelected((ev.currentTarget as HTMLSelectElement).value)}
-            >
-              <option value="">
-                {artModal.candidates.length ? 'Select an existing image...' : 'No embedded or folder images found'}
-              </option>
-              {#each artModal.candidates as c}
-                <option value={c.id}>{c.label}</option>
-              {/each}
-            </select>
-          </label>
-        {/if}
-
-        {#if uiConfig?.features.plugins && artPlugins.length > 0}
-          <div class="art-option">
-            <span class="plugin-field-label">Query plugin for art</span>
-            <div class="art-plugin-row">
-              <select bind:value={artModal.selectedPlugin}>
-                {#each artPlugins as p}
-                  <option value={p.name}>{p.display_name || p.name}</option>
-                {/each}
-              </select>
-              <button
-                type="button"
-                class="pill-btn"
-                disabled={artModal.queryingPlugin || !artModal.selectedPlugin}
-                onclick={queryArtFromPlugin}
-              >
-                {artModal.queryingPlugin ? 'Querying...' : 'Query'}
-              </button>
-            </div>
-          </div>
-        {/if}
-
-        <div class="modal-actions">
-          <button type="button" class="pill-btn" onclick={closeArtModal}>Cancel</button>
-          <button
-            type="submit"
-            class="pill-btn primary"
-            disabled={!artModal.pendingSource || artModal.saving}
-          >
-            {artModal.saving ? 'Saving...' : 'Save'}
-          </button>
-        </div>
-      </form>
-    </div>
+    <ArtModal
+      bind:modal={artModal}
+      artPlugins={artCapablePlugins(artModal.kind)}
+      pluginsEnabled={Boolean(uiConfig?.features.plugins)}
+      isDirty={isArtModalDirty()}
+      onFilePicked={onArtFilePicked}
+      onUrlInput={onArtUrlInput}
+      onCandidateSelected={onArtCandidateSelected}
+      onQueryPlugin={queryArtFromPlugin}
+      onSave={saveArtModal}
+      onClose={closeArtModal}
+    />
   {/if}
 
   <!-- Track Duplicates Modal -->
   {#if dupModal}
-    <div
-      class="modal-backdrop"
-      onpointerdown={onBackdropPointerDown}
-      onclick={(e) => handleBackdropClick(e, () => (dupModal = null), Boolean(dupModal?.busyKey))}
-    >
-      <div class="modal dup-modal" role="dialog" aria-modal="true" onclick={(e) => e.stopPropagation()}>
-        <div class="modal-header">
-          <h3>Duplicates — {dupModal.trackTitle}</h3>
-          <button
-            type="button"
-            class="circle-btn sm"
-            aria-label="Close"
-            disabled={Boolean(dupModal.busyKey)}
-            onclick={() => (dupModal = null)}
-          >
-            <Icon name="close" size={15} />
-          </button>
-        </div>
-
-        {#if dupModal.loading}
-          <p class="detail-sub">Loading duplicate copies…</p>
-        {:else if !dupModal.groups.length}
-          <p class="detail-sub">No duplicate groups found for this track.</p>
-        {:else}
-          {#each dupModal.groups as grp (grp.id)}
-            {@const isCleared = grp.status === 'pruned' || grp.status === 'dismissed'}
-            {@const activeCount = grp.members.filter((x) => !x.is_placeholder).length}
-            <div class="dup-modal-group">
-              <div class="dup-modal-group-head">
-                <span class="dup-modal-group-title">
-                  Group #{grp.id} · {isCleared ? `Cleared (${grp.status})` : `${(grp.similarity_score * 100).toFixed(0)}% match`}
-                </span>
-              </div>
-              {#each grp.members as m (m.track_id)}
-                {@const isThisPlaying = currentTrack?.id === m.track_id && isPlaying}
-                {@const qualityDetail = m.bitrate_kbps
-                  ? `${m.bitrate_kbps} kbps`
-                  : m.sample_rate && m.bit_depth
-                    ? `${(m.sample_rate / 1000).toFixed(1)}kHz/${m.bit_depth}b`
-                    : '—'}
-                <div class="dup-modal-row" class:placeholder={m.is_placeholder}>
-                  <div class="art thumb">
-                    {#if m.art_id}
-                      <img src={artUrl(m.art_id, 'tiny')} alt="" loading="lazy" />
-                    {:else}
-                      <div class="art-ph"><Icon name="music" size={20} /></div>
-                    {/if}
-                  </div>
-                  <button
-                    type="button"
-                    class="circle-btn sm dup-play-btn"
-                    class:active={isThisPlaying}
-                    aria-label={isThisPlaying ? `Pause ${m.title}` : `Play ${m.title}`}
-                    title={isThisPlaying ? 'Pause' : 'Play'}
-                    onclick={() => togglePreviewDuplicate(m)}
-                  >
-                    <Icon name={isThisPlaying ? 'pause' : 'play'} size={14} />
-                  </button>
-                  <div class="dup-member-info">
-                    <div class="dup-member-title">
-                      <strong>{m.title}</strong>
-                      {#if m.is_placeholder}
-                        <span class="dup-link-tag">Link</span>
-                      {/if}
-                    </div>
-                    <div class="row-sub dup-member-path">
-                      {#if m.artist_id != null}
-                        <a
-                          class="player-artist-link"
-                          href={`/artists/${m.artist_id}`}
-                          onclick={(e) => {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            dupModal = null;
-                            navigate({ kind: 'artist', id: m.artist_id! });
-                          }}
-                        >{m.artist}</a>
-                      {:else}
-                        {m.artist}
-                      {/if}
-                      ·
-                      {#if m.album_id != null}
-                        <a
-                          class="player-artist-link"
-                          href={`/albums/${m.album_id}`}
-                          onclick={(e) => {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            dupModal = null;
-                            navigate({ kind: 'album', id: m.album_id! });
-                          }}
-                        >{m.album}</a>
-                      {:else}
-                        {m.album}
-                      {/if}
-                    </div>
-                    <div class="row-sub tabular dup-member-path">
-                      {m.codec.toUpperCase()} · {qualityDetail} · {formatDuration(m.duration_ms)} · Tier {m.quality_tier} · Meta {m.metadata_score}
-                    </div>
-                    <div class="row-sub dup-member-path">{m.media_folder_id}/{m.relative_path}</div>
-                  </div>
-                  <div class="dup-modal-action">
-                    {#if m.is_placeholder}
-                      {#if m.trash_exists}
-                        <button
-                          type="button"
-                          class="pill-btn sm"
-                          disabled={Boolean(dupModal.busyKey)}
-                          onclick={() => dupModalRestore(grp.id, m.track_id)}
-                        >
-                          {dupModal.busyKey === `restore-${grp.id}-${m.track_id}` ? 'Restoring…' : 'Restore'}
-                        </button>
-                      {:else}
-                        <button
-                          type="button"
-                          class="pill-btn sm"
-                          disabled={Boolean(dupModal.busyKey)}
-                          onclick={() => dupModalDuplicate(grp.id, m.track_id)}
-                        >
-                          {dupModal.busyKey === `dup-${grp.id}-${m.track_id}` ? 'Copying…' : 'Duplicate'}
-                        </button>
-                      {/if}
-                    {:else if activeCount > 1}
-                      <button
-                        type="button"
-                        class="pill-btn primary sm"
-                        disabled={Boolean(dupModal.busyKey)}
-                        onclick={() => dupModalKeep(grp.id, m.track_id)}
-                      >
-                        {dupModal.busyKey === `keep-${grp.id}-${m.track_id}` ? 'Saving…' : 'Keep'}
-                      </button>
-                    {:else}
-                      <span class="dup-status-badge keep">Active</span>
-                    {/if}
-                  </div>
-                </div>
-              {/each}
-            </div>
-          {/each}
-        {/if}
-
-        <div class="modal-actions">
-          <button
-            type="button"
-            class="pill-btn"
-            disabled={Boolean(dupModal.busyKey)}
-            onclick={() => (dupModal = null)}
-          >Close</button>
-        </div>
-      </div>
-    </div>
+    <TrackDuplicatesModal
+      trackTitle={dupModal.trackTitle}
+      groups={dupModal.groups}
+      loading={dupModal.loading}
+      busyKey={dupModal.busyKey}
+      currentTrackId={currentTrack?.id ?? null}
+      {isPlaying}
+      onTogglePreview={togglePreviewDuplicate}
+      onOpenArtist={(id) => { dupModal = null; navigate({ kind: 'artist', id }); }}
+      onOpenAlbum={(id) => { dupModal = null; navigate({ kind: 'album', id }); }}
+      onKeep={dupModalKeep}
+      onRestore={dupModalRestore}
+      onDuplicate={dupModalDuplicate}
+      onClose={() => (dupModal = null)}
+    />
   {/if}
 
   <!-- Edit Disc Name Modal -->
   {#if discModal}
-    <div
-      class="modal-backdrop"
-      onpointerdown={onBackdropPointerDown}
-      onclick={(e) =>
-        handleBackdropClick(
-          e,
-          () => (discModal = null),
-          Boolean(discModal && (discModal.saving || discModal.subtitle !== discModal.initialSubtitle)),
-        )}
-    >
-      <form class="modal" onclick={(e) => e.stopPropagation()} onsubmit={submitDiscEdit}>
-        <div class="modal-header">
-          <h3>Disc {discModal.disc}</h3>
-          <button type="button" class="circle-btn sm" aria-label="Close" onclick={() => (discModal = null)}>
-            <Icon name="close" size={15} />
-          </button>
-        </div>
-        <input
-          placeholder="Disc name (e.g. Music for Loving)"
-          bind:value={discModal.subtitle}
-        />
-        <div class="modal-actions">
-          <button type="button" class="pill-btn" onclick={() => (discModal = null)}>Cancel</button>
-          <button type="submit" class="pill-btn primary" disabled={discModal.saving}>
-            {discModal.saving ? 'Saving...' : 'Save'}
-          </button>
-        </div>
-      </form>
-    </div>
+    <DiscNameModal
+      disc={discModal.disc}
+      bind:subtitle={discModal.subtitle}
+      initialSubtitle={discModal.initialSubtitle}
+      saving={discModal.saving}
+      onSubmit={submitDiscEdit}
+      onClose={() => (discModal = null)}
+    />
   {/if}
 
   <!-- Re-scan Encoding Modal -->
   {#if encodingModal}
-    <div
-      class="modal-backdrop"
-      onpointerdown={onBackdropPointerDown}
-      onclick={(e) => handleBackdropClick(e, () => (encodingModal = null))}
-    >
-      <form class="modal" onclick={(e) => e.stopPropagation()} onsubmit={submitEncoding}>
-        <div class="modal-header">
-          <h3>Re-scan Tag Encoding</h3>
-          <button type="button" class="circle-btn sm" aria-label="Close" onclick={() => (encodingModal = null)}>
-            <Icon name="close" size={15} />
-          </button>
-        </div>
-        <select bind:value={encodingModal.encoding}>
-          <option value="koi8-r">KOI8-R (Cyrillic)</option>
-          <option value="windows-1251">Windows-1251 (Cyrillic)</option>
-          <option value="shift_jis">Shift-JIS (Japanese)</option>
-          <option value="gbk">GBK (Chinese)</option>
-          <option value="iso-8859-2">ISO-8859-2 (Central European)</option>
-        </select>
-        <div class="modal-actions">
-          <button type="button" class="pill-btn" onclick={() => (encodingModal = null)}>Cancel</button>
-          <button type="submit" class="pill-btn primary">Re-scan</button>
-        </div>
-      </form>
-    </div>
+    <EncodingModal
+      bind:encoding={encodingModal.encoding}
+      onSubmit={submitEncoding}
+      onClose={() => (encodingModal = null)}
+    />
   {/if}
 
   {#if toastMsg}
@@ -4609,7 +3821,21 @@
   .select-all-bar {
     display: flex;
     justify-content: flex-end;
+    align-items: center;
+    gap: 6px;
     padding: 4px 10px 6px;
+  }
+  .bulk-menu-wrap {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+  }
+  .bulk-popover {
+    right: 0;
+    left: auto;
+    top: calc(100% + 6px);
+    min-width: 190px;
   }
   .section-row-right {
     display: flex;
@@ -4978,252 +4204,8 @@
   .player-bar.seeking {
     cursor: grabbing;
   }
-  .player-progress-bg {
-    position: absolute;
-    left: 0;
-    top: 0;
-    bottom: 0;
-    background: var(--accent-soft);
-    pointer-events: none;
-    z-index: 0;
-    transition: width 120ms linear;
-  }
-  .player-bar.seeking .player-progress-bg {
-    transition: none;
-  }
-  .player-info,
-  .player-controls,
-  .player-extra {
-    position: relative;
-    z-index: 1;
-  }
-  .player-info {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    min-width: 0;
-  }
-  .player-title-row {
-    display: flex;
-    align-items: baseline;
-    gap: 10px;
-    min-width: 0;
-  }
-  .player-title {
-    font-size: 1rem;
-    font-weight: 700;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    min-width: 0;
-  }
-  .player-timer {
-    font-size: 0.78rem;
-    font-weight: 500;
-    color: var(--text-secondary);
-    white-space: nowrap;
-    flex-shrink: 0;
-  }
-  .player-controls {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 8px;
-  }
-  .player-extra {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-end;
-    justify-content: center;
-    gap: 5px;
-  }
-  .player-vol-wrap {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    color: var(--text-secondary);
-  }
-  .player-vol {
-    width: 84px;
-    height: 4px;
-    margin: 0;
-    accent-color: var(--accent);
-    cursor: pointer;
-  }
-  .player-extra-btns {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-  @media (max-width: 680px) {
-    .player-bar {
-      grid-template-columns: minmax(0, 1fr) auto;
-    }
-    .player-extra {
-      display: none;
-    }
-  }
   .menu-anchor {
     position: relative;
-  }
-  .popover {
-    position: absolute;
-    right: 0;
-    top: 46px;
-    min-width: 200px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
-    border-radius: 14px;
-    box-shadow: var(--shadow-soft);
-    padding: 6px;
-    z-index: 40;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-  .popover.up {
-    top: auto;
-    bottom: 46px;
-  }
-  .popover.floating {
-    position: fixed;
-    right: auto;
-  }
-  .popover button {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    background: none;
-    border: none;
-    text-align: left;
-    padding: 8px 10px;
-    border-radius: 8px;
-    cursor: pointer;
-  }
-  .popover button:hover, .popover button.active {
-    background: var(--bg-hover);
-  }
-  .popover button.danger {
-    color: var(--danger);
-  }
-  .popover button.ext-menu-item {
-    justify-content: flex-start;
-  }
-  .ext-menu-label {
-    flex: 1;
-    min-width: 0;
-  }
-  .ext-badge {
-    font-size: 0.68rem;
-    font-weight: 600;
-    padding: 1px 6px;
-    border-radius: 9999px;
-    background: var(--bg-surface-alt);
-    border: 1px solid var(--border-subtle);
-    color: var(--text-secondary);
-    margin-left: 4px;
-    flex-shrink: 0;
-  }
-  .modal.wide {
-    width: min(680px, 94vw);
-    max-width: 680px;
-  }
-  .modal-sub {
-    font-size: 0.78rem;
-    color: var(--text-secondary);
-    margin-top: 2px;
-  }
-  .error-text {
-    color: var(--danger);
-  }
-  .sync-match-list {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    max-height: 52vh;
-    overflow-y: auto;
-    padding-right: 2px;
-  }
-  .sync-match-row {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 8px 10px;
-    border-radius: 10px;
-    border: 1px solid var(--border-subtle);
-    background: var(--bg-surface-alt);
-    cursor: pointer;
-  }
-  .sync-match-row input[type='checkbox'] {
-    width: 18px;
-    height: 18px;
-    flex: 0 0 18px;
-    margin: 0;
-    accent-color: var(--accent);
-    cursor: pointer;
-  }
-  .sync-match-row.unmatched {
-    opacity: 0.6;
-    cursor: default;
-  }
-  .sync-match-body {
-    flex: 1;
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-  .sync-match-line {
-    display: flex;
-    align-items: baseline;
-    gap: 6px;
-    font-size: 0.84rem;
-    min-width: 0;
-  }
-  .sync-match-line.current {
-    color: var(--text-secondary);
-  }
-  .sync-match-line.proposed.changed {
-    color: var(--text-primary);
-    font-weight: 600;
-  }
-  .sync-match-line.unmatched-label {
-    font-size: 0.78rem;
-    color: var(--text-secondary);
-    font-style: italic;
-  }
-  .sync-pos {
-    font-size: 0.76rem;
-    color: var(--text-secondary);
-    flex-shrink: 0;
-  }
-  .sync-title {
-    overflow-wrap: anywhere;
-  }
-  .sync-match-right {
-    flex-shrink: 0;
-  }
-  .sync-score {
-    font-size: 0.74rem;
-    font-weight: 600;
-    padding: 2px 7px;
-    border-radius: 9999px;
-    background: var(--accent-soft);
-    color: var(--accent);
-  }
-  .sync-score.unchanged {
-    background: transparent;
-    color: var(--text-secondary);
-  }
-  .popover hr {
-    border: none;
-    border-top: 1px solid var(--border-subtle);
-    margin: 4px 0;
-  }
-  .popover-label {
-    font-size: 0.75rem;
-    color: var(--text-secondary);
-    padding: 4px 10px;
   }
   .theme-row {
     display: flex;
@@ -5235,226 +4217,6 @@
     text-align: center;
     text-transform: capitalize;
     font-size: 0.8rem;
-  }
-  .modal-backdrop {
-    position: fixed;
-    inset: 0;
-    background: rgba(24, 21, 18, 0.58);
-    backdrop-filter: blur(4px);
-    -webkit-backdrop-filter: blur(4px);
-    overscroll-behavior: contain;
-    touch-action: none;
-    z-index: 50;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: 16px 16px 88px;
-  }
-  .modal, .drawer {
-    width: 100%;
-    max-width: 420px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
-    border-radius: 18px;
-    padding: 16px 18px 18px;
-    box-shadow: var(--shadow-soft);
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-    max-height: 80vh;
-    overflow-y: auto;
-    overscroll-behavior: contain;
-    touch-action: pan-y;
-    box-sizing: border-box;
-  }
-  .modal-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    margin-bottom: 2px;
-  }
-  .modal-header h3 {
-    margin: 0;
-    font-size: 1.05rem;
-    font-weight: 700;
-  }
-  .playlist-picker-list,
-  .modal-form {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-    width: 100%;
-  }
-  .modal-sep {
-    border: none;
-    border-top: 1px solid var(--border-subtle);
-    margin: 2px 0;
-    width: 100%;
-  }
-  .modal input:not([type='checkbox']):not([type='radio']), .modal select {
-    width: 100%;
-    box-sizing: border-box;
-    padding: 9px 12px;
-    border-radius: 10px;
-    border: 1px solid var(--border-subtle);
-    background-color: var(--bg-canvas);
-  }
-  .modal select {
-    padding-right: 34px;
-    background-position: right 10px center;
-  }
-  .modal-row {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 8px;
-  }
-  .extra-artists-field {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-  .extra-artists-label {
-    font-size: 0.78rem;
-    font-weight: 600;
-    color: var(--text-secondary);
-  }
-  .extra-artist-chips {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-  }
-  .extra-artist-chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    padding: 4px 10px;
-    border-radius: 9999px;
-    background: var(--bg-surface-alt);
-    border: 1px solid var(--border-subtle);
-    font-size: 0.82rem;
-  }
-  .chip-remove {
-    background: none;
-    border: none;
-    padding: 0 2px;
-    color: var(--text-secondary);
-    cursor: pointer;
-    font-size: 0.95rem;
-    line-height: 1;
-  }
-  .chip-remove:hover {
-    color: var(--danger);
-  }
-  .extra-artist-add-row {
-    display: flex;
-    gap: 6px;
-    align-items: center;
-  }
-  .extra-artist-add-row input {
-    flex: 1;
-    min-width: 0;
-  }
-  .modal-actions {
-    display: flex;
-    justify-content: flex-end;
-    gap: 8px;
-    margin-top: 6px;
-  }
-  .art-preview-box {
-    position: relative;
-    width: 180px;
-    height: 180px;
-    margin: 0 auto 4px;
-    border-radius: 14px;
-    background: var(--bg-canvas);
-    border: 1px solid var(--border-subtle);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    overflow: hidden;
-    flex-shrink: 0;
-  }
-  .art-preview-box.circle {
-    border-radius: 9999px;
-  }
-  .art-preview-box img {
-    position: absolute;
-    inset: 0;
-    width: 100%;
-    height: 100%;
-    object-fit: cover;
-    display: block;
-  }
-  .art-option {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
-  .art-plugin-row {
-    display: flex;
-    gap: 8px;
-    align-items: center;
-  }
-  .art-plugin-row select {
-    flex: 1;
-    min-width: 0;
-  }
-  .modal-error {
-    font-size: 0.8rem;
-    color: #dc2626;
-    text-align: center;
-  }
-  .plugin-inputs-section {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-  }
-  .plugin-section-title {
-    font-size: 0.78rem;
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    color: var(--text-secondary);
-  }
-  .plugin-group {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    padding: 10px 12px;
-    border-radius: 12px;
-    background: var(--bg-canvas);
-    border: 1px solid var(--border-subtle);
-  }
-  .plugin-group-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    font-size: 0.85rem;
-    font-weight: 600;
-  }
-  .plugin-link {
-    font-size: 0.75rem;
-    font-weight: 500;
-    color: var(--accent);
-    text-decoration: none;
-  }
-  .plugin-link:hover {
-    text-decoration: underline;
-  }
-  .plugin-field {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
-  .plugin-field-label {
-    font-size: 0.78rem;
-    color: var(--text-secondary);
-  }
-  .plugin-field-hint {
-    font-size: 0.72rem;
-    color: var(--text-secondary);
-    opacity: 0.85;
   }
   .enriched-meta {
     margin: 0 0 18px;
@@ -5533,57 +4295,6 @@
   }
   .permalink-chip:hover {
     text-decoration: underline;
-  }
-  .dup-modal {
-    max-width: 680px;
-  }
-  .dup-modal-group {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-  .dup-modal-group-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-  }
-  .dup-modal-group-title {
-    font-size: 0.82rem;
-    font-weight: 600;
-    color: var(--text-secondary);
-    text-transform: uppercase;
-    letter-spacing: 0.03em;
-  }
-  .dup-modal-row {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 8px 10px;
-    border-radius: 12px;
-    border: 1px solid var(--border-subtle);
-    background: var(--bg-canvas);
-  }
-  .dup-modal-row.placeholder {
-    opacity: 0.85;
-  }
-  .dup-link-tag {
-    display: inline-block;
-    margin-left: 6px;
-    font-size: 0.7rem;
-    font-weight: 600;
-    text-transform: uppercase;
-    padding: 1px 6px;
-    border-radius: 9999px;
-    background: var(--bg-surface-alt);
-    color: var(--text-secondary);
-    vertical-align: middle;
-  }
-  .dup-modal-action {
-    flex-shrink: 0;
-  }
-  .pill-btn.sm {
-    padding: 5px 12px;
-    font-size: 0.82rem;
   }
   .dup-legend {
     background: var(--bg-surface);
