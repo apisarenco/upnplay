@@ -119,6 +119,37 @@ export interface PluginInputField {
   help?: string | null;
 }
 
+export interface PluginActionDef {
+  id: string;
+  label: string;
+  kind: string;
+  description?: string | null;
+}
+
+export interface PluginTrackMatchDto {
+  track_id: number;
+  current_title: string;
+  current_disc_number: number | null;
+  current_track_number: number | null;
+  proposed_title: string | null;
+  proposed_disc_number: number | null;
+  proposed_track_number: number | null;
+  proposed_disc_subtitle: string | null;
+  similarity: number;
+  matched: boolean;
+  changed: boolean;
+}
+
+export interface PluginTrackSyncPreviewDto {
+  plugin_name: string;
+  plugin_display_name: string;
+  action_id: string;
+  action_label: string;
+  permalink: string | null;
+  remote_track_count: number;
+  matches: PluginTrackMatchDto[];
+}
+
 export interface PluginInfo {
   name: string;
   display_name?: string | null;
@@ -127,6 +158,7 @@ export interface PluginInfo {
   capabilities: string[];
   provides?: Record<string, string[]>;
   inputs?: Record<string, PluginInputField[]>;
+  actions?: Record<string, PluginActionDef[]>;
 }
 
 export interface PluginPermalinkDto {
@@ -443,6 +475,25 @@ export const api = {
     req<void>(`/api/admin/albums/${albumId}/discs/${discNumber}`, {
       method: 'PATCH',
       body: JSON.stringify({ subtitle }),
+    }),
+  runAlbumPluginAction: (albumId: number, plugin_name: string, action_id: string) =>
+    req<PluginTrackSyncPreviewDto>(`/api/admin/albums/${albumId}/plugin-action`, {
+      method: 'POST',
+      body: JSON.stringify({ plugin_name, action_id }),
+    }),
+  applyAlbumTrackUpdates: (
+    albumId: number,
+    updates: Array<{
+      track_id: number;
+      title?: string | null;
+      disc_number?: number | null;
+      track_number?: number | null;
+      disc_subtitle?: string | null;
+    }>,
+  ) =>
+    req<{ updated: number }>(`/api/admin/albums/${albumId}/apply-track-updates`, {
+      method: 'POST',
+      body: JSON.stringify({ updates }),
     }),
   editArtist: (id: number, data: Record<string, unknown>) =>
     req<EditEntityResp>(`/api/admin/artists/${id}`, { method: 'PATCH', body: JSON.stringify(data) }),

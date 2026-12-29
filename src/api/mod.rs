@@ -224,6 +224,14 @@ pub fn build_api_router_with_external(state: AppState, force_external: bool) -> 
             "/api/admin/albums/{id}/discs/{disc_number}",
             patch(admin::edit_album_disc),
         )
+        .route(
+            "/api/admin/albums/{id}/plugin-action",
+            post(admin::run_album_plugin_action),
+        )
+        .route(
+            "/api/admin/albums/{id}/apply-track-updates",
+            post(admin::apply_album_track_updates),
+        )
         .route("/api/admin/artists/{id}", patch(admin::edit_artist))
         .route("/api/admin/{entity_type}/{id}/art", post(admin::upload_art))
         .route(

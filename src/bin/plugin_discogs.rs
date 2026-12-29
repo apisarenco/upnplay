@@ -26,8 +26,18 @@ async fn main() {
             "version": PLUGIN_VERSION,
             "capabilities": ["album", "artist"],
             "provides": {
-                "album": ["art", "metadata"],
+                "album": ["art", "metadata", "tracks"],
                 "artist": ["art", "metadata"]
+            },
+            "actions": {
+                "album": [
+                    {
+                        "id": "update_tracks",
+                        "label": "Update tracks from Discogs",
+                        "kind": "sync_tracks",
+                        "description": "Match album tracks against the Discogs tracklist and update titles, disk numbers, and track numbers."
+                    }
+                ]
             },
             "inputs": {
                 "album": [
@@ -189,9 +199,11 @@ async fn query_album(client: &reqwest::Client, payload: &Value) -> Result<Value>
         .map(clean_discogs_text)
         .filter(|s| !s.is_empty());
 
-    // Masters don't always carry `labels` or `released`; enrich from `main_release` if helpful.
+    let mut tracks = parse_discogs_tracklist(&detail);
+
+    // Masters don't always carry `labels`, `released`, or `tracklist`; enrich from `main_release` if helpful.
     if kind == AlbumRefKind::Master
-        && (label.is_none() || art_url.is_none())
+        && (label.is_none() || art_url.is_none() || tracks.is_empty())
         && let Some(main_rel_id) = detail.get("main_release").and_then(|v| v.as_u64())
         && let Ok(Some(rel)) = get_json(
             client,
@@ -221,6 +233,9 @@ async fn query_album(client: &reqwest::Client, payload: &Value) -> Result<Value>
                 .and_then(|v| v.as_str())
                 .map(clean_discogs_text)
                 .filter(|s| !s.is_empty());
+        }
+        if tracks.is_empty() {
+            tracks = parse_discogs_tracklist(&rel);
         }
     }
 
@@ -264,7 +279,8 @@ async fn query_album(client: &reqwest::Client, payload: &Value) -> Result<Value>
             "label": label,
             "release_date": release_date,
             "genres": genres
-        }
+        },
+        "tracks": tracks
     }))
 }
 
@@ -552,6 +568,223 @@ fn parse_discogs_artist_ref(raw: &str) -> Option<u64> {
     extract_leading_digits(s)
 }
 
+fn parse_duration_ms(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    match parts.len() {
+        2 => {
+            let mins: i64 = parts[0].trim().parse().ok()?;
+            let secs: i64 = parts[1].trim().parse().ok()?;
+            Some((mins * 60 + secs) * 1000)
+        }
+        3 => {
+            let hrs: i64 = parts[0].trim().parse().ok()?;
+            let mins: i64 = parts[1].trim().parse().ok()?;
+            let secs: i64 = parts[2].trim().parse().ok()?;
+            Some((hrs * 3600 + mins * 60 + secs) * 1000)
+        }
+        _ => None,
+    }
+}
+
+/// Parses a Discogs heading string such as `"CD 2 - Bonus"` or `"Disc 1: Music for Loving"`
+/// into `(optional disc number, optional disc subtitle)`.
+fn parse_heading_disc(heading: &str) -> (Option<i32>, Option<String>) {
+    let trimmed = heading.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    for marker in ["cd", "disc", "disk", "dvd"] {
+        if let Some(rest) = lower.strip_prefix(marker) {
+            let after_marker = rest.trim_start_matches([' ', '-', '_', '.', '#']);
+            let digits: String = after_marker.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty()
+                && let Ok(num) = digits.parse::<i32>()
+                && num > 0
+            {
+                // Extract optional subtitle after `:`, `-`, or `–`
+                let sub = trimmed
+                    .find([':', '-', '–'])
+                    .map(|idx| trimmed[idx + 1..].trim())
+                    .filter(|s| !s.is_empty() && !s.chars().all(|c| c.is_ascii_digit()))
+                    .map(ToString::to_string);
+                return (Some(num), sub);
+            }
+        }
+    }
+    (None, None)
+}
+
+/// Parses Discogs position strings into `(Option<disc_number>, Option<track_number>, is_vinyl)`.
+fn parse_discogs_position(pos: &str) -> (Option<i32>, Option<i32>, bool) {
+    let s = pos.trim();
+    if s.is_empty() {
+        return (None, None, false);
+    }
+
+    // 1. Explicit disc-track separator: "1-1", "2-12", "1.03", "CD1-01", "Disc 2-3"
+    for sep in ['-', '.'] {
+        if let Some((left, right)) = s.split_once(sep) {
+            let l_digits: String = left.chars().filter(|c| c.is_ascii_digit()).collect();
+            let r_digits: String = right.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !l_digits.is_empty()
+                && !r_digits.is_empty()
+                && let (Ok(d), Ok(t)) = (l_digits.parse::<i32>(), r_digits.parse::<i32>())
+                && d > 0
+                && t > 0
+            {
+                return (Some(d), Some(t), false);
+            }
+        }
+    }
+
+    // 2. Plain numeric: "1", "02", "12"
+    if s.chars().all(|c| c.is_ascii_digit())
+        && let Ok(t) = s.parse::<i32>()
+        && t > 0
+    {
+        return (None, Some(t), false);
+    }
+
+    // 3. Vinyl sides: "A1", "B2", "C1", "D3", "AA1"
+    let upper = s.to_ascii_uppercase();
+    let letters: String = upper.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+    let rest = &upper[letters.len()..];
+    if !letters.is_empty() && letters.len() <= 2 && rest.chars().all(|c| c.is_ascii_digit()) {
+        let first = letters.as_bytes()[0];
+        if first.is_ascii_uppercase() {
+            let side_idx = (first - b'A') as i32; // A=0, B=1, C=2, D=3...
+            let disc = (side_idx / 2) + 1;
+            return (Some(disc), None, true);
+        }
+    }
+
+    (None, None, false)
+}
+
+fn parse_discogs_tracklist(detail: &Value) -> Vec<Value> {
+    let Some(list) = detail.get("tracklist").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+
+    let mut out: Vec<Value> = Vec::new();
+    let mut current_disc: i32 = 1;
+    let mut current_disc_subtitle: Option<String> = None;
+    let mut last_track_num_on_disc: i32 = 0;
+    let mut vinyl_counter_on_disc: i32 = 0;
+
+    let mut push_track = |item: &Value,
+                          current_disc: &mut i32,
+                          current_disc_subtitle: &Option<String>,
+                          last_track_num_on_disc: &mut i32,
+                          vinyl_counter_on_disc: &mut i32| {
+        let title = item
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        if title.is_empty() {
+            return;
+        }
+        let pos_raw = item.get("position").and_then(|v| v.as_str()).unwrap_or("");
+        let (parsed_disc, parsed_track, is_vinyl) = parse_discogs_position(pos_raw);
+
+        let (disc_num, track_num) = if is_vinyl {
+            let d = parsed_disc.unwrap_or(*current_disc);
+            if d != *current_disc {
+                *current_disc = d;
+                *vinyl_counter_on_disc = 0;
+            }
+            *vinyl_counter_on_disc += 1;
+            (d, *vinyl_counter_on_disc)
+        } else if let Some(d) = parsed_disc {
+            if d != *current_disc {
+                *current_disc = d;
+                *last_track_num_on_disc = 0;
+            }
+            let t = parsed_track.unwrap_or(*last_track_num_on_disc + 1);
+            *last_track_num_on_disc = t;
+            (d, t)
+        } else if let Some(t) = parsed_track {
+            if t <= *last_track_num_on_disc && *last_track_num_on_disc > 0 {
+                *current_disc += 1;
+            }
+            *last_track_num_on_disc = t;
+            (*current_disc, t)
+        } else {
+            *last_track_num_on_disc += 1;
+            (*current_disc, *last_track_num_on_disc)
+        };
+
+        let duration_ms = item
+            .get("duration")
+            .and_then(|v| v.as_str())
+            .and_then(parse_duration_ms);
+
+        out.push(json!({
+            "title": title,
+            "disc_number": disc_num,
+            "track_number": track_num,
+            "disc_subtitle": current_disc_subtitle,
+            "duration_ms": duration_ms,
+        }));
+    };
+
+    for item in list {
+        let kind = item.get("type_").and_then(|v| v.as_str()).unwrap_or("track");
+        match kind {
+            "heading" => {
+                if let Some(heading) = item.get("title").and_then(|v| v.as_str()) {
+                    let (disc_opt, sub_opt) = parse_heading_disc(heading);
+                    if let Some(d) = disc_opt {
+                        if d != current_disc {
+                            current_disc = d;
+                            last_track_num_on_disc = 0;
+                            vinyl_counter_on_disc = 0;
+                        }
+                        current_disc_subtitle = sub_opt;
+                    }
+                }
+            }
+            "index" => {
+                if let Some(subs) = item.get("sub_tracks").and_then(|v| v.as_array())
+                    && !subs.is_empty()
+                {
+                    for sub in subs {
+                        push_track(
+                            sub,
+                            &mut current_disc,
+                            &current_disc_subtitle,
+                            &mut last_track_num_on_disc,
+                            &mut vinyl_counter_on_disc,
+                        );
+                    }
+                } else {
+                    push_track(
+                        item,
+                        &mut current_disc,
+                        &current_disc_subtitle,
+                        &mut last_track_num_on_disc,
+                        &mut vinyl_counter_on_disc,
+                    );
+                }
+            }
+            _ => {
+                push_track(
+                    item,
+                    &mut current_disc,
+                    &current_disc_subtitle,
+                    &mut last_track_num_on_disc,
+                    &mut vinyl_counter_on_disc,
+                );
+            }
+        }
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -582,5 +815,44 @@ mod tests {
             clean_discogs_text("Formed by [a=Mark Jansen (2)] on [l=Nuclear Blast]. [b]Symphonic metal[/b]"),
             "Formed by Mark Jansen on Nuclear Blast. Symphonic metal"
         );
+    }
+
+    #[test]
+    fn parses_discogs_tracklists_multi_cd_vinyl_and_headings() {
+        let multi_cd = json!({
+            "tracklist": [
+                { "type_": "heading", "title": "CD 1: For Loving", "position": "" },
+                { "type_": "track", "title": "Careless Whisper", "position": "1-1", "duration": "5:02" },
+                { "type_": "track", "title": "Father Figure", "position": "1-2", "duration": "5:38" },
+                { "type_": "heading", "title": "CD 2: For Living", "position": "" },
+                { "type_": "track", "title": "Freedom! '90", "position": "2-1", "duration": "6:30" }
+            ]
+        });
+        let tracks = parse_discogs_tracklist(&multi_cd);
+        assert_eq!(tracks.len(), 3);
+        assert_eq!(tracks[0]["disc_number"], 1);
+        assert_eq!(tracks[0]["track_number"], 1);
+        assert_eq!(tracks[0]["disc_subtitle"], "For Loving");
+        assert_eq!(tracks[0]["duration_ms"], 302_000);
+        assert_eq!(tracks[2]["disc_number"], 2);
+        assert_eq!(tracks[2]["track_number"], 1);
+        assert_eq!(tracks[2]["disc_subtitle"], "For Living");
+
+        let vinyl = json!({
+            "tracklist": [
+                { "type_": "track", "title": "Bad Boys Running Wild", "position": "A1", "duration": "3:56" },
+                { "type_": "track", "title": "Rock You Like A Hurricane", "position": "A2", "duration": "4:12" },
+                { "type_": "track", "title": "Still Loving You", "position": "B4", "duration": "6:26" },
+                { "type_": "track", "title": "Bonus Live", "position": "C1", "duration": "4:00" }
+            ]
+        });
+        let vtracks = parse_discogs_tracklist(&vinyl);
+        assert_eq!(vtracks.len(), 4);
+        assert_eq!(vtracks[0]["disc_number"], 1);
+        assert_eq!(vtracks[0]["track_number"], 1);
+        assert_eq!(vtracks[2]["disc_number"], 1);
+        assert_eq!(vtracks[2]["track_number"], 3);
+        assert_eq!(vtracks[3]["disc_number"], 2);
+        assert_eq!(vtracks[3]["track_number"], 1);
     }
 }

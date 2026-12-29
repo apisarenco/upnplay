@@ -1232,3 +1232,137 @@ async fn track_additional_artists_discography_search_merge_and_delete() {
 
     shutdown.cancel();
 }
+
+#[tokio::test]
+async fn apply_album_track_updates_modifies_only_target_album_tracks() {
+    let dir = tempdir().unwrap();
+    let media = dir.path().join("media");
+    std::fs::create_dir_all(&media).unwrap();
+
+    for (fname, title, album) in [
+        ("01.flac.upnplay", "stil lovin you", "Love at First Sting"),
+        ("02.flac.upnplay", "other song", "Other Album"),
+    ] {
+        write_placeholder(
+            &media.join(fname),
+            &PlaceholderFile {
+                version: 1,
+                target_media_folder_id: "main".into(),
+                target_relative_path: format!("src/{fname}.flac"),
+                target_xxhash64: format!("h_{fname}"),
+                title: title.into(),
+                artist: "Scorpions".into(),
+                album: album.into(),
+                album_artist: Some("Scorpions".into()),
+                year: Some(1984),
+                disc_number: None,
+                disc_subtitle: None,
+                track_number: None,
+            },
+        )
+        .unwrap();
+    }
+
+    let mut cfg = AppConfig::default();
+    cfg.paths.db_path = dir.path().join("plugin_apply.sqlite");
+    cfg.paths.media_folders = vec![MediaFolderConfig {
+        id: "main".into(),
+        path: media,
+    }];
+    cfg.users.push(UserConfig {
+        username: "admin".into(),
+        password: "secret".into(),
+        role: UserRole::Admin,
+        include_paths: Vec::new(),
+        exclude_paths: Vec::new(),
+        tabs: None,
+    });
+
+    let anon = CurrentUser::anonymous(&cfg);
+    let (app, db, shutdown) = test_app(cfg.clone()).await;
+    scan_all_folders(&db, &cfg).await.unwrap();
+
+    let login = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/login")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"username":"admin","password":"secret"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::NO_CONTENT);
+    let cookie = login
+        .headers()
+        .get_all(axum::http::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|s| s.starts_with("upnplay_session="))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    let tracks = upnplay::db::library::list_tracks(&db, &anon, Some("title"), Some("asc"))
+        .await
+        .unwrap();
+    let t1 = tracks.iter().find(|t| t.title == "stil lovin you").unwrap();
+    let t2 = tracks.iter().find(|t| t.title == "other song").unwrap();
+    let al1 = t1.album_id.unwrap();
+
+    let payload = serde_json::json!({
+        "updates": [
+            {
+                "track_id": t1.id,
+                "title": "Still Loving You",
+                "disc_number": 2,
+                "track_number": 9,
+                "disc_subtitle": "Bonus Disc"
+            },
+            {
+                "track_id": t2.id,
+                "title": "Should Not Change",
+                "disc_number": 3,
+                "track_number": 1
+            }
+        ]
+    });
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/admin/albums/{al1}/apply-track-updates"))
+                .header("content-type", "application/json")
+                .header("cookie", &cookie)
+                .body(Body::from(payload.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body["updated"], 1);
+
+    let after = upnplay::db::library::list_tracks(&db, &anon, Some("title"), Some("asc"))
+        .await
+        .unwrap();
+    let u1 = after.iter().find(|t| t.id == t1.id).unwrap();
+    let u2 = after.iter().find(|t| t.id == t2.id).unwrap();
+    assert_eq!(u1.title, "Still Loving You");
+    assert_eq!(u1.disc_number, Some(2));
+    assert_eq!(u1.track_number, Some(9));
+    assert_eq!(u1.disc_subtitle.as_deref(), Some("Bonus Disc"));
+    assert_eq!(u2.title, "other song");
+    assert_eq!(u2.disc_number, None);
+
+    shutdown.cancel();
+}

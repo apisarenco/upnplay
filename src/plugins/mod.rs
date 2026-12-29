@@ -33,6 +33,59 @@ pub struct PluginInputField {
     pub help: Option<String>,
 }
 
+fn default_action_kind() -> String {
+    "generic".to_string()
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct PluginActionDef {
+    pub id: String,
+    pub label: String,
+    #[serde(default = "default_action_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct PluginTrackEntry {
+    pub title: String,
+    #[serde(default)]
+    pub track_number: Option<i32>,
+    #[serde(default)]
+    pub disc_number: Option<i32>,
+    #[serde(default)]
+    pub disc_subtitle: Option<String>,
+    #[serde(default)]
+    pub duration_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PluginTrackMatchDto {
+    pub track_id: i64,
+    pub current_title: String,
+    pub current_disc_number: Option<i32>,
+    pub current_track_number: Option<i32>,
+    pub proposed_title: Option<String>,
+    pub proposed_disc_number: Option<i32>,
+    pub proposed_track_number: Option<i32>,
+    pub proposed_disc_subtitle: Option<String>,
+    pub similarity: f64,
+    pub matched: bool,
+    pub changed: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PluginTrackSyncPreviewDto {
+    pub plugin_name: String,
+    pub plugin_display_name: String,
+    pub action_id: String,
+    pub action_label: String,
+    pub permalink: Option<String>,
+    pub remote_track_count: usize,
+    pub matches: Vec<PluginTrackMatchDto>,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PluginInfo {
     pub name: String,
@@ -47,6 +100,8 @@ pub struct PluginInfo {
     pub provides: HashMap<String, Vec<String>>,
     #[serde(default)]
     pub inputs: HashMap<String, Vec<PluginInputField>>,
+    #[serde(default)]
+    pub actions: HashMap<String, Vec<PluginActionDef>>,
 }
 
 #[derive(Debug, Clone)]
@@ -82,6 +137,8 @@ pub struct PluginQueryResponse {
     pub resolved_inputs: serde_json::Value,
     #[serde(default)]
     pub metadata: Option<PluginEntityMetadata>,
+    #[serde(default)]
+    pub tracks: Vec<PluginTrackEntry>,
 }
 
 /// Discovers executable plugins in a single directory by invoking `--json --info`.
@@ -1056,6 +1113,264 @@ async fn apply_plugin_response(
     Ok(())
 }
 
+#[derive(Debug, Clone)]
+pub struct LocalAlbumTrack {
+    pub id: i64,
+    pub title: String,
+    pub disc_number: Option<i32>,
+    pub track_number: Option<i32>,
+    pub duration_ms: i64,
+}
+
+/// Canonical alphanumeric form of a track title (Unicode-lowercased, keeping only alphanumeric chars).
+pub fn canonical_alnum(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Performs 1-to-1 matching between local album tracks and plugin-supplied tracklist entries
+/// using normalized Levenshtein similarity on alphanumeric canonical names.
+pub fn match_album_tracks(
+    local: &[LocalAlbumTrack],
+    remote: &[PluginTrackEntry],
+) -> Vec<PluginTrackMatchDto> {
+    const MIN_SIMILARITY: f64 = 0.55;
+
+    let local_canon: Vec<String> = local.iter().map(|t| canonical_alnum(&t.title)).collect();
+    let remote_canon: Vec<String> = remote.iter().map(|t| canonical_alnum(&t.title)).collect();
+
+    struct Pair {
+        li: usize,
+        ri: usize,
+        sim: f64,
+        dur_diff: i64,
+        pos_diff: i32,
+    }
+
+    let mut pairs: Vec<Pair> = Vec::with_capacity(local.len() * remote.len());
+    for (li, lc) in local_canon.iter().enumerate() {
+        if lc.is_empty() {
+            continue;
+        }
+        for (ri, rc) in remote_canon.iter().enumerate() {
+            if rc.is_empty() {
+                continue;
+            }
+            let sim = strsim::normalized_levenshtein(lc, rc);
+            if sim < MIN_SIMILARITY {
+                continue;
+            }
+            let dur_diff = match remote[ri].duration_ms {
+                Some(rd) if rd > 0 && local[li].duration_ms > 0 => (local[li].duration_ms - rd).abs(),
+                _ => i64::MAX,
+            };
+            let pos_diff = match (local[li].track_number, remote[ri].track_number) {
+                (Some(lt), Some(rt)) => (lt - rt).abs(),
+                _ => i32::MAX,
+            };
+            pairs.push(Pair {
+                li,
+                ri,
+                sim,
+                dur_diff,
+                pos_diff,
+            });
+        }
+    }
+
+    pairs.sort_by(|a, b| {
+        b.sim
+            .partial_cmp(&a.sim)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.dur_diff.cmp(&b.dur_diff))
+            .then_with(|| a.pos_diff.cmp(&b.pos_diff))
+    });
+
+    let mut used_local = vec![false; local.len()];
+    let mut used_remote = vec![false; remote.len()];
+    let mut assigned: Vec<Option<(usize, f64)>> = vec![None; local.len()];
+
+    for p in pairs {
+        if !used_local[p.li] && !used_remote[p.ri] {
+            used_local[p.li] = true;
+            used_remote[p.ri] = true;
+            assigned[p.li] = Some((p.ri, p.sim));
+        }
+    }
+
+    local
+        .iter()
+        .enumerate()
+        .map(|(li, lt)| {
+            if let Some((ri, sim)) = assigned[li] {
+                let rt = &remote[ri];
+                let prop_title = rt.title.trim().to_string();
+                let prop_disc = rt.disc_number.or(lt.disc_number);
+                let prop_track = rt.track_number.or(lt.track_number);
+                let changed = prop_title != lt.title
+                    || prop_disc != lt.disc_number
+                    || prop_track != lt.track_number;
+                PluginTrackMatchDto {
+                    track_id: lt.id,
+                    current_title: lt.title.clone(),
+                    current_disc_number: lt.disc_number,
+                    current_track_number: lt.track_number,
+                    proposed_title: Some(prop_title),
+                    proposed_disc_number: prop_disc,
+                    proposed_track_number: prop_track,
+                    proposed_disc_subtitle: rt.disc_subtitle.clone(),
+                    similarity: (sim * 1000.0).round() / 1000.0,
+                    matched: true,
+                    changed,
+                }
+            } else {
+                PluginTrackMatchDto {
+                    track_id: lt.id,
+                    current_title: lt.title.clone(),
+                    current_disc_number: lt.disc_number,
+                    current_track_number: lt.track_number,
+                    proposed_title: None,
+                    proposed_disc_number: None,
+                    proposed_track_number: None,
+                    proposed_disc_subtitle: None,
+                    similarity: 0.0,
+                    matched: false,
+                    changed: false,
+                }
+            }
+        })
+        .collect()
+}
+
+/// Runs a declared `sync_tracks` album plugin action and returns a preview of 1-to-1 matched
+/// track updates without mutating the `tracks` table.
+pub async fn preview_album_track_sync(
+    db: &Database,
+    cfg: &AppConfig,
+    plugin_name: &str,
+    action_id: &str,
+    album_id: i64,
+) -> Result<Option<PluginTrackSyncPreviewDto>> {
+    if !cfg.features.plugins {
+        return Ok(None);
+    }
+    let plugins = discover_all_plugins(cfg).await;
+    let Some(plugin) = plugins.into_iter().find(|p| p.info.name == plugin_name) else {
+        return Ok(None);
+    };
+    let Some(action_def) = plugin
+        .info
+        .actions
+        .get("album")
+        .and_then(|list| list.iter().find(|a| a.id == action_id))
+        .cloned()
+    else {
+        return Ok(None);
+    };
+
+    let album_row: Option<(String, Option<i32>, Option<String>)> = sqlx::query_as(
+        "SELECT COALESCE(al.override_title, al.cached_title),
+                COALESCE(al.override_year, al.cached_year),
+                COALESCE(ar.override_name, ar.cached_name)
+         FROM albums al LEFT JOIN artists ar ON ar.id = al.album_artist_id
+         WHERE al.id = ?",
+    )
+    .bind(album_id)
+    .fetch_optional(&db.read)
+    .await?;
+    let Some((title, year, artist_name)) = album_row else {
+        return Ok(None);
+    };
+
+    let local_rows: Vec<(i64, String, Option<i32>, Option<i32>, i64)> = sqlx::query_as(
+        "SELECT t.id,
+                COALESCE(t.override_title, t.cached_title),
+                COALESCE(t.override_disc_number, t.cached_disc_number),
+                COALESCE(t.override_track_number, t.cached_track_number),
+                mf.duration_ms
+         FROM tracks t JOIN media_files mf ON mf.id = t.media_file_id
+         WHERE t.album_id = ? AND mf.missing = 0
+         ORDER BY COALESCE(t.override_disc_number, t.cached_disc_number, 1),
+                  COALESCE(t.override_track_number, t.cached_track_number, 9999),
+                  t.id ASC",
+    )
+    .bind(album_id)
+    .fetch_all(&db.read)
+    .await?;
+
+    let local_tracks: Vec<LocalAlbumTrack> = local_rows
+        .into_iter()
+        .map(|(id, title, disc_number, track_number, duration_ms)| LocalAlbumTrack {
+            id,
+            title,
+            disc_number,
+            track_number,
+            duration_ms,
+        })
+        .collect();
+
+    let plugin_input = load_plugin_input(db, "album", album_id, &plugin.info.name).await;
+    let payload = serde_json::json!({
+        "scope": "album",
+        "action": action_id,
+        "album_id": album_id,
+        "title": title,
+        "artist": artist_name,
+        "year": year,
+        "track_count": local_tracks.len(),
+        "tracks": local_tracks.iter().map(|t| serde_json::json!({
+            "track_number": t.track_number,
+            "disc_number": t.disc_number,
+            "title": t.title,
+            "duration_ms": t.duration_ms
+        })).collect::<Vec<_>>(),
+        "plugin_input": plugin_input,
+        "plugin_config": cfg.plugin_config(&plugin.info.name),
+    });
+
+    let resp = run_plugin_query(&plugin.path, &payload, cfg.scanning.plugin_timeout_secs).await?;
+
+    // Persist resolved plugin permalink/inputs if matched
+    if resp.matched == Some(true)
+        && (resp.permalink.is_some() || !resp.resolved_inputs.is_null())
+    {
+        let resolved_json = serde_json::to_string(&resp.resolved_inputs)
+            .unwrap_or_else(|_| "{}".to_string());
+        let _ = sqlx::query(
+            "INSERT INTO entity_plugin_data
+                (entity_type, entity_id, plugin_name, input_json, resolved_json, permalink, updated_at)
+             VALUES ('album', ?, ?, '{}', ?, ?, datetime('now'))
+             ON CONFLICT(entity_type, entity_id, plugin_name) DO UPDATE SET
+                resolved_json = CASE WHEN excluded.resolved_json != 'null' AND excluded.resolved_json != '{}' THEN excluded.resolved_json ELSE entity_plugin_data.resolved_json END,
+                permalink = COALESCE(excluded.permalink, entity_plugin_data.permalink),
+                updated_at = datetime('now')",
+        )
+        .bind(album_id)
+        .bind(&plugin.info.name)
+        .bind(&resolved_json)
+        .bind(&resp.permalink)
+        .execute(&db.write)
+        .await;
+    }
+
+    let matches = match_album_tracks(&local_tracks, &resp.tracks);
+    Ok(Some(PluginTrackSyncPreviewDto {
+        plugin_name: plugin.info.name.clone(),
+        plugin_display_name: plugin
+            .info
+            .display_name
+            .clone()
+            .unwrap_or_else(|| plugin.info.name.clone()),
+        action_id: action_def.id,
+        action_label: action_def.label,
+        permalink: resp.permalink,
+        remote_track_count: resp.tracks.len(),
+        matches,
+    }))
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -1093,5 +1408,67 @@ fi
         assert_eq!(resp.matched, Some(true));
         assert_eq!(resp.year, Some(1999));
         assert_eq!(resp.permalink.as_deref(), Some("https://example.com/1"));
+    }
+
+    #[test]
+    fn matches_album_tracks_by_canonical_alnum_levenshtein() {
+        assert_eq!(canonical_alnum("Still Loving You! (1984)"), "stilllovingyou1984");
+        assert_eq!(canonical_alnum("Rock You Like a Hurricane"), "rockyoulikeahurricane");
+
+        let local = vec![
+            LocalAlbumTrack {
+                id: 1,
+                title: "rock you like a hurricane!".into(),
+                disc_number: None,
+                track_number: None,
+                duration_ms: 252_000,
+            },
+            LocalAlbumTrack {
+                id: 2,
+                title: "Stil Lovin You".into(),
+                disc_number: Some(1),
+                track_number: Some(1),
+                duration_ms: 386_000,
+            },
+            LocalAlbumTrack {
+                id: 3,
+                title: "Completely Unrelated Hidden Bonus".into(),
+                disc_number: Some(1),
+                track_number: Some(99),
+                duration_ms: 60_000,
+            },
+        ];
+        let remote = vec![
+            PluginTrackEntry {
+                title: "Rock You Like A Hurricane".into(),
+                track_number: Some(2),
+                disc_number: Some(1),
+                disc_subtitle: None,
+                duration_ms: Some(252_000),
+            },
+            PluginTrackEntry {
+                title: "Still Loving You".into(),
+                track_number: Some(9),
+                disc_number: Some(1),
+                disc_subtitle: None,
+                duration_ms: Some(386_000),
+            },
+        ];
+
+        let out = match_album_tracks(&local, &remote);
+        assert_eq!(out.len(), 3);
+        assert!(out[0].matched);
+        assert_eq!(out[0].proposed_title.as_deref(), Some("Rock You Like A Hurricane"));
+        assert_eq!(out[0].proposed_track_number, Some(2));
+        assert_eq!(out[0].proposed_disc_number, Some(1));
+        assert!(out[0].changed);
+
+        assert!(out[1].matched);
+        assert_eq!(out[1].proposed_title.as_deref(), Some("Still Loving You"));
+        assert_eq!(out[1].proposed_track_number, Some(9));
+        assert!(out[1].similarity >= 0.8);
+
+        assert!(!out[2].matched);
+        assert!(out[2].proposed_title.is_none());
     }
 }

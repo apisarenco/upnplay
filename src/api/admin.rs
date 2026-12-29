@@ -1981,3 +1981,117 @@ pub async fn delete_album(
     let _ = state.jobs.events.send(ServerEvent::LibraryUpdated);
     Ok(Json(resp))
 }
+
+#[derive(Deserialize)]
+pub struct RunAlbumPluginActionReq {
+    pub plugin_name: String,
+    pub action_id: String,
+}
+
+pub async fn run_album_plugin_action(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path(album_id): Path<i64>,
+    Json(body): Json<RunAlbumPluginActionReq>,
+) -> Result<Json<crate::plugins::PluginTrackSyncPreviewDto>, StatusCode> {
+    require_admin(&state, &jar).await?;
+    require_feature(state.config.load().features.plugins)?;
+    let cfg = state.config.load();
+    let Some(preview) = crate::plugins::preview_album_track_sync(
+        &state.db,
+        &cfg,
+        body.plugin_name.trim(),
+        body.action_id.trim(),
+        album_id,
+    )
+    .await
+    .map_err(|e| {
+        tracing::warn!(error = %e, album_id, plugin = %body.plugin_name, "album plugin action failed");
+        StatusCode::BAD_GATEWAY
+    })?
+    else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    Ok(Json(preview))
+}
+
+#[derive(Deserialize)]
+pub struct TrackUpdateItem {
+    pub track_id: i64,
+    pub title: Option<String>,
+    pub disc_number: Option<i32>,
+    pub track_number: Option<i32>,
+    pub disc_subtitle: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct ApplyAlbumTrackUpdatesReq {
+    pub updates: Vec<TrackUpdateItem>,
+}
+
+#[derive(Serialize)]
+pub struct ApplyAlbumTrackUpdatesResp {
+    pub updated: usize,
+}
+
+pub async fn apply_album_track_updates(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path(album_id): Path<i64>,
+    Json(body): Json<ApplyAlbumTrackUpdatesReq>,
+) -> Result<Json<ApplyAlbumTrackUpdatesResp>, StatusCode> {
+    require_admin(&state, &jar).await?;
+
+    let mut tx = state
+        .db
+        .write
+        .begin()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let mut updated = 0usize;
+    for item in &body.updates {
+        let title = item
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let disc_sub = item
+            .disc_subtitle
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let res = sqlx::query(
+            "UPDATE tracks SET
+                override_title = COALESCE(?, override_title),
+                override_disc_number = COALESCE(?, override_disc_number),
+                override_track_number = COALESCE(?, override_track_number),
+                override_disc_subtitle = COALESCE(?, override_disc_subtitle),
+                updated_at = datetime('now')
+             WHERE id = ? AND album_id = ?",
+        )
+        .bind(title)
+        .bind(item.disc_number)
+        .bind(item.track_number)
+        .bind(disc_sub)
+        .bind(item.track_id)
+        .bind(album_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if res.rows_affected() > 0 {
+            updated += 1;
+        }
+    }
+
+    tx.commit()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    if updated > 0 {
+        let _ = state.jobs.events.send(ServerEvent::LibraryUpdated);
+    }
+
+    Ok(Json(ApplyAlbumTrackUpdatesResp { updated }))
+}

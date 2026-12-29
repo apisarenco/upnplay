@@ -26,7 +26,9 @@
     type MediaRenderer,
     type PlaylistDetailDto,
     type PlaylistDto,
+    type PluginActionDef,
     type PluginInfo,
+    type PluginTrackSyncPreviewDto,
     type SearchResultDto,
     type TrackDto,
     type UiConfig,
@@ -174,6 +176,18 @@
     discNumber: string;
     saving: boolean;
   } | null>(null);
+  let pluginTrackSyncModal = $state<{
+    albumId: number;
+    pluginName: string;
+    pluginDisplayName: string;
+    actionId: string;
+    actionLabel: string;
+    loading: boolean;
+    applying: boolean;
+    error: string | null;
+    preview: PluginTrackSyncPreviewDto | null;
+    selectedTrackIds: Set<number>;
+  } | null>(null);
   let discModal = $state<{
     albumId: number;
     disc: number;
@@ -222,9 +236,22 @@
         dupModal ||
         encodingModal ||
         deleteModal ||
-        bulkEditModal,
+        bulkEditModal ||
+        pluginTrackSyncModal,
     ),
   );
+
+  $effect(() => {
+    if (uiConfig?.is_admin && uiConfig?.features.plugins && !adminPluginsLoaded) {
+      api
+        .adminPlugins()
+        .then((list) => {
+          adminPlugins = list;
+          adminPluginsLoaded = true;
+        })
+        .catch(() => {});
+    }
+  });
 
   $effect(() => {
     if (!hasOpenModal) return;
@@ -1851,6 +1878,95 @@
     }
   }
 
+  function pluginActionsFor(
+    scope: 'album' | 'artist' | 'track',
+  ): Array<{ plugin: PluginInfo; action: PluginActionDef }> {
+    if (!uiConfig?.is_admin || !uiConfig?.features.plugins) return [];
+    const out: Array<{ plugin: PluginInfo; action: PluginActionDef }> = [];
+    for (const plugin of adminPlugins) {
+      for (const action of plugin.actions?.[scope] ?? []) {
+        out.push({ plugin, action });
+      }
+    }
+    return out;
+  }
+
+  async function triggerAlbumPluginAction(
+    albumId: number,
+    plugin: PluginInfo,
+    action: PluginActionDef,
+  ) {
+    const pluginDisplayName = plugin.display_name || plugin.name;
+    pluginTrackSyncModal = {
+      albumId,
+      pluginName: plugin.name,
+      pluginDisplayName,
+      actionId: action.id,
+      actionLabel: action.label,
+      loading: true,
+      applying: false,
+      error: null,
+      preview: null,
+      selectedTrackIds: new Set(),
+    };
+    try {
+      const preview = await api.runAlbumPluginAction(albumId, plugin.name, action.id);
+      if (!pluginTrackSyncModal || pluginTrackSyncModal.albumId !== albumId) return;
+      const preselected = new Set<number>();
+      for (const m of preview.matches) {
+        if (m.matched && m.changed) preselected.add(m.track_id);
+      }
+      pluginTrackSyncModal = {
+        ...pluginTrackSyncModal,
+        loading: false,
+        preview,
+        selectedTrackIds: preselected,
+      };
+    } catch {
+      if (!pluginTrackSyncModal || pluginTrackSyncModal.albumId !== albumId) return;
+      pluginTrackSyncModal = {
+        ...pluginTrackSyncModal,
+        loading: false,
+        error: `Failed to fetch tracklist from ${pluginDisplayName}. Check plugin configuration and try again.`,
+      };
+    }
+  }
+
+  function togglePluginSyncTrack(trackId: number) {
+    if (!pluginTrackSyncModal) return;
+    const next = new Set(pluginTrackSyncModal.selectedTrackIds);
+    if (next.has(trackId)) next.delete(trackId);
+    else next.add(trackId);
+    pluginTrackSyncModal.selectedTrackIds = next;
+  }
+
+  async function applyPluginTrackSync() {
+    if (!pluginTrackSyncModal || pluginTrackSyncModal.applying || !pluginTrackSyncModal.preview) return;
+    const { albumId, preview, selectedTrackIds, pluginDisplayName } = pluginTrackSyncModal;
+    const updates = preview.matches
+      .filter((m) => m.matched && selectedTrackIds.has(m.track_id))
+      .map((m) => ({
+        track_id: m.track_id,
+        title: m.proposed_title,
+        disc_number: m.proposed_disc_number,
+        track_number: m.proposed_track_number,
+        disc_subtitle: m.proposed_disc_subtitle,
+      }));
+    if (!updates.length) return;
+    pluginTrackSyncModal.applying = true;
+    try {
+      const res = await api.applyAlbumTrackUpdates(albumId, updates);
+      pluginTrackSyncModal = null;
+      showToast(
+        `Updated ${res.updated} ${res.updated === 1 ? 'track' : 'tracks'} from ${pluginDisplayName}`,
+      );
+      await loadScreenData(currentScreen, { preserveExisting: true });
+    } catch {
+      if (pluginTrackSyncModal) pluginTrackSyncModal.applying = false;
+      showToast('Failed to apply track updates');
+    }
+  }
+
   function openBulkEditModal() {
     const trackIds = Array.from(selectedTrackIds);
     if (!trackIds.length) return;
@@ -2284,6 +2400,23 @@
                     <Icon name="save" size={15} />
                     <span>Write tags to file</span>
                   </button>
+                {/if}
+                {#if activeKind === 'album' && pluginActionsFor('album').length}
+                  <hr />
+                  {#each pluginActionsFor('album') as { plugin, action } (`${plugin.name}:${action.id}`)}
+                    <button
+                      class="ext-menu-item"
+                      title={`External plugin: ${plugin.display_name || plugin.name}`}
+                      onclick={() => {
+                        showHamburger = false;
+                        triggerAlbumPluginAction(activeItem.id, plugin, action);
+                      }}
+                    >
+                      <Icon name="external" size={15} />
+                      <span class="ext-menu-label">{action.label}</span>
+                      <span class="ext-badge">Ext</span>
+                    </button>
+                  {/each}
                 {/if}
               {/if}
             {/if}
@@ -3456,6 +3589,24 @@
             <span>Write tags to file</span>
           </button>
         {/if}
+        {#if contextMenu.kind === 'album' && pluginActionsFor('album').length}
+          <hr />
+          {#each pluginActionsFor('album') as { plugin, action } (`${plugin.name}:${action.id}`)}
+            <button
+              class="ext-menu-item"
+              title={`External plugin: ${plugin.display_name || plugin.name}`}
+              onclick={() => {
+                const aid = contextMenu!.item.id;
+                contextMenu = null;
+                triggerAlbumPluginAction(aid, plugin, action);
+              }}
+            >
+              <Icon name="external" size={15} />
+              <span class="ext-menu-label">{action.label}</span>
+              <span class="ext-badge">Ext</span>
+            </button>
+          {/each}
+        {/if}
         {#if contextMenu.kind === 'track' || contextMenu.kind === 'album'}
           <hr />
           <button
@@ -3696,6 +3847,123 @@
           <button type="submit" class="pill-btn primary">Save</button>
         </div>
       </form>
+    </div>
+  {/if}
+
+  <!-- Plugin Track Sync Preview Modal -->
+  {#if pluginTrackSyncModal}
+    <div
+      class="modal-backdrop"
+      onpointerdown={onBackdropPointerDown}
+      onclick={(e) =>
+        handleBackdropClick(
+          e,
+          () => (pluginTrackSyncModal = null),
+          Boolean(pluginTrackSyncModal?.applying),
+        )}
+    >
+      <div class="modal wide" role="dialog" aria-modal="true" onclick={(e) => e.stopPropagation()}>
+        <div class="modal-header">
+          <div>
+            <h3>{pluginTrackSyncModal.actionLabel}</h3>
+            <div class="modal-sub">
+              External plugin: {pluginTrackSyncModal.pluginDisplayName}
+              {#if pluginTrackSyncModal.preview?.permalink}
+                · <a
+                    class="plugin-link"
+                    href={pluginTrackSyncModal.preview.permalink}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >View source ↗</a>
+              {/if}
+            </div>
+          </div>
+          <button
+            type="button"
+            class="circle-btn sm"
+            aria-label="Close"
+            disabled={pluginTrackSyncModal.applying}
+            onclick={() => (pluginTrackSyncModal = null)}
+          >
+            <Icon name="close" size={15} />
+          </button>
+        </div>
+
+        {#if pluginTrackSyncModal.loading}
+          <p class="modal-desc">Fetching tracklist from {pluginTrackSyncModal.pluginDisplayName}…</p>
+        {:else if pluginTrackSyncModal.error}
+          <p class="modal-desc error-text">{pluginTrackSyncModal.error}</p>
+        {:else if pluginTrackSyncModal.preview}
+          {@const preview = pluginTrackSyncModal.preview}
+          {@const matchedCount = preview.matches.filter((m) => m.matched).length}
+          {#if preview.remote_track_count === 0}
+            <p class="modal-desc">No matching tracklist was found on {pluginTrackSyncModal.pluginDisplayName}.</p>
+          {:else}
+            <p class="modal-desc">
+              Matched <strong>{matchedCount}</strong> of <strong>{preview.matches.length}</strong> local tracks
+              against {preview.remote_track_count} tracks from {pluginTrackSyncModal.pluginDisplayName}.
+            </p>
+            <div class="sync-match-list">
+              {#each preview.matches as m (m.track_id)}
+                <label class="sync-match-row" class:unmatched={!m.matched}>
+                  <input
+                    type="checkbox"
+                    disabled={!m.matched || pluginTrackSyncModal.applying}
+                    checked={pluginTrackSyncModal.selectedTrackIds.has(m.track_id)}
+                    onchange={() => togglePluginSyncTrack(m.track_id)}
+                  />
+                  <div class="sync-match-body">
+                    <div class="sync-match-line current">
+                      <span class="sync-pos tabular">D{m.current_disc_number ?? '–'}·#{m.current_track_number ?? '–'}</span>
+                      <span class="sync-title">{m.current_title}</span>
+                    </div>
+                    {#if m.matched}
+                      <div class="sync-match-line proposed" class:changed={m.changed}>
+                        <span class="sync-pos tabular">→ D{m.proposed_disc_number ?? '–'}·#{m.proposed_track_number ?? '–'}</span>
+                        <span class="sync-title">{m.proposed_title}</span>
+                      </div>
+                    {:else}
+                      <div class="sync-match-line unmatched-label">No match found</div>
+                    {/if}
+                  </div>
+                  <div class="sync-match-right tabular">
+                    {#if m.matched}
+                      <span class="sync-score" class:unchanged={!m.changed}>
+                        {m.changed ? `${Math.round(m.similarity * 100)}%` : 'Same'}
+                      </span>
+                    {:else}
+                      <span class="sync-score unchanged">—</span>
+                    {/if}
+                  </div>
+                </label>
+              {/each}
+            </div>
+          {/if}
+        {/if}
+
+        <div class="modal-actions">
+          <button
+            type="button"
+            class="pill-btn"
+            disabled={pluginTrackSyncModal.applying}
+            onclick={() => (pluginTrackSyncModal = null)}
+          >
+            Cancel
+          </button>
+          {#if pluginTrackSyncModal.preview && pluginTrackSyncModal.preview.remote_track_count > 0}
+            <button
+              type="button"
+              class="pill-btn primary"
+              disabled={pluginTrackSyncModal.applying || pluginTrackSyncModal.selectedTrackIds.size === 0}
+              onclick={applyPluginTrackSync}
+            >
+              {pluginTrackSyncModal.applying
+                ? 'Applying…'
+                : `Apply (${pluginTrackSyncModal.selectedTrackIds.size})`}
+            </button>
+          {/if}
+        </div>
+      </div>
     </div>
   {/if}
 
@@ -4838,6 +5106,115 @@
   .popover button.danger {
     color: var(--danger);
   }
+  .popover button.ext-menu-item {
+    justify-content: flex-start;
+  }
+  .ext-menu-label {
+    flex: 1;
+    min-width: 0;
+  }
+  .ext-badge {
+    font-size: 0.68rem;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 9999px;
+    background: var(--bg-surface-alt);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    margin-left: 4px;
+    flex-shrink: 0;
+  }
+  .modal.wide {
+    width: min(680px, 94vw);
+    max-width: 680px;
+  }
+  .modal-sub {
+    font-size: 0.78rem;
+    color: var(--text-secondary);
+    margin-top: 2px;
+  }
+  .error-text {
+    color: var(--danger);
+  }
+  .sync-match-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-height: 52vh;
+    overflow-y: auto;
+    padding-right: 2px;
+  }
+  .sync-match-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 10px;
+    border-radius: 10px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface-alt);
+    cursor: pointer;
+  }
+  .sync-match-row input[type='checkbox'] {
+    width: 18px;
+    height: 18px;
+    flex: 0 0 18px;
+    margin: 0;
+    accent-color: var(--accent);
+    cursor: pointer;
+  }
+  .sync-match-row.unmatched {
+    opacity: 0.6;
+    cursor: default;
+  }
+  .sync-match-body {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .sync-match-line {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+    font-size: 0.84rem;
+    min-width: 0;
+  }
+  .sync-match-line.current {
+    color: var(--text-secondary);
+  }
+  .sync-match-line.proposed.changed {
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+  .sync-match-line.unmatched-label {
+    font-size: 0.78rem;
+    color: var(--text-secondary);
+    font-style: italic;
+  }
+  .sync-pos {
+    font-size: 0.76rem;
+    color: var(--text-secondary);
+    flex-shrink: 0;
+  }
+  .sync-title {
+    overflow-wrap: anywhere;
+  }
+  .sync-match-right {
+    flex-shrink: 0;
+  }
+  .sync-score {
+    font-size: 0.74rem;
+    font-weight: 600;
+    padding: 2px 7px;
+    border-radius: 9999px;
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .sync-score.unchanged {
+    background: transparent;
+    color: var(--text-secondary);
+  }
   .popover hr {
     border: none;
     border-top: 1px solid var(--border-subtle);
@@ -4915,7 +5292,7 @@
     margin: 2px 0;
     width: 100%;
   }
-  .modal input, .modal select {
+  .modal input:not([type='checkbox']):not([type='radio']), .modal select {
     width: 100%;
     box-sizing: border-box;
     padding: 9px 12px;
