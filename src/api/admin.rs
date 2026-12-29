@@ -336,6 +336,16 @@ pub async fn edit_track(
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     }
 
+    if state.config.load().features.deduplication
+        && let Ok(Some(aid)) =
+            sqlx::query_scalar::<_, Option<i64>>("SELECT artist_id FROM tracks WHERE id = ?")
+                .bind(id)
+                .fetch_one(&state.db.read)
+                .await
+    {
+        state.jobs.enqueue(JobKind::DedupArtist(aid));
+    }
+
     let _ = state.jobs.events.send(ServerEvent::LibraryUpdated);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1787,6 +1797,33 @@ async fn resolve_entity_track_ids(
     Ok(ids)
 }
 
+#[derive(Deserialize)]
+pub struct PreviewTracksPluginActionReq {
+    pub plugin_name: String,
+    pub action_id: String,
+    pub track_ids: Vec<i64>,
+}
+
+pub async fn preview_tracks_plugin_action(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Json(body): Json<PreviewTracksPluginActionReq>,
+) -> Result<Json<crate::plugins::PluginTrackAlbumPreviewDto>, StatusCode> {
+    require_admin(&state, &jar).await?;
+    let cfg = state.config.load();
+    let preview = crate::plugins::preview_tracks_plugin_action(
+        &state.db,
+        &cfg,
+        &body.plugin_name,
+        &body.action_id,
+        &body.track_ids,
+    )
+    .await
+    .map_err(|_| StatusCode::BAD_GATEWAY)?
+    .ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Json(preview))
+}
+
 pub async fn list_duplicates(
     State(state): State<AppState>,
     jar: CookieJar,
@@ -1799,6 +1836,16 @@ pub async fn list_duplicates(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
+pub async fn rescan_duplicates(
+    State(state): State<AppState>,
+    jar: CookieJar,
+) -> Result<StatusCode, StatusCode> {
+    require_admin(&state, &jar).await?;
+    require_feature(state.config.load().features.deduplication)?;
+    state.jobs.enqueue(JobKind::RescanDuplicates);
+    Ok(StatusCode::ACCEPTED)
+}
+
 pub async fn dismiss_duplicate(
     State(state): State<AppState>,
     jar: CookieJar,
@@ -1806,6 +1853,9 @@ pub async fn dismiss_duplicate(
 ) -> Result<StatusCode, StatusCode> {
     require_admin(&state, &jar).await?;
     require_feature(state.config.load().features.deduplication)?;
+    crate::dedup::record_group_ignores(&state.db, group_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     sqlx::query(
         "UPDATE duplicate_groups SET status = 'dismissed', updated_at = datetime('now') WHERE id = ?",
     )

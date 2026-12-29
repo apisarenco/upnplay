@@ -181,6 +181,26 @@ export interface PluginAlbumMetadataPreviewDto {
   changed: boolean;
 }
 
+export interface PluginTrackAlbumMatchDto {
+  track_id: number;
+  track_title: string;
+  artist_name: string;
+  current_album: string;
+  proposed_album: string | null;
+  proposed_year: number | null;
+  permalink: string | null;
+  matched: boolean;
+  changed: boolean;
+}
+
+export interface PluginTrackAlbumPreviewDto {
+  plugin_name: string;
+  plugin_display_name: string;
+  action_id: string;
+  action_label: string;
+  matches: PluginTrackAlbumMatchDto[];
+}
+
 export interface PluginTrackSyncPreviewDto {
   plugin_name: string;
   plugin_display_name: string;
@@ -617,7 +637,17 @@ export const api = {
     }),
   writeTags: (entityType: string, id: number) =>
     req<void>(`/api/admin/${entityType}/${id}/write-tags`, { method: 'POST' }),
+  previewTracksPluginAction: (
+    plugin_name: string,
+    action_id: string,
+    track_ids: number[],
+  ) =>
+    req<PluginTrackAlbumPreviewDto>('/api/admin/tracks/plugin-action/preview', {
+      method: 'POST',
+      body: JSON.stringify({ plugin_name, action_id, track_ids }),
+    }),
   duplicates: () => req<DuplicateGroupDto[]>('/api/admin/duplicates'),
+  rescanDuplicates: () => req<void>('/api/admin/duplicates/rescan', { method: 'POST' }),
   trackDuplicates: (trackId: number) =>
     req<DuplicateGroupDto[]>(`/api/admin/tracks/${trackId}/duplicates`),
   dismissDuplicate: (groupId: number) =>

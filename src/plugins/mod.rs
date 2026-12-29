@@ -111,6 +111,28 @@ pub struct PluginTrackSyncPreviewDto {
     pub matches: Vec<PluginTrackMatchDto>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct PluginTrackAlbumMatchDto {
+    pub track_id: i64,
+    pub track_title: String,
+    pub artist_name: String,
+    pub current_album: String,
+    pub proposed_album: Option<String>,
+    pub proposed_year: Option<i32>,
+    pub permalink: Option<String>,
+    pub matched: bool,
+    pub changed: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PluginTrackAlbumPreviewDto {
+    pub plugin_name: String,
+    pub plugin_display_name: String,
+    pub action_id: String,
+    pub action_label: String,
+    pub matches: Vec<PluginTrackAlbumMatchDto>,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PluginInfo {
     pub name: String,
@@ -421,6 +443,119 @@ pub async fn query_plugin_logo_for_artist(
     });
     let resp = run_plugin_query(&plugin.path, &payload, cfg.scanning.plugin_timeout_secs).await?;
     Ok(Some(resp))
+}
+
+/// Queries a plugin's `track` action for a batch of selected tracks to preview
+/// proposed album updates (without mutating the database).
+pub async fn preview_tracks_plugin_action(
+    db: &Database,
+    cfg: &AppConfig,
+    plugin_name: &str,
+    action_id: &str,
+    track_ids: &[i64],
+) -> Result<Option<PluginTrackAlbumPreviewDto>> {
+    if !cfg.features.plugins || track_ids.is_empty() {
+        return Ok(None);
+    }
+    let plugins = discover_all_plugins(cfg).await;
+    let Some(plugin) = plugins.into_iter().find(|p| p.info.name == plugin_name) else {
+        return Ok(None);
+    };
+    let Some(action) = plugin
+        .info
+        .actions
+        .get("track")
+        .and_then(|list| list.iter().find(|a| a.id == action_id))
+        .cloned()
+    else {
+        return Ok(None);
+    };
+
+    let plugin_display_name = plugin
+        .info
+        .display_name
+        .clone()
+        .unwrap_or_else(|| plugin.info.name.clone());
+    let plugin_config = cfg.plugin_config(&plugin.info.name);
+    let timeout = cfg.scanning.plugin_timeout_secs;
+
+    let mut matches = Vec::with_capacity(track_ids.len());
+    for &track_id in track_ids {
+        let row: Option<(String, String, String, String, i64)> = sqlx::query_as(
+            "SELECT
+                COALESCE(t.override_title, t.cached_title),
+                COALESCE(ar.override_name, ar.cached_name, t.override_artist, t.cached_artist, ''),
+                COALESCE(al.override_title, al.cached_title, t.override_album, t.cached_album, ''),
+                mf.relative_path,
+                mf.duration_ms
+             FROM tracks t
+             JOIN media_files mf ON mf.id = t.media_file_id
+             LEFT JOIN albums al ON al.id = t.album_id
+             LEFT JOIN artists ar ON ar.id = COALESCE(t.artist_id, al.album_artist_id)
+             WHERE t.id = ? AND mf.missing = 0",
+        )
+        .bind(track_id)
+        .fetch_optional(&db.read)
+        .await?;
+
+        let Some((track_title, artist_name, current_album, rel_path, duration_ms)) = row else {
+            continue;
+        };
+
+        let payload = serde_json::json!({
+            "scope": "track",
+            "action": action_id,
+            "track_id": track_id,
+            "title": track_title,
+            "artist": artist_name,
+            "album": current_album,
+            "relative_path": rel_path,
+            "duration_ms": duration_ms,
+            "plugin_config": plugin_config,
+        });
+
+        let (matched, proposed_album, proposed_year, permalink) =
+            match run_plugin_query(&plugin.path, &payload, timeout).await {
+                Ok(resp) if resp.matched.unwrap_or(false) => {
+                    let alb = resp
+                        .title
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string);
+                    (alb.is_some(), alb, resp.year, resp.permalink)
+                }
+                Ok(_) => (false, None, None, None),
+                Err(e) => {
+                    warn!(plugin = %plugin.info.name, track_id, error = %e, "track plugin query failed");
+                    (false, None, None, None)
+                }
+            };
+
+        let changed = proposed_album
+            .as_deref()
+            .is_some_and(|p| !p.eq_ignore_ascii_case(current_album.trim()));
+
+        matches.push(PluginTrackAlbumMatchDto {
+            track_id,
+            track_title,
+            artist_name,
+            current_album,
+            proposed_album,
+            proposed_year,
+            permalink,
+            matched,
+            changed,
+        });
+    }
+
+    Ok(Some(PluginTrackAlbumPreviewDto {
+        plugin_name: plugin.info.name,
+        plugin_display_name,
+        action_id: action.id,
+        action_label: action.label,
+        matches,
+    }))
 }
 
 pub async fn query_single_plugin_for_entity(

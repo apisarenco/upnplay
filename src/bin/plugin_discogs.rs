@@ -24,10 +24,11 @@ async fn main() {
             "display_name": "Discogs",
             "description": "Curated album cover art, artist photos, record labels, genres/styles, and artist biographies from Discogs.",
             "version": PLUGIN_VERSION,
-            "capabilities": ["album", "artist"],
+            "capabilities": ["album", "artist", "track"],
             "provides": {
                 "album": ["art", "metadata", "tracks"],
-                "artist": ["art", "metadata"]
+                "artist": ["art", "metadata"],
+                "track": ["album"]
             },
             "actions": {
                 "album": [
@@ -36,6 +37,14 @@ async fn main() {
                         "label": "Update album from Discogs",
                         "kind": "sync_tracks",
                         "description": "Match this album against Discogs and update its title, metadata, and tracks."
+                    }
+                ],
+                "track": [
+                    {
+                        "id": "find_album",
+                        "label": "Find album from Discogs",
+                        "kind": "find_track_album",
+                        "description": "Search Discogs for each selected track to identify its canonical album."
                     }
                 ]
             },
@@ -137,6 +146,7 @@ async fn handle_query(payload: &Value) -> Result<Value> {
     match scope {
         "album" => query_album(&client, payload).await,
         "artist" => query_artist(&client, payload).await,
+        "track" => query_track(&client, payload).await,
         _ => Ok(json!({ "matched": false })),
     }
 }
@@ -389,6 +399,135 @@ async fn search_album(
     }
 
     Ok(None)
+}
+
+async fn query_track(client: &reqwest::Client, payload: &Value) -> Result<Value> {
+    let title = payload
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if title.is_empty() {
+        return Ok(json!({ "matched": false }));
+    }
+    let artist = payload
+        .get("artist")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|a| {
+            !a.is_empty()
+                && !a.eq_ignore_ascii_case("unknown artist")
+                && !a.eq_ignore_ascii_case("various artists")
+        });
+
+    for search_type in ["master", "release"] {
+        let mut url = url::Url::parse("https://api.discogs.com/database/search")?;
+        {
+            let mut q = url.query_pairs_mut();
+            q.append_pair("type", search_type);
+            q.append_pair("track", title);
+            if let Some(ar) = artist {
+                q.append_pair("artist", ar);
+            }
+            q.append_pair("per_page", "10");
+        }
+
+        let Some(body) = get_json(client, url.as_str()).await? else {
+            continue;
+        };
+        let Some(results) = body.get("results").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        if results.is_empty() {
+            continue;
+        }
+
+        // Prefer studio albums over compilations/singles, and pick the earliest release year.
+        let extract_year = |r: &Value| -> Option<i32> {
+            r.get("year")
+                .and_then(|v| {
+                    v.as_i64()
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+                })
+                .filter(|&y| y > 0)
+                .map(|y| y as i32)
+        };
+        let is_studio_album = |r: &Value| -> bool {
+            let formats = r
+                .get("format")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|f| f.as_str())
+                        .map(|s| s.to_ascii_lowercase())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            formats.iter().any(|f| f == "album") && !formats.iter().any(|f| f == "compilation")
+        };
+
+        let studio: Vec<&Value> = results.iter().filter(|r| is_studio_album(r)).collect();
+        let pool: Vec<&Value> = if !studio.is_empty() {
+            studio
+        } else {
+            results.iter().collect()
+        };
+
+        let chosen = pool
+            .into_iter()
+            .min_by_key(|r| extract_year(r).unwrap_or(i32::MAX));
+
+        let Some(chosen) = chosen else {
+            continue;
+        };
+
+        let raw_title = chosen
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        let album_title = extract_album_from_discogs_search_title(raw_title);
+        if album_title.is_empty() {
+            continue;
+        }
+
+        let year = chosen
+            .get("year")
+            .and_then(|v| {
+                v.as_i64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+            })
+            .filter(|&y| y > 0)
+            .map(|y| y as i32);
+
+        let permalink = chosen
+            .get("uri")
+            .and_then(|v| v.as_str())
+            .map(|u| {
+                if u.starts_with("http://") || u.starts_with("https://") {
+                    u.to_string()
+                } else {
+                    format!("https://www.discogs.com{u}")
+                }
+            });
+
+        return Ok(json!({
+            "matched": true,
+            "title": album_title,
+            "year": year,
+            "permalink": permalink
+        }));
+    }
+
+    Ok(json!({ "matched": false }))
+}
+
+fn extract_album_from_discogs_search_title(raw: &str) -> String {
+    if let Some((_, album)) = raw.split_once(" - ") {
+        clean_discogs_name(album)
+    } else {
+        clean_discogs_name(raw)
+    }
 }
 
 async fn query_artist(client: &reqwest::Client, payload: &Value) -> Result<Value> {

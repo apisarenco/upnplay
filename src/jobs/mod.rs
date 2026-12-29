@@ -29,6 +29,8 @@ pub enum JobKind {
     EntityRescan { entity_type: String, entity_id: i64 },
     WriteTags { track_ids: Vec<i64> },
     DedupPass,
+    DedupArtist(i64),
+    RescanDuplicates,
     PluginEnrich,
     DbMaintenance,
 }
@@ -48,9 +50,11 @@ pub enum ServerEvent {
 struct PendingFlags {
     full_scan: bool,
     dedup_pass: bool,
+    rescan_duplicates: bool,
     plugin_enrich: bool,
     db_maintenance: bool,
     playlist_collages: HashSet<i64>,
+    dedup_artists: HashSet<i64>,
 }
 
 impl PendingFlags {
@@ -74,6 +78,15 @@ impl PendingFlags {
                     true
                 }
             }
+            JobKind::RescanDuplicates => {
+                if self.rescan_duplicates {
+                    false
+                } else {
+                    self.rescan_duplicates = true;
+                    true
+                }
+            }
+            JobKind::DedupArtist(id) => self.dedup_artists.insert(*id),
             JobKind::PluginEnrich => {
                 if self.plugin_enrich {
                     false
@@ -102,6 +115,10 @@ impl PendingFlags {
         match job {
             JobKind::FullScan => self.full_scan = false,
             JobKind::DedupPass => self.dedup_pass = false,
+            JobKind::RescanDuplicates => self.rescan_duplicates = false,
+            JobKind::DedupArtist(id) => {
+                self.dedup_artists.remove(id);
+            }
             JobKind::PluginEnrich => self.plugin_enrich = false,
             JobKind::DbMaintenance => self.db_maintenance = false,
             JobKind::PlaylistCollage(id) => {
@@ -523,6 +540,40 @@ async fn run_job(
                     }
                     Err(e) => {
                         warn!(error = %e, "dedup pass failed");
+                    }
+                }
+            }
+        }
+        JobKind::DedupArtist(artist_id) => {
+            if cfg.features.deduplication {
+                match crate::dedup::detect_duplicates_for_artist(&db, &cfg, artist_id).await {
+                    Ok(n) if n > 0 => {
+                        let _ = events.send(ServerEvent::LibraryUpdated);
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        warn!(artist_id, error = %e, "artist micro-dedup failed");
+                    }
+                }
+            }
+        }
+        JobKind::RescanDuplicates => {
+            if cfg.features.deduplication {
+                let _ = events.send(ServerEvent::JobStarted { job: "rescan_duplicates".into() });
+                match crate::dedup::rescan_duplicates(&db, &cfg).await {
+                    Ok(n) => {
+                        let _ = events.send(ServerEvent::JobCompleted {
+                            job: "rescan_duplicates".into(),
+                            message: format!("Re-scanned duplicates ({n} group(s) detected)"),
+                        });
+                        let _ = events.send(ServerEvent::LibraryUpdated);
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "duplicate rescan failed");
+                        let _ = events.send(ServerEvent::JobFailed {
+                            job: "rescan_duplicates".into(),
+                            error: e.to_string(),
+                        });
                     }
                 }
             }

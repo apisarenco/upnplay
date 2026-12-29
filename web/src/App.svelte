@@ -24,6 +24,7 @@
   import ArtistLogoModal from './lib/modals/ArtistLogoModal.svelte';
   import TrackInfoModal from './lib/modals/TrackInfoModal.svelte';
   import BulkRenameModal from './lib/modals/BulkRenameModal.svelte';
+  import BulkTrackAlbumSyncModal from './lib/modals/BulkTrackAlbumSyncModal.svelte';
   import TrackDuplicatesModal from './lib/modals/TrackDuplicatesModal.svelte';
   import DiscNameModal from './lib/modals/DiscNameModal.svelte';
   import EncodingModal from './lib/modals/EncodingModal.svelte';
@@ -176,6 +177,13 @@
     saving: boolean;
   } | null>(null);
   let bulkRenameTracks = $state<TrackDto[] | null>(null);
+  let bulkTrackAlbumModal = $state<{
+    pluginLabel: string;
+    actionLabel: string;
+    loading: boolean;
+    error: string | null;
+    preview: import('./lib/api').PluginTrackAlbumPreviewDto | null;
+  } | null>(null);
   let pluginTrackSyncModal = $state<{
     albumId: number;
     pluginName: string;
@@ -2010,6 +2018,56 @@
     };
   });
 
+  function trackPluginActions(): Array<{ plugin: PluginInfo; action: PluginActionDef }> {
+    if (!uiConfig?.features.plugins || !uiConfig?.is_admin) return [];
+    const out: Array<{ plugin: PluginInfo; action: PluginActionDef }> = [];
+    for (const p of adminPlugins) {
+      for (const a of p.actions?.track ?? []) {
+        out.push({ plugin: p, action: a });
+      }
+    }
+    return out;
+  }
+
+  async function runBulkTrackPluginAction(
+    plugin: PluginInfo,
+    action: PluginActionDef,
+    tracks: TrackDto[],
+  ) {
+    if (!tracks.length) return;
+    showBulkMenu = false;
+    const pluginLabel = plugin.display_name || plugin.name;
+    bulkTrackAlbumModal = {
+      pluginLabel,
+      actionLabel: action.label,
+      loading: true,
+      error: null,
+      preview: null,
+    };
+    try {
+      const preview = await api.previewTracksPluginAction(
+        plugin.name,
+        action.id,
+        tracks.map((t) => t.id),
+      );
+      if (bulkTrackAlbumModal) {
+        bulkTrackAlbumModal = {
+          ...bulkTrackAlbumModal,
+          loading: false,
+          preview,
+        };
+      }
+    } catch {
+      if (bulkTrackAlbumModal) {
+        bulkTrackAlbumModal = {
+          ...bulkTrackAlbumModal,
+          loading: false,
+          error: `Failed to query ${pluginLabel}.`,
+        };
+      }
+    }
+  }
+
   function openBulkEditModal() {
     const trackIds = Array.from(selectedTrackIds);
     if (!trackIds.length) return;
@@ -2805,6 +2863,15 @@
                         <Icon name="edit" size={15} />
                         <span>Rename ({filesTrackSelCount})</span>
                       </button>
+                      {#each trackPluginActions() as pa (`${pa.plugin.name}:${pa.action.id}`)}
+                        <button
+                          title={`External plugin: ${pa.plugin.display_name || pa.plugin.name}`}
+                          onclick={() => runBulkTrackPluginAction(pa.plugin, pa.action, filesTrackSel)}
+                        >
+                          <Icon name="external" size={15} />
+                          <span>{pa.action.label}</span>
+                        </button>
+                      {/each}
                     {/if}
                   </div>
                 {/if}
@@ -3073,6 +3140,15 @@
                       <Icon name="edit" size={15} />
                       <span>Rename ({albumSelCount})</span>
                     </button>
+                    {#each trackPluginActions() as pa (`${pa.plugin.name}:${pa.action.id}`)}
+                      <button
+                        title={`External plugin: ${pa.plugin.display_name || pa.plugin.name}`}
+                        onclick={() => runBulkTrackPluginAction(pa.plugin, pa.action, selTracks)}
+                      >
+                        <Icon name="external" size={15} />
+                        <span>{pa.action.label}</span>
+                      </button>
+                    {/each}
                   {/if}
                 </div>
               {/if}
@@ -3297,6 +3373,15 @@
                         <Icon name="edit" size={15} />
                         <span>Rename ({artistTopSelCount})</span>
                       </button>
+                      {#each trackPluginActions() as pa (`${pa.plugin.name}:${pa.action.id}`)}
+                        <button
+                          title={`External plugin: ${pa.plugin.display_name || pa.plugin.name}`}
+                          onclick={() => runBulkTrackPluginAction(pa.plugin, pa.action, selTracks)}
+                        >
+                          <Icon name="external" size={15} />
+                          <span>{pa.action.label}</span>
+                        </button>
+                      {/each}
                     {/if}
                   </div>
                 {/if}
@@ -3428,6 +3513,15 @@
                         <Icon name="edit" size={15} />
                         <span>Rename ({artistAllSelCount})</span>
                       </button>
+                      {#each trackPluginActions() as pa (`${pa.plugin.name}:${pa.action.id}`)}
+                        <button
+                          title={`External plugin: ${pa.plugin.display_name || pa.plugin.name}`}
+                          onclick={() => runBulkTrackPluginAction(pa.plugin, pa.action, selTracks)}
+                        >
+                          <Icon name="external" size={15} />
+                          <span>{pa.action.label}</span>
+                        </button>
+                      {/each}
                     {/if}
                   </div>
                 {/if}
@@ -3560,7 +3654,19 @@
 
     {:else if currentScreen.kind === 'duplicates'}
       <section in:fly={{ y: 12, duration: 220 }}>
-        <h2>Duplicate Groups</h2>
+        <div class="section-row">
+          <h2>Duplicate Groups</h2>
+          <button
+            class="pill-btn"
+            onclick={async () => {
+              await api.rescanDuplicates();
+              showToast('Duplicate re-scan started (ignored pairs are preserved)');
+            }}
+          >
+            <Icon name="refresh" size={15} />
+            <span>Re-scan Duplicates</span>
+          </button>
+        </div>
         <div class="dup-legend">
           <p class="dup-legend-intro">
             Select the copy you want to keep in each group.
@@ -3923,6 +4029,24 @@
         await loadTabData();
       }}
       onClose={() => (bulkRenameTracks = null)}
+    />
+  {/if}
+
+  <!-- Bulk Track Album Lookup Modal -->
+  {#if bulkTrackAlbumModal}
+    <BulkTrackAlbumSyncModal
+      pluginLabel={bulkTrackAlbumModal.pluginLabel}
+      actionLabel={bulkTrackAlbumModal.actionLabel}
+      loading={bulkTrackAlbumModal.loading}
+      error={bulkTrackAlbumModal.error}
+      preview={bulkTrackAlbumModal.preview}
+      onDone={async (count) => {
+        bulkTrackAlbumModal = null;
+        showToast(`Updated album for ${count} track${count === 1 ? '' : 's'}`);
+        await loadScreenData(currentScreen, { preserveExisting: true });
+        await loadTabData();
+      }}
+      onClose={() => (bulkTrackAlbumModal = null)}
     />
   {/if}
 

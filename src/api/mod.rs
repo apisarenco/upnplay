@@ -273,7 +273,15 @@ pub fn build_api_router_with_external(state: AppState, force_external: bool) -> 
             "/api/admin/{entity_type}/{id}/write-tags",
             post(admin::write_tags),
         )
+        .route(
+            "/api/admin/tracks/plugin-action/preview",
+            post(admin::preview_tracks_plugin_action),
+        )
         .route("/api/admin/duplicates", get(admin::list_duplicates))
+        .route(
+            "/api/admin/duplicates/rescan",
+            post(admin::rescan_duplicates),
+        )
         .route(
             "/api/admin/tracks/{id}/duplicates",
             get(admin::list_track_duplicates),

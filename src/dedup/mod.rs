@@ -5,7 +5,7 @@ use crate::scanner::placeholder::{PlaceholderFile, placeholder_path_for, write_p
 use anyhow::{Context, Result};
 use chrono::Utc;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use strsim::normalized_levenshtein;
 use tracing::info;
@@ -54,30 +54,347 @@ struct CandidateTrack {
     metadata_score: i64,
 }
 
+struct UnionFind {
+    parent: Vec<usize>,
+}
+
+impl UnionFind {
+    fn new(n: usize) -> Self {
+        Self {
+            parent: (0..n).collect(),
+        }
+    }
+
+    fn find(&mut self, mut x: usize) -> usize {
+        while self.parent[x] != x {
+            self.parent[x] = self.parent[self.parent[x]];
+            x = self.parent[x];
+        }
+        x
+    }
+
+    fn union(&mut self, a: usize, b: usize) {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra != rb {
+            self.parent[rb] = ra;
+        }
+    }
+}
+
+fn canonical_pair(a: i64, b: i64) -> (i64, i64) {
+    if a < b { (a, b) } else { (b, a) }
+}
+
+/// Records all track pairs in `group_id` into `duplicate_ignores` so future
+/// re-scans respect the user's decision that these tracks are not duplicates.
+pub async fn record_group_ignores(db: &Database, group_id: i64) -> Result<()> {
+    let member_ids: Vec<i64> =
+        sqlx::query_scalar("SELECT track_id FROM duplicate_members WHERE group_id = ? ORDER BY track_id")
+            .bind(group_id)
+            .fetch_all(&db.read)
+            .await?;
+
+    for i in 0..member_ids.len() {
+        for j in (i + 1)..member_ids.len() {
+            let (a, b) = canonical_pair(member_ids[i], member_ids[j]);
+            sqlx::query(
+                "INSERT OR IGNORE INTO duplicate_ignores (track_a_id, track_b_id) VALUES (?, ?)",
+            )
+            .bind(a)
+            .bind(b)
+            .execute(&db.write)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Merges overlapping duplicate groups, removes missing tracks and <2-member groups,
+/// and synchronizes each group's status with actual on-disk placeholder state.
+pub async fn reconcile_duplicate_groups(db: &Database) -> Result<usize> {
+    // 1. Remove members pointing to missing media files
+    sqlx::query(
+        "DELETE FROM duplicate_members
+         WHERE track_id IN (
+             SELECT t.id FROM tracks t
+             JOIN media_files mf ON mf.id = t.media_file_id
+             WHERE mf.missing = 1
+         )",
+    )
+    .execute(&db.write)
+    .await?;
+
+    // 2. Delete groups with < 2 members
+    sqlx::query(
+        "DELETE FROM duplicate_groups
+         WHERE (SELECT COUNT(*) FROM duplicate_members dm WHERE dm.group_id = duplicate_groups.id) < 2",
+    )
+    .execute(&db.write)
+    .await?;
+
+    // 3. Merge any overlapping groups (sharing at least one track_id)
+    let edges: Vec<(i64, i64)> =
+        sqlx::query_as("SELECT group_id, track_id FROM duplicate_members ORDER BY group_id, track_id")
+            .fetch_all(&db.read)
+            .await?;
+
+    let mut merged = 0usize;
+    if !edges.is_empty() {
+        let mut group_ids: Vec<i64> = edges.iter().map(|(g, _)| *g).collect();
+        group_ids.sort_unstable();
+        group_ids.dedup();
+        let gid_to_idx: HashMap<i64, usize> = group_ids
+            .iter()
+            .enumerate()
+            .map(|(idx, &g)| (g, idx))
+            .collect();
+
+        let mut uf = UnionFind::new(group_ids.len());
+        let mut track_first_group: HashMap<i64, usize> = HashMap::new();
+        for &(gid, tid) in &edges {
+            let gidx = gid_to_idx[&gid];
+            if let Some(&prev_idx) = track_first_group.get(&tid) {
+                uf.union(prev_idx, gidx);
+            } else {
+                track_first_group.insert(tid, gidx);
+            }
+        }
+
+        let mut components: HashMap<usize, Vec<i64>> = HashMap::new();
+        for (idx, &gid) in group_ids.iter().enumerate() {
+            let root = uf.find(idx);
+            components.entry(root).or_default().push(gid);
+        }
+
+        for (_root, mut gids) in components {
+            if gids.len() < 2 {
+                continue;
+            }
+            gids.sort_unstable();
+            let keep_gid = gids[0];
+            for &drop_gid in &gids[1..] {
+                sqlx::query(
+                    "INSERT OR IGNORE INTO duplicate_members (group_id, track_id)
+                     SELECT ?, track_id FROM duplicate_members WHERE group_id = ?",
+                )
+                .bind(keep_gid)
+                .bind(drop_gid)
+                .execute(&db.write)
+                .await?;
+                sqlx::query("DELETE FROM duplicate_groups WHERE id = ?")
+                    .bind(drop_gid)
+                    .execute(&db.write)
+                    .await?;
+                merged += 1;
+            }
+        }
+    }
+
+    // 4. Sync group statuses with actual physical vs placeholder state
+    let groups: Vec<(i64, String)> =
+        sqlx::query_as("SELECT id, status FROM duplicate_groups")
+            .fetch_all(&db.read)
+            .await?;
+
+    for (gid, status) in groups {
+        sync_group_status(db, gid, &status).await?;
+    }
+
+    Ok(merged)
+}
+
+/// Fast, track-scoped reconciliation called when opening the Track Duplicates modal.
+pub async fn reconcile_for_track(db: &Database, track_id: i64) -> Result<()> {
+    let gids: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT group_id FROM duplicate_members WHERE track_id = ? ORDER BY group_id",
+    )
+    .bind(track_id)
+    .fetch_all(&db.read)
+    .await?;
+
+    if gids.len() > 1 {
+        let keep_gid = gids[0];
+        for &drop_gid in &gids[1..] {
+            sqlx::query(
+                "INSERT OR IGNORE INTO duplicate_members (group_id, track_id)
+                 SELECT ?, track_id FROM duplicate_members WHERE group_id = ?",
+            )
+            .bind(keep_gid)
+            .bind(drop_gid)
+            .execute(&db.write)
+            .await?;
+            sqlx::query("DELETE FROM duplicate_groups WHERE id = ?")
+                .bind(drop_gid)
+                .execute(&db.write)
+                .await?;
+        }
+    }
+
+    if let Some(&gid) = gids.first() {
+        let status: Option<String> =
+            sqlx::query_scalar("SELECT status FROM duplicate_groups WHERE id = ?")
+                .bind(gid)
+                .fetch_optional(&db.read)
+                .await?;
+        if let Some(st) = status {
+            sync_group_status(db, gid, &st).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn sync_group_status(db: &Database, group_id: i64, current_status: &str) -> Result<()> {
+    let members: Vec<(i64, bool)> = sqlx::query_as(
+        "SELECT dm.track_id, (mf.is_placeholder != 0)
+         FROM duplicate_members dm
+         JOIN tracks t ON t.id = dm.track_id
+         JOIN media_files mf ON mf.id = t.media_file_id
+         WHERE dm.group_id = ? AND mf.missing = 0",
+    )
+    .bind(group_id)
+    .fetch_all(&db.read)
+    .await?;
+
+    if members.len() < 2 {
+        sqlx::query("DELETE FROM duplicate_groups WHERE id = ?")
+            .bind(group_id)
+            .execute(&db.write)
+            .await?;
+        return Ok(());
+    }
+
+    let physical: Vec<i64> = members
+        .iter()
+        .filter(|(_, is_ph)| !is_ph)
+        .map(|(tid, _)| *tid)
+        .collect();
+    let placeholder_count = members.len() - physical.len();
+
+    if current_status != "dismissed" {
+        if physical.len() == 1 && placeholder_count >= 1 {
+            if current_status != "pruned" {
+                sqlx::query(
+                    "UPDATE duplicate_groups
+                     SET status = 'pruned', winner_track_id = ?, updated_at = datetime('now')
+                     WHERE id = ?",
+                )
+                .bind(physical[0])
+                .bind(group_id)
+                .execute(&db.write)
+                .await?;
+            }
+        } else if physical.len() >= 2 && current_status == "pruned" {
+            sqlx::query(
+                "UPDATE duplicate_groups
+                 SET status = 'weak', updated_at = datetime('now')
+                 WHERE id = ?",
+            )
+            .bind(group_id)
+            .execute(&db.write)
+            .await?;
+        }
+    }
+
+    Ok(())
+}
+
 /// Scans all active physical tracks and flags duplicate candidates / weak duplicates
 /// based on normalized artist, duration tolerance (±N secs), and Levenshtein title similarity.
 pub async fn detect_duplicates(db: &Database, cfg: &AppConfig) -> Result<usize> {
+    detect_duplicates_scoped(db, cfg, None).await
+}
+
+/// Lightweight micro-deduplication scoped to a single artist (triggered on metadata edits).
+pub async fn detect_duplicates_for_artist(
+    db: &Database,
+    cfg: &AppConfig,
+    artist_id: i64,
+) -> Result<usize> {
+    detect_duplicates_scoped(db, cfg, Some(artist_id)).await
+}
+
+/// Full re-scan of duplicates: preserves all `duplicate_ignores` pairs and `'pruned'`
+/// placeholder groups, clears stale active groups, and re-evaluates & reconciles everything.
+pub async fn rescan_duplicates(db: &Database, cfg: &AppConfig) -> Result<usize> {
     if !cfg.features.deduplication {
         return Ok(0);
     }
 
-    let rows: Vec<CandidateTrack> = sqlx::query_as(
-        "SELECT
-            t.id,
-            COALESCE(t.override_title, t.cached_title) AS title,
-            COALESCE(ar.normalized_name, '') AS artist_norm,
-            mf.duration_ms,
-            t.quality_tier,
-            mf.bitrate_kbps,
-            t.plugin_match_count,
-            t.metadata_score
-         FROM tracks t
-         JOIN media_files mf ON mf.id = t.media_file_id
-         LEFT JOIN artists ar ON ar.id = t.artist_id
-         WHERE mf.missing = 0 AND mf.is_placeholder = 0 AND mf.duration_ms > 0",
+    // Backfill any dismissed groups into duplicate_ignores before clearing non-pruned groups
+    let dismissed_gids: Vec<i64> =
+        sqlx::query_scalar("SELECT id FROM duplicate_groups WHERE status = 'dismissed'")
+            .fetch_all(&db.read)
+            .await?;
+    for gid in dismissed_gids {
+        record_group_ignores(db, gid).await?;
+    }
+
+    sqlx::query(
+        "DELETE FROM duplicate_groups WHERE status IN ('candidate', 'weak', 'strong')",
+    )
+    .execute(&db.write)
+    .await?;
+
+    detect_duplicates_scoped(db, cfg, None).await
+}
+
+async fn detect_duplicates_scoped(
+    db: &Database,
+    cfg: &AppConfig,
+    artist_filter: Option<i64>,
+) -> Result<usize> {
+    if !cfg.features.deduplication {
+        return Ok(0);
+    }
+
+    let rows: Vec<CandidateTrack> = if let Some(aid) = artist_filter {
+        sqlx::query_as(
+            "SELECT
+                t.id,
+                COALESCE(t.override_title, t.cached_title) AS title,
+                COALESCE(ar.normalized_name, '') AS artist_norm,
+                mf.duration_ms,
+                t.quality_tier,
+                mf.bitrate_kbps,
+                t.plugin_match_count,
+                t.metadata_score
+             FROM tracks t
+             JOIN media_files mf ON mf.id = t.media_file_id
+             LEFT JOIN artists ar ON ar.id = t.artist_id
+             WHERE mf.missing = 0 AND mf.is_placeholder = 0 AND mf.duration_ms > 0
+               AND t.artist_id = ?",
+        )
+        .bind(aid)
+        .fetch_all(&db.read)
+        .await?
+    } else {
+        sqlx::query_as(
+            "SELECT
+                t.id,
+                COALESCE(t.override_title, t.cached_title) AS title,
+                COALESCE(ar.normalized_name, '') AS artist_norm,
+                mf.duration_ms,
+                t.quality_tier,
+                mf.bitrate_kbps,
+                t.plugin_match_count,
+                t.metadata_score
+             FROM tracks t
+             JOIN media_files mf ON mf.id = t.media_file_id
+             LEFT JOIN artists ar ON ar.id = t.artist_id
+             WHERE mf.missing = 0 AND mf.is_placeholder = 0 AND mf.duration_ms > 0",
+        )
+        .fetch_all(&db.read)
+        .await?
+    };
+
+    let ignored_pairs: HashSet<(i64, i64)> = sqlx::query_as::<_, (i64, i64)>(
+        "SELECT track_a_id, track_b_id FROM duplicate_ignores",
     )
     .fetch_all(&db.read)
-    .await?;
+    .await?
+    .into_iter()
+    .collect();
 
     let mut by_artist: HashMap<String, Vec<CandidateTrack>> = HashMap::new();
     for r in rows {
@@ -94,75 +411,122 @@ pub async fn detect_duplicates(db: &Database, cfg: &AppConfig) -> Result<usize> 
         if tracks.len() < 2 {
             continue;
         }
-        let mut visited = vec![false; tracks.len()];
-        for i in 0..tracks.len() {
-            if visited[i] {
-                continue;
-            }
-            let mut group = vec![tracks[i].clone()];
-            let mut min_sim = 1.0f64;
-            let norm_i = normalize_text(&tracks[i].title);
+        let norms: Vec<String> = tracks.iter().map(|t| normalize_text(&t.title)).collect();
+        let mut uf = UnionFind::new(tracks.len());
+        let mut pair_min_sim: HashMap<usize, f64> = HashMap::new();
 
+        for i in 0..tracks.len() {
             for j in (i + 1)..tracks.len() {
-                if visited[j] {
+                if ignored_pairs.contains(&canonical_pair(tracks[i].id, tracks[j].id)) {
                     continue;
                 }
                 if (tracks[i].duration_ms - tracks[j].duration_ms).abs() > tol_ms {
                     continue;
                 }
-                let norm_j = normalize_text(&tracks[j].title);
-                let sim = normalized_levenshtein(&norm_i, &norm_j);
+                let sim = normalized_levenshtein(&norms[i], &norms[j]);
                 if sim >= sim_threshold {
-                    visited[j] = true;
-                    min_sim = min_sim.min(sim);
-                    group.push(tracks[j].clone());
+                    uf.union(i, j);
+                    let r = uf.find(i);
+                    let entry = pair_min_sim.entry(r).or_insert(1.0);
+                    *entry = entry.min(sim);
+                }
+            }
+        }
+
+        let mut components: HashMap<usize, Vec<CandidateTrack>> = HashMap::new();
+        for (idx, tr) in tracks.into_iter().enumerate() {
+            let root = uf.find(idx);
+            components.entry(root).or_default().push(tr);
+        }
+
+        for (root, group) in components {
+            if group.len() < 2 {
+                continue;
+            }
+            let min_sim = *pair_min_sim.get(&root).unwrap_or(&1.0);
+
+            // Find ALL existing groups (any status) that already contain ANY member
+            let mut existing_gids: Vec<i64> = Vec::new();
+            for m in &group {
+                let gids: Vec<i64> = sqlx::query_scalar(
+                    "SELECT group_id FROM duplicate_members WHERE track_id = ?",
+                )
+                .bind(m.id)
+                .fetch_all(&db.read)
+                .await?;
+                for g in gids {
+                    if !existing_gids.contains(&g) {
+                        existing_gids.push(g);
+                    }
                 }
             }
 
-            if group.len() >= 2 {
-                visited[i] = true;
-                // Check if all these tracks are already in an existing active/dismissed group
-                let first_id = group[0].id;
-                let existing: Option<(i64,)> = sqlx::query_as(
-                    "SELECT dm.group_id FROM duplicate_members dm
-                     JOIN duplicate_groups dg ON dg.id = dm.group_id
-                     WHERE dm.track_id = ? AND dg.status != 'pruned'
-                     LIMIT 1",
-                )
-                .bind(first_id)
-                .fetch_optional(&db.read)
-                .await?;
-
-                if existing.is_some() {
-                    continue;
+            if !existing_gids.is_empty() {
+                existing_gids.sort_unstable();
+                let keep_gid = existing_gids[0];
+                for &drop_gid in &existing_gids[1..] {
+                    sqlx::query(
+                        "INSERT OR IGNORE INTO duplicate_members (group_id, track_id)
+                         SELECT ?, track_id FROM duplicate_members WHERE group_id = ?",
+                    )
+                    .bind(keep_gid)
+                    .bind(drop_gid)
+                    .execute(&db.write)
+                    .await?;
+                    sqlx::query("DELETE FROM duplicate_groups WHERE id = ?")
+                        .bind(drop_gid)
+                        .execute(&db.write)
+                        .await?;
                 }
-
-                let winner = pick_winner(&group);
-                let group_id = sqlx::query_scalar::<_, i64>(
-                    "INSERT INTO duplicate_groups (status, winner_track_id, similarity_score)
-                     VALUES ('weak', ?, ?)
-                     RETURNING id",
-                )
-                .bind(winner.id)
-                .bind(min_sim)
-                .fetch_one(&db.write)
-                .await?;
-
                 for m in &group {
                     sqlx::query(
                         "INSERT OR IGNORE INTO duplicate_members (group_id, track_id) VALUES (?, ?)",
                     )
-                    .bind(group_id)
+                    .bind(keep_gid)
                     .bind(m.id)
                     .execute(&db.write)
                     .await?;
                 }
-                created_groups += 1;
+                let st: Option<String> =
+                    sqlx::query_scalar("SELECT status FROM duplicate_groups WHERE id = ?")
+                        .bind(keep_gid)
+                        .fetch_optional(&db.read)
+                        .await?;
+                if let Some(st) = st {
+                    sync_group_status(db, keep_gid, &st).await?;
+                }
+                continue;
             }
+
+            let winner = pick_winner(&group);
+            let group_id = sqlx::query_scalar::<_, i64>(
+                "INSERT INTO duplicate_groups (status, winner_track_id, similarity_score)
+                 VALUES ('weak', ?, ?)
+                 RETURNING id",
+            )
+            .bind(winner.id)
+            .bind(min_sim)
+            .fetch_one(&db.write)
+            .await?;
+
+            for m in &group {
+                sqlx::query(
+                    "INSERT OR IGNORE INTO duplicate_members (group_id, track_id) VALUES (?, ?)",
+                )
+                .bind(group_id)
+                .bind(m.id)
+                .execute(&db.write)
+                .await?;
+            }
+            created_groups += 1;
         }
     }
 
-    info!(created_groups, "duplicate detection pass completed");
+    if artist_filter.is_none() {
+        let _ = reconcile_duplicate_groups(db).await;
+    }
+
+    info!(created_groups, ?artist_filter, "duplicate detection pass completed");
     Ok(created_groups)
 }
 
@@ -209,6 +573,7 @@ pub async fn get_track_duplicates(
     cfg: &AppConfig,
     track_id: i64,
 ) -> Result<Vec<DuplicateGroupDto>> {
+    let _ = reconcile_for_track(db, track_id).await;
     let groups: Vec<(i64, String, Option<i64>, f64)> = sqlx::query_as(
         "SELECT DISTINCT dg.id, dg.status, dg.winner_track_id, dg.similarity_score
          FROM duplicate_groups dg
