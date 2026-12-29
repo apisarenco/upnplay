@@ -1,14 +1,201 @@
 use crate::api::external::RequestContext;
 use crate::api::{AppState, resolve_current_user};
+use crate::auth::{LEGACY_SESSION_COOKIE_NAME, SESSION_COOKIE_NAME};
+use crate::db::Database;
+use crate::jobs::{JobExecutor, JobKind};
 use crate::scanner::codec::AudioFormat;
 use axum::body::Body;
-use axum::extract::{Extension, Path, State};
+use axum::extract::{ConnectInfo, Extension, Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
 use axum_extra::extract::CookieJar;
+use futures_util::StreamExt;
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
+
+const STREAM_COUNT_THRESHOLD_PCT: u64 = 40;
+const SESSION_TTL: Duration = Duration::from_secs(2 * 60 * 60);
+
+struct StreamSession {
+    track_id: i64,
+    bytes_served: u64,
+    total_bytes: u64,
+    counted: bool,
+    last_activity: Instant,
+}
+
+/// In-memory per-session stream progression tracker for both Web and UPnP/DLNA clients.
+/// Keeps at most one active track per session; requesting a new track stops tracking the previous one.
+#[derive(Default)]
+pub struct StreamTracker {
+    sessions: Mutex<HashMap<String, StreamSession>>,
+}
+
+impl StreamTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records `bytes` streamed for `(session_key, track_id)`.
+    /// Returns `true` exactly once when the session crosses the playback threshold.
+    pub fn record_bytes(
+        &self,
+        session_key: &str,
+        track_id: i64,
+        bytes: u64,
+        total_bytes: u64,
+    ) -> bool {
+        if total_bytes == 0 || bytes == 0 {
+            return false;
+        }
+        let now = Instant::now();
+        let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() > 256 {
+            map.retain(|_, s| now.duration_since(s.last_activity) < SESSION_TTL);
+        }
+
+        let entry = map
+            .entry(session_key.to_string())
+            .or_insert_with(|| StreamSession {
+                track_id,
+                bytes_served: 0,
+                total_bytes,
+                counted: false,
+                last_activity: now,
+            });
+
+        if entry.track_id != track_id {
+            *entry = StreamSession {
+                track_id,
+                bytes_served: 0,
+                total_bytes,
+                counted: false,
+                last_activity: now,
+            };
+        }
+
+        entry.total_bytes = total_bytes;
+        entry.last_activity = now;
+        entry.bytes_served = entry.bytes_served.saturating_add(bytes);
+
+        if !entry.counted
+            && entry.bytes_served.saturating_mul(100)
+                >= entry.total_bytes.saturating_mul(STREAM_COUNT_THRESHOLD_PCT)
+        {
+            entry.counted = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Marks `(session_key, track_id)` as counted (used by `/api/tracks/{id}/played`
+    /// to avoid double-counting with backend stream tracking). Returns `true` if not yet counted.
+    pub fn mark_counted(&self, session_key: &str, track_id: i64) -> bool {
+        let now = Instant::now();
+        let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        match map.get_mut(session_key) {
+            Some(s) if s.track_id == track_id => {
+                s.last_activity = now;
+                if s.counted {
+                    false
+                } else {
+                    s.counted = true;
+                    true
+                }
+            }
+            _ => {
+                map.insert(
+                    session_key.to_string(),
+                    StreamSession {
+                        track_id,
+                        bytes_served: 0,
+                        total_bytes: 0,
+                        counted: true,
+                        last_activity: now,
+                    },
+                );
+                true
+            }
+        }
+    }
+}
+
+pub fn build_session_key(
+    jar: &CookieJar,
+    headers: &HeaderMap,
+    peer: Option<SocketAddr>,
+) -> String {
+    if let Some(cookie) = jar
+        .get(SESSION_COOKIE_NAME)
+        .or_else(|| jar.get(LEGACY_SESSION_COOKIE_NAME))
+    {
+        let token = cookie.value().trim();
+        if !token.is_empty() {
+            return format!("session:{token}");
+        }
+    }
+
+    let ip = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            headers
+                .get("x-real-ip")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        })
+        .or_else(|| peer.map(|a| a.ip().to_string()))
+        .unwrap_or_else(|| "unknown".to_string());
+
+    let ua: String = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .chars()
+        .take(96)
+        .collect();
+
+    format!("ip:{ip}|ua:{ua}")
+}
+
+pub async fn increment_track_stream_count(
+    db: &Database,
+    jobs: &Arc<JobExecutor>,
+    playlists_enabled: bool,
+    track_id: i64,
+) {
+    let _ = sqlx::query(
+        "UPDATE tracks SET stream_count = stream_count + 1, updated_at = datetime('now') WHERE id = ?",
+    )
+    .bind(track_id)
+    .execute(&db.write)
+    .await;
+
+    if playlists_enabled
+        && let Ok(pids) = sqlx::query_scalar::<_, i64>(
+            "SELECT DISTINCT playlist_id FROM playlist_tracks WHERE track_id = ?",
+        )
+        .bind(track_id)
+        .fetch_all(&db.read)
+        .await
+    {
+        for pid in pids {
+            jobs.enqueue(JobKind::PlaylistCollage(pid));
+        }
+    }
+}
 
 /// Streams a track's audio file with full HTTP `Range` support (seeking) and DLNA headers.
 /// Automatically resolves `.upnplay` placeholder tracks to their surviving physical target file.
@@ -16,6 +203,7 @@ pub async fn stream_track(
     State(state): State<AppState>,
     jar: CookieJar,
     ctx: Option<Extension<RequestContext>>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     Path(track_id): Path<i64>,
     headers: HeaderMap,
 ) -> Result<Response, StatusCode> {
@@ -91,7 +279,25 @@ pub async fn stream_track(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let limited = file.take(chunk_len);
-    let stream = ReaderStream::new(limited);
+    let stream_counts_enabled = cfg.features.stream_counts;
+    let playlists_enabled = cfg.features.playlists;
+    let session_key = build_session_key(&jar, &headers, peer.map(|Extension(ConnectInfo(addr))| addr));
+    let tracker = state.stream_tracker.clone();
+    let db = state.db.clone();
+    let jobs = state.jobs.clone();
+
+    let stream = ReaderStream::new(limited).inspect(move |res| {
+        if stream_counts_enabled
+            && let Ok(bytes) = res
+            && tracker.record_bytes(&session_key, track_id, bytes.len() as u64, total_len)
+        {
+            let db = db.clone();
+            let jobs = jobs.clone();
+            tokio::spawn(async move {
+                increment_track_stream_count(&db, &jobs, playlists_enabled, track_id).await;
+            });
+        }
+    });
 
     let mut resp = Response::new(Body::from_stream(stream));
     *resp.status_mut() = status;
@@ -158,5 +364,23 @@ mod tests {
         assert_eq!(parse_byte_range("bytes=500-", 1000), Some((500, 999)));
         assert_eq!(parse_byte_range("bytes=-100", 1000), Some((900, 999)));
         assert_eq!(parse_byte_range("bytes=1200-1300", 1000), None);
+    }
+
+    #[test]
+    fn stream_tracker_counts_once_and_resets_on_track_change() {
+        let tracker = StreamTracker::new();
+        // Small probe range should not count
+        assert!(!tracker.record_bytes("ip:1.2.3.4|ua:WiiM", 10, 100, 10_000));
+        // Still below 40%
+        assert!(!tracker.record_bytes("ip:1.2.3.4|ua:WiiM", 10, 3_000, 10_000));
+        // Crosses 40% -> counts once
+        assert!(tracker.record_bytes("ip:1.2.3.4|ua:WiiM", 10, 1_000, 10_000));
+        // Further chunks for same track do not double-count
+        assert!(!tracker.record_bytes("ip:1.2.3.4|ua:WiiM", 10, 5_000, 10_000));
+        assert!(!tracker.mark_counted("ip:1.2.3.4|ua:WiiM", 10));
+
+        // Switching to a new track stops tracking the old one and starts fresh
+        assert!(!tracker.record_bytes("ip:1.2.3.4|ua:WiiM", 11, 1_000, 10_000));
+        assert!(tracker.record_bytes("ip:1.2.3.4|ua:WiiM", 11, 3_500, 10_000));
     }
 }

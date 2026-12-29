@@ -8,6 +8,7 @@ pub mod stream;
 pub mod ws;
 
 use crate::api::external::{LoginRateLimiter, external_access_middleware};
+use crate::api::stream::StreamTracker;
 use crate::auth::{LEGACY_SESSION_COOKIE_NAME, SESSION_COOKIE_NAME};
 use crate::config::{ANONYMOUS_USERNAME, AppConfig, PathFilter, UserRole};
 use crate::db::Database;
@@ -32,6 +33,7 @@ pub struct AppState {
     pub control_point: Arc<ControlPoint>,
     pub udn: String,
     pub login_limiter: Arc<LoginRateLimiter>,
+    pub stream_tracker: Arc<StreamTracker>,
 }
 
 pub fn require_feature(enabled: bool) -> Result<(), StatusCode> {

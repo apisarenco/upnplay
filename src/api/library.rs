@@ -327,29 +327,25 @@ pub async fn get_track_info(
 
 pub async fn mark_track_played(
     State(state): State<AppState>,
+    jar: CookieJar,
+    headers: axum::http::HeaderMap,
     Path(id): Path<i64>,
 ) -> Result<StatusCode, StatusCode> {
-    require_feature(state.config.load().features.stream_counts)?;
+    let cfg = state.config.load();
+    require_feature(cfg.features.stream_counts)?;
 
-    sqlx::query("UPDATE tracks SET stream_count = stream_count + 1, updated_at = datetime('now') WHERE id = ?")
-        .bind(id)
-        .execute(&state.db.write)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-    // Trigger collage refresh for any playlists containing this track
-    if state.config.load().features.playlists
-        && let Ok(pids) = sqlx::query_scalar::<_, i64>(
-            "SELECT DISTINCT playlist_id FROM playlist_tracks WHERE track_id = ?",
-        )
-        .bind(id)
-        .fetch_all(&state.db.read)
-        .await
-    {
-        for pid in pids {
-            state.jobs.enqueue(JobKind::PlaylistCollage(pid));
-        }
+    let session_key = crate::api::stream::build_session_key(&jar, &headers, None);
+    if !state.stream_tracker.mark_counted(&session_key, id) {
+        return Ok(StatusCode::NO_CONTENT);
     }
+
+    crate::api::stream::increment_track_stream_count(
+        &state.db,
+        &state.jobs,
+        cfg.features.playlists,
+        id,
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT)
 }
 

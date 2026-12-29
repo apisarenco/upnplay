@@ -224,6 +224,7 @@ async fn main() -> Result<()> {
         control_point,
         udn: udn.clone(),
         login_limiter: Arc::new(LoginRateLimiter::new()),
+        stream_tracker: Arc::new(upnplay::api::stream::StreamTracker::new()),
     };
 
     let app = build_api_router(state.clone());

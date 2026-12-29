@@ -28,6 +28,7 @@ async fn test_app(cfg: AppConfig) -> (axum::Router, Database, CancellationToken)
         control_point: cp,
         udn,
         login_limiter: Arc::new(LoginRateLimiter::new()),
+        stream_tracker: Arc::new(upnplay::api::stream::StreamTracker::new()),
     };
     (build_api_router(state), db, shutdown)
 }
