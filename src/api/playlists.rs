@@ -156,36 +156,46 @@ async fn load_playlist_tracks(
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
+    let mut tracks: Vec<db_lib::TrackDto> = rows
+        .iter()
+        .map(|r| db_lib::TrackDto {
+            id: r.id,
+            title: r.title.clone(),
+            artist_id: r.artist_id,
+            artist_name: r.artist_name.clone(),
+            additional_artists: Vec::new(),
+            album_id: r.album_id,
+            album_title: r.album_title.clone(),
+            album_artist: r.album_artist.clone(),
+            year: r.year,
+            disc_number: r.disc_number,
+            disc_subtitle: r.disc_subtitle.clone(),
+            track_number: r.track_number,
+            duration_ms: r.duration_ms,
+            codec: r.codec.clone(),
+            sample_rate: r.sample_rate,
+            bit_depth: r.bit_depth,
+            bitrate_kbps: r.bitrate_kbps,
+            art_id: r.art_id,
+            stream_count: r.stream_count,
+            is_placeholder: r.is_placeholder,
+            dangling: r.dangling,
+            is_favorite: r.is_favorite,
+            has_duplicates: r.has_duplicates,
+            has_cleared_duplicates: r.has_cleared_duplicates,
+        })
+        .collect();
+    db_lib::hydrate_track_artists(&state.db, &mut tracks)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
     Ok(rows
         .into_iter()
-        .map(|r| db_lib::PlaylistTrackEntryDto {
+        .zip(tracks)
+        .map(|(r, track)| db_lib::PlaylistTrackEntryDto {
             entry_id: r.entry_id,
             position: r.position,
-            track: db_lib::TrackDto {
-                id: r.id,
-                title: r.title,
-                artist_id: r.artist_id,
-                artist_name: r.artist_name,
-                album_id: r.album_id,
-                album_title: r.album_title,
-                album_artist: r.album_artist,
-                year: r.year,
-                disc_number: r.disc_number,
-                disc_subtitle: r.disc_subtitle,
-                track_number: r.track_number,
-                duration_ms: r.duration_ms,
-                codec: r.codec,
-                sample_rate: r.sample_rate,
-                bit_depth: r.bit_depth,
-                bitrate_kbps: r.bitrate_kbps,
-                art_id: r.art_id,
-                stream_count: r.stream_count,
-                is_placeholder: r.is_placeholder,
-                dangling: r.dangling,
-                is_favorite: r.is_favorite,
-                has_duplicates: r.has_duplicates,
-                has_cleared_duplicates: r.has_cleared_duplicates,
-            },
+            track,
         })
         .collect())
 }

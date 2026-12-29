@@ -12,6 +12,7 @@ use std::path::Path;
 pub struct ParsedTags {
     pub title: String,
     pub artist: String,
+    pub additional_artists: Vec<String>,
     pub album: String,
     pub album_artist: Option<String>,
     pub year: Option<i32>,
@@ -267,6 +268,7 @@ pub fn read_tags(
     let (
         raw_title,
         raw_artist,
+        additional_artists,
         raw_album,
         album_artist,
         raw_year,
@@ -280,11 +282,36 @@ pub fn read_tags(
             .map(|s| maybe_recode(s.to_string(), encoding_override))
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        let artist = t
-            .artist()
-            .map(|s| maybe_recode(s.to_string(), encoding_override))
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let mut parsed_artists: Vec<String> = Vec::new();
+        let mut seen_artists: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for raw_val in t.get_strings(&ItemKey::TrackArtist) {
+            let decoded = maybe_recode(raw_val.to_string(), encoding_override);
+            for part in decoded.split(';') {
+                let trimmed = part.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let norm = crate::scanner::codec::normalize_text(trimmed);
+                if seen_artists.insert(norm) {
+                    parsed_artists.push(trimmed.to_string());
+                }
+            }
+        }
+        if parsed_artists.is_empty()
+            && let Some(a) = t
+                .artist()
+                .map(|s| maybe_recode(s.to_string(), encoding_override))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        {
+            parsed_artists.push(a);
+        }
+        let artist = parsed_artists.first().cloned();
+        let extra_artists = if parsed_artists.len() > 1 {
+            parsed_artists[1..].to_vec()
+        } else {
+            Vec::new()
+        };
         let album = t
             .album()
             .map(|s| maybe_recode(s.to_string(), encoding_override))
@@ -320,6 +347,7 @@ pub fn read_tags(
         (
             title,
             artist,
+            extra_artists,
             album,
             album_artist,
             year,
@@ -329,7 +357,7 @@ pub fn read_tags(
             pic,
         )
     } else {
-        (None, None, None, None, None, None, None, None, None)
+        (None, None, Vec::new(), None, None, None, None, None, None, None)
     };
 
     let title = raw_title
@@ -349,6 +377,7 @@ pub fn read_tags(
     Ok(ParsedTags {
         title,
         artist,
+        additional_artists,
         album,
         album_artist,
         year,

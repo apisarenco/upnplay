@@ -9,12 +9,15 @@
     compact = false,
     trackNumber = null,
     subLine = null,
+    showArtists = false,
+    subSuffix = null,
     showTech = true,
     showFavorite = true,
     selected = false,
     onPlay,
     onToggleFavorite,
     onToggleSelect = null,
+    onOpenArtist = null,
     onOpenMenu,
     onOpenDuplicates = null,
     onRemove = null,
@@ -25,12 +28,15 @@
     compact?: boolean;
     trackNumber?: number | null;
     subLine?: string | null;
+    showArtists?: boolean;
+    subSuffix?: string | null;
     showTech?: boolean;
     showFavorite?: boolean;
     selected?: boolean;
     onPlay: () => void;
     onToggleFavorite: (e: MouseEvent) => void;
     onToggleSelect?: (() => void) | null;
+    onOpenArtist?: ((artistId: number) => void) | null;
     onOpenMenu: (e: MouseEvent) => void;
     onOpenDuplicates?: ((e: MouseEvent) => void) | null;
     onRemove?: ((e: MouseEvent) => void) | null;
@@ -87,7 +93,42 @@
         {/if}
       {/if}
     </div>
-    {#if subLine}
+    {#if showArtists}
+      <div class="row-sub">
+        {#if onOpenArtist && track.artist_id != null}
+          <a
+            class="row-artist-link"
+            href={`/artists/${track.artist_id}`}
+            onclick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              onOpenArtist(track.artist_id!);
+            }}
+          >{track.artist_name}</a>
+        {:else}
+          {track.artist_name}
+        {/if}
+        {#each track.additional_artists ?? [] as extra (extra.id)}
+          <span>, </span>
+          {#if onOpenArtist}
+            <a
+              class="row-artist-link"
+              href={`/artists/${extra.id}`}
+              onclick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                onOpenArtist(extra.id);
+              }}
+            >{extra.name}</a>
+          {:else}
+            {extra.name}
+          {/if}
+        {/each}
+        {#if subSuffix}
+          <span> | {subSuffix}</span>
+        {/if}
+      </div>
+    {:else if subLine}
       <div class="row-sub">{subLine}</div>
     {/if}
     {#if showTech}
@@ -222,6 +263,14 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .row-artist-link {
+    color: inherit;
+    text-decoration: none;
+  }
+  .row-artist-link:hover {
+    color: var(--accent);
+    text-decoration: underline;
   }
   .dup-badge {
     display: inline-flex;

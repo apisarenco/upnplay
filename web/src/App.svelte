@@ -11,6 +11,7 @@
     artUrl,
     formatDuration,
     formatTech,
+    formatTrackArtists,
     setLibraryId,
     setOnUnauthorized,
     type AlbumDetailDto,
@@ -126,9 +127,10 @@
     kind: 'track' | 'album' | 'artist';
     id: number;
     title: string;
-    sort_name: string;
-    initialSortName: string;
     artist: string;
+    additional_artists: string[];
+    initialAdditionalArtists: string[];
+    newAdditionalArtist: string;
     album: string;
     year: string;
     initialYear: string;
@@ -729,6 +731,7 @@
       title: m.title,
       artist_id: m.artist_id,
       artist_name: m.artist,
+      additional_artists: [],
       album_id: m.album_id,
       album_title: m.album,
       album_artist: null,
@@ -1442,8 +1445,9 @@
 
   function editModalFieldsSnapshot(m: {
     title: string;
-    sort_name: string;
     artist: string;
+    additional_artists: string[];
+    newAdditionalArtist: string;
     album: string;
     year: string;
     release_country: string;
@@ -1456,8 +1460,9 @@
   }): string {
     return JSON.stringify([
       m.title,
-      m.sort_name,
       m.artist,
+      m.additional_artists,
+      m.newAdditionalArtist,
       m.album,
       m.year,
       m.release_country,
@@ -1497,11 +1502,34 @@
     onClose();
   }
 
+  function addEditAdditionalArtist() {
+    if (!editModal) return;
+    const raw = editModal.newAdditionalArtist.trim();
+    if (!raw) return;
+    const exists = editModal.additional_artists.some(
+      (a) => a.trim().toLowerCase() === raw.toLowerCase(),
+    );
+    if (!exists) {
+      editModal.additional_artists = [...editModal.additional_artists, raw];
+    }
+    editModal.newAdditionalArtist = '';
+  }
+
+  function removeEditAdditionalArtist(index: number) {
+    if (!editModal) return;
+    editModal.additional_artists = editModal.additional_artists.filter((_, i) => i !== index);
+  }
+
   async function openEditModal(kind: 'track' | 'album' | 'artist', it: any) {
+    const initialExtras: string[] =
+      kind === 'track' && Array.isArray(it.additional_artists)
+        ? it.additional_artists.map((a: any) => String(a?.name ?? '')).filter(Boolean)
+        : [];
     const fields = {
       title: it.title ?? it.name ?? '',
-      sort_name: it.sort_name ?? '',
       artist: it.artist_name ?? '',
+      additional_artists: [...initialExtras],
+      newAdditionalArtist: '',
       album: it.album_title ?? '',
       year: it.year ? String(it.year) : '',
       release_country: it.release_country ?? '',
@@ -1516,7 +1544,7 @@
       kind,
       id: it.id,
       ...fields,
-      initialSortName: fields.sort_name,
+      initialAdditionalArtists: [...initialExtras],
       initialYear: fields.year,
       initialReleaseCountry: fields.release_country,
       initialLabel: fields.label,
@@ -1528,6 +1556,12 @@
       initialFieldsSnapshot: editModalFieldsSnapshot(fields),
       initialPluginSnapshot: '{}',
     };
+
+    if (kind === 'track' && artists.length === 0) {
+      api.artists().then((list) => {
+        if (artists.length === 0) artists = list;
+      }).catch(() => {});
+    }
 
     if (!uiConfig?.features.plugins) return;
 
@@ -1614,9 +1648,20 @@
     const hasPluginInputs = Object.keys(modal.pluginInputs).length > 0;
     const plugin_inputs = hasPluginInputs ? modal.pluginInputs : undefined;
     if (modal.kind === 'track') {
+      const pendingExtra = modal.newAdditionalArtist.trim();
+      const finalExtras = [...modal.additional_artists];
+      if (
+        pendingExtra &&
+        !finalExtras.some((a) => a.trim().toLowerCase() === pendingExtra.toLowerCase())
+      ) {
+        finalExtras.push(pendingExtra);
+      }
+      const extrasChanged =
+        JSON.stringify(finalExtras) !== JSON.stringify(modal.initialAdditionalArtists);
       await api.editTrack(modal.id, {
         title: modal.title.trim() || undefined,
         artist: modal.artist.trim() || undefined,
+        additional_artists: extrasChanged ? finalExtras : undefined,
         album: modal.album.trim() || undefined,
         year: modal.year ? Number(modal.year) : undefined,
         disc_number: modal.disc_number ? Number(modal.disc_number) : undefined,
@@ -1630,7 +1675,6 @@
       return;
     }
 
-    const sortNameChanged = modal.sort_name.trim() !== modal.initialSortName.trim();
     const yearTrimmed = modal.year.trim();
     const clearYear = modal.initialYear.trim() !== '' && yearTrimmed === '';
     const countryChanged = modal.release_country.trim() !== modal.initialReleaseCountry.trim();
@@ -1641,7 +1685,6 @@
       modal.kind === 'album'
         ? {
             title: modal.title.trim() || undefined,
-            sort_name: sortNameChanged ? modal.sort_name.trim() : undefined,
             artist: modal.artist.trim() || undefined,
             year: yearTrimmed ? Number(yearTrimmed) : undefined,
             clear_year: clearYear || undefined,
@@ -1653,7 +1696,6 @@
           }
         : {
             name: modal.title.trim() || undefined,
-            sort_name: sortNameChanged ? modal.sort_name.trim() : undefined,
             plugin_inputs,
           };
 
@@ -2332,7 +2374,13 @@
               track={tr}
               isPlayingTrack={currentTrack?.id === tr.id}
               {isPlaying}
-              subLine={`${tr.artist_name} | ${tr.album_title}${tr.year ? ` | ${tr.year}` : ''}`}
+              showArtists={true}
+              subSuffix={`${tr.album_title}${tr.year ? ` | ${tr.year}` : ''}`}
+              onOpenArtist={(id) => {
+                searchQuery = '';
+                searchResults = null;
+                navigate({ kind: 'artist', id });
+              }}
               showFavorite={Boolean(uiConfig?.features.favorites)}
               selected={selectedTrackIds.has(tr.id)}
               onPlay={() => startQueue(searchResults!.tracks, idx)}
@@ -2465,7 +2513,13 @@
               track={tr}
               isPlayingTrack={currentTrack?.id === tr.id}
               {isPlaying}
-              subLine={`${tr.artist_name} | ${tr.album_title}${tr.year ? ` | ${tr.year}` : ''}`}
+              showArtists={true}
+              subSuffix={`${tr.album_title}${tr.year ? ` | ${tr.year}` : ''}`}
+              onOpenArtist={(id) => {
+                searchQuery = '';
+                searchResults = null;
+                navigate({ kind: 'artist', id });
+              }}
               showFavorite={Boolean(uiConfig?.features.favorites)}
               selected={selectedTrackIds.has(tr.id)}
               onPlay={() => startQueue(tracks, idx)}
@@ -2532,7 +2586,13 @@
                 track={tr}
                 isPlayingTrack={currentTrack?.id === tr.id}
                 {isPlaying}
-                subLine={`${tr.artist_name} | ${tr.album_title}${tr.year ? ` | ${tr.year}` : ''}`}
+                showArtists={true}
+              subSuffix={`${tr.album_title}${tr.year ? ` | ${tr.year}` : ''}`}
+              onOpenArtist={(id) => {
+                searchQuery = '';
+                searchResults = null;
+                navigate({ kind: 'artist', id });
+              }}
                 showFavorite={Boolean(uiConfig?.features.favorites)}
                 selected={selectedTrackIds.has(tr.id)}
                 onPlay={() => startQueue(filesListing!.tracks, idx)}
@@ -2582,7 +2642,13 @@
                 track={tr}
                 isPlayingTrack={currentTrack?.id === tr.id}
                 {isPlaying}
-                subLine={`${tr.artist_name} | ${tr.album_title}${tr.year ? ` | ${tr.year}` : ''}`}
+                showArtists={true}
+              subSuffix={`${tr.album_title}${tr.year ? ` | ${tr.year}` : ''}`}
+              onOpenArtist={(id) => {
+                searchQuery = '';
+                searchResults = null;
+                navigate({ kind: 'artist', id });
+              }}
                 showFavorite={Boolean(uiConfig?.features.favorites)}
                 selected={selectedTrackIds.has(tr.id)}
                 onPlay={() => startQueue(favorites.tracks, idx)}
@@ -2757,7 +2823,8 @@
                 trackNumber={tr.track_number ?? idx + 1}
                 isPlayingTrack={currentTrack?.id === tr.id}
                 {isPlaying}
-                subLine={tr.artist_name !== albumDetail.album.artist_name ? tr.artist_name : null}
+                showArtists={tr.artist_name !== albumDetail.album.artist_name || (tr.additional_artists?.length ?? 0) > 0}
+                onOpenArtist={(id) => navigate({ kind: 'artist', id })}
                 showFavorite={Boolean(uiConfig?.features.favorites)}
                 selected={selectedTrackIds.has(tr.id)}
                 onPlay={() => startQueue(albumDetail!.tracks, flatIdx)}
@@ -2886,7 +2953,10 @@
             track={tr}
             isPlayingTrack={currentTrack?.id === tr.id}
             {isPlaying}
+            showArtists={tr.artist_id !== artistDetail.artist.id || (tr.additional_artists?.length ?? 0) > 0}
+            subSuffix={tr.album_title}
             subLine={tr.album_title}
+            onOpenArtist={(id) => navigate({ kind: 'artist', id })}
             showFavorite={Boolean(uiConfig?.features.favorites)}
             selected={selectedTrackIds.has(tr.id)}
             onPlay={() => startQueue(artistDetail!.top_tracks, idx)}
@@ -2896,19 +2966,21 @@
           />
         {/each}
 
-        <h3 class="section-heading">Albums</h3>
-        <div class="tile-grid">
-          {#each artistDetail.albums as al (al.id)}
-            <div class="tile" onclick={() => navigate({ kind: 'album', id: al.id })}>
-              <div class="art square">
-                {#if al.art_id}<img src={artUrl(al.art_id)} alt={al.title} loading="lazy" />{:else}<div class="art-ph"><Icon name="music" size={24} /></div>{/if}
-                <span class="tile-count-badge tabular" title={`${al.track_count} ${al.track_count === 1 ? 'track' : 'tracks'}`}>{al.track_count}</span>
+        {#if artistDetail.albums.length}
+          <h3 class="section-heading">Albums</h3>
+          <div class="tile-grid">
+            {#each artistDetail.albums as al (al.id)}
+              <div class="tile" onclick={() => navigate({ kind: 'album', id: al.id })}>
+                <div class="art square">
+                  {#if al.art_id}<img src={artUrl(al.art_id)} alt={al.title} loading="lazy" />{:else}<div class="art-ph"><Icon name="music" size={24} /></div>{/if}
+                  <span class="tile-count-badge tabular" title={`${al.track_count} ${al.track_count === 1 ? 'track' : 'tracks'}`}>{al.track_count}</span>
+                </div>
+                <div class="tile-title">{al.title}</div>
+                <div class="tile-sub tabular">{formatAlbumSub(al)}</div>
               </div>
-              <div class="tile-title">{al.title}</div>
-              <div class="tile-sub tabular">{formatAlbumSub(al)}</div>
-            </div>
-          {/each}
-        </div>
+            {/each}
+          </div>
+        {/if}
       </section>
       {/key}
 
@@ -2952,7 +3024,10 @@
             track={tr}
             isPlayingTrack={currentTrack?.id === tr.id}
             {isPlaying}
+            showArtists={tr.artist_id !== currentScreen.id || (tr.additional_artists?.length ?? 0) > 0}
+            subSuffix={tr.album_title}
             subLine={tr.album_title}
+            onOpenArtist={(id) => navigate({ kind: 'artist', id })}
             showFavorite={Boolean(uiConfig?.features.favorites)}
             selected={selectedTrackIds.has(tr.id)}
             onPlay={() => startQueue(artistAllTracks, idx)}
@@ -3042,7 +3117,9 @@
             track={tr}
             isPlayingTrack={currentTrack?.id === tr.id}
             {isPlaying}
-            subLine={`${tr.artist_name} | ${tr.album_title}`}
+            showArtists={true}
+            subSuffix={tr.album_title}
+            onOpenArtist={(id) => navigate({ kind: 'artist', id })}
             showTech={false}
             showFavorite={Boolean(uiConfig?.features.favorites)}
             selected={selectedTrackIds.has(tr.id)}
@@ -3202,7 +3279,7 @@
             <div class="track-num tabular">{i + 1}</div>
             <div class="row-meta">
               <div class="row-title">{t.title}</div>
-              <div class="row-sub">{t.artist_name}</div>
+              <div class="row-sub">{formatTrackArtists(t)}</div>
             </div>
           </div>
         {/each}
@@ -3225,8 +3302,17 @@
           <button onclick={async () => { playlistModalTrackIds = [contextMenu!.item.id]; playlists = await api.playlists(); showPlaylistModal = true; contextMenu = null; }}>Add to playlist</button>
         {/if}
         {#if contextMenu.item.artist_id}
-          <button onclick={() => { navigate({ kind: 'artist', id: contextMenu!.item.artist_id }); }}>View Artist</button>
+          <button onclick={() => { navigate({ kind: 'artist', id: contextMenu!.item.artist_id }); }}>
+            {(contextMenu.item.additional_artists?.length ?? 0) > 0
+              ? `View ${contextMenu.item.artist_name}`
+              : 'View Artist'}
+          </button>
         {/if}
+        {#each contextMenu.item.additional_artists ?? [] as extra (extra.id)}
+          <button onclick={() => { navigate({ kind: 'artist', id: extra.id }); }}>
+            View {extra.name}
+          </button>
+        {/each}
         {#if contextMenu.item.album_id}
           <button onclick={() => { navigate({ kind: 'album', id: contextMenu!.item.album_id }); }}>View Album</button>
         {/if}
@@ -3440,9 +3526,6 @@
           </button>
         </div>
         <input placeholder={editModal.kind === 'artist' ? 'Artist name' : 'Title'} bind:value={editModal.title} required />
-        {#if editModal.kind === 'artist' || editModal.kind === 'album'}
-          <input placeholder="Sort name (leave blank for auto)" bind:value={editModal.sort_name} />
-        {/if}
         {#if editModal.kind === 'album'}
           <input placeholder="Album artist" bind:value={editModal.artist} />
           <div class="modal-row">
@@ -3458,7 +3541,49 @@
           <input placeholder="Label (e.g. Harvest, Mercury)" bind:value={editModal.label} />
           <input placeholder="Catalog # (e.g. CDP 7 46025 2)" bind:value={editModal.catalog_number} />
         {:else if editModal.kind === 'track'}
-          <input placeholder="Artist" bind:value={editModal.artist} />
+          <input placeholder="Main artist" bind:value={editModal.artist} list="known-artists-list" />
+          <div class="extra-artists-field">
+            <span class="extra-artists-label">Additional artists</span>
+            {#if editModal.additional_artists.length}
+              <div class="extra-artist-chips">
+                {#each editModal.additional_artists as extraName, idx (extraName + idx)}
+                  <span class="extra-artist-chip">
+                    <span>{extraName}</span>
+                    <button
+                      type="button"
+                      class="chip-remove"
+                      aria-label={`Remove ${extraName}`}
+                      onclick={() => removeEditAdditionalArtist(idx)}
+                    >×</button>
+                  </span>
+                {/each}
+              </div>
+            {/if}
+            <div class="extra-artist-add-row">
+              <input
+                placeholder="Add contributing artist (e.g. Meja, Deadmau5)"
+                list="known-artists-list"
+                bind:value={editModal.newAdditionalArtist}
+                onkeydown={(ev) => {
+                  if (ev.key === 'Enter') {
+                    ev.preventDefault();
+                    addEditAdditionalArtist();
+                  }
+                }}
+              />
+              <button
+                type="button"
+                class="pill-btn sm"
+                disabled={!editModal.newAdditionalArtist.trim()}
+                onclick={addEditAdditionalArtist}
+              >Add</button>
+            </div>
+            <datalist id="known-artists-list">
+              {#each artists as ar (ar.id)}
+                <option value={ar.name}></option>
+              {/each}
+            </datalist>
+          </div>
           <input placeholder="Album" bind:value={editModal.album} />
           <input placeholder="Year" bind:value={editModal.year} />
           <div class="modal-row">
@@ -4693,6 +4818,52 @@
     display: grid;
     grid-template-columns: 1fr 1fr;
     gap: 8px;
+  }
+  .extra-artists-field {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .extra-artists-label {
+    font-size: 0.78rem;
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+  .extra-artist-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .extra-artist-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 10px;
+    border-radius: 9999px;
+    background: var(--bg-surface-alt);
+    border: 1px solid var(--border-subtle);
+    font-size: 0.82rem;
+  }
+  .chip-remove {
+    background: none;
+    border: none;
+    padding: 0 2px;
+    color: var(--text-secondary);
+    cursor: pointer;
+    font-size: 0.95rem;
+    line-height: 1;
+  }
+  .chip-remove:hover {
+    color: var(--danger);
+  }
+  .extra-artist-add-row {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+  }
+  .extra-artist-add-row input {
+    flex: 1;
+    min-width: 0;
   }
   .modal-actions {
     display: flex;

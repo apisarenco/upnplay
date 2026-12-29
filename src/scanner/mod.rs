@@ -473,7 +473,7 @@ async fn upsert_media_and_track(
         .bind(c_title)
         .bind(o_title)
         .bind(c_artist)
-        .bind(o_artist)
+        .bind(&o_artist)
         .bind(c_album)
         .bind(o_album)
         .bind(c_aa)
@@ -492,6 +492,17 @@ async fn upsert_media_and_track(
         .bind(t.id)
         .execute(&db.write)
         .await?;
+
+        if o_artist.is_none() && !parsed.additional_artists.is_empty() {
+            sync_track_additional_artists(
+                db,
+                t.id,
+                Some(artist_id),
+                &parsed.additional_artists,
+                false,
+            )
+            .await?;
+        }
         Ok(t.id)
     } else {
         let artist_id = get_or_create_artist(db, &parsed.artist).await?;
@@ -535,6 +546,17 @@ async fn upsert_media_and_track(
         .bind(metadata_score)
         .fetch_one(&db.write)
         .await?;
+
+        if !parsed.additional_artists.is_empty() {
+            sync_track_additional_artists(
+                db,
+                track_id,
+                Some(artist_id),
+                &parsed.additional_artists,
+                true,
+            )
+            .await?;
+        }
         Ok(track_id)
     }
 }
@@ -904,6 +926,59 @@ async fn is_multi_album_directory(
         }
     }
     Ok(false)
+}
+
+pub async fn sync_track_additional_artists(
+    db: &Database,
+    track_id: i64,
+    primary_artist_id: Option<i64>,
+    names: &[String],
+    replace_existing: bool,
+) -> Result<()> {
+    if replace_existing {
+        sqlx::query("DELETE FROM track_artists WHERE track_id = ?")
+            .bind(track_id)
+            .execute(&db.write)
+            .await?;
+    }
+
+    let mut seen_ids: HashSet<i64> = HashSet::new();
+    if let Some(pid) = primary_artist_id {
+        seen_ids.insert(pid);
+    }
+
+    let mut pos: i64 = if replace_existing {
+        0
+    } else {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COALESCE(MAX(position) + 1, 0) FROM track_artists WHERE track_id = ?",
+        )
+        .bind(track_id)
+        .fetch_one(&db.read)
+        .await?
+    };
+
+    for raw in names {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let aid = get_or_create_artist(db, trimmed).await?;
+        if !seen_ids.insert(aid) {
+            continue;
+        }
+        sqlx::query(
+            "INSERT OR IGNORE INTO track_artists (track_id, artist_id, position) VALUES (?, ?, ?)",
+        )
+        .bind(track_id)
+        .bind(aid)
+        .bind(pos)
+        .execute(&db.write)
+        .await?;
+        pos += 1;
+    }
+
+    Ok(())
 }
 
 pub async fn get_or_create_artist(db: &Database, name: &str) -> Result<i64> {
@@ -1287,7 +1362,12 @@ pub async fn reconcile_after_rescan(
                 .bind(old_arid)
                 .fetch_one(&db.read)
                 .await?;
-        if remaining_tracks > 0 || remaining_albums > 0 {
+        let remaining_contributing: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM track_artists WHERE artist_id = ?")
+                .bind(old_arid)
+                .fetch_one(&db.read)
+                .await?;
+        if remaining_tracks > 0 || remaining_albums > 0 || remaining_contributing > 0 {
             continue;
         }
 

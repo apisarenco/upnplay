@@ -61,11 +61,17 @@ export interface AlbumDto {
   is_favorite: boolean;
 }
 
+export interface TrackArtistRef {
+  id: number;
+  name: string;
+}
+
 export interface TrackDto {
   id: number;
   title: string;
   artist_id: number | null;
   artist_name: string;
+  additional_artists: TrackArtistRef[];
   album_id: number | null;
   album_title: string;
   album_artist: string | null;
@@ -533,6 +539,13 @@ export function getBestCachedArtUrl(artId: number | null): string | null {
   if (!artId) return null;
   const size = cachedArtSizes.get(artId) ?? 'medium';
   return artUrl(artId, size, false);
+}
+
+export function formatTrackArtists(
+  track: Pick<TrackDto, 'artist_name' | 'additional_artists'>,
+): string {
+  const names = [track.artist_name, ...(track.additional_artists ?? []).map((a) => a.name)];
+  return names.filter((n) => n && n.trim() !== '').join(', ');
 }
 
 export function formatDuration(ms: number): string {

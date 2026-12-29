@@ -161,6 +161,18 @@
         {:else}
           <span>{track.artist_name}</span>
         {/if}
+        {#each track.additional_artists ?? [] as extra (extra.id)}
+          <span class="player-sub-sep">, </span>
+          <a
+            class="player-meta-link"
+            href={`/artists/${extra.id}`}
+            onclick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              onOpenArtist(extra.id);
+            }}
+          >{extra.name}</a>
+        {/each}
         {#if track.album_title}
           <span class="player-sub-sep"> · </span>
           {#if track.album_id != null}

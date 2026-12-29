@@ -119,6 +119,7 @@ pub struct EditEntityResp {
 pub struct EditTrackReq {
     pub title: Option<String>,
     pub artist: Option<String>,
+    pub additional_artists: Option<Vec<String>>,
     pub album: Option<String>,
     pub album_artist: Option<String>,
     pub year: Option<i32>,
@@ -298,6 +299,32 @@ pub async fn edit_track(
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         }
+    }
+
+    if let Some(ref extra) = body.additional_artists {
+        let primary_artist_id: Option<i64> =
+            sqlx::query_scalar("SELECT artist_id FROM tracks WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&state.db.read)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                .flatten();
+        crate::scanner::sync_track_additional_artists(
+            &state.db,
+            id,
+            primary_artist_id,
+            extra,
+            true,
+        )
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    } else if let Some(aid) = new_artist_id {
+        sqlx::query("DELETE FROM track_artists WHERE track_id = ? AND artist_id = ?")
+            .bind(id)
+            .bind(aid)
+            .execute(&state.db.write)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     }
 
     if let Some(ref inputs) = body.plugin_inputs {
@@ -1688,6 +1715,15 @@ async fn delete_tracks_and_prune_parents(
             if let Some(arid) = artist_id {
                 affected_artists.insert(arid);
             }
+            let extra_arids: Vec<i64> =
+                sqlx::query_scalar("SELECT artist_id FROM track_artists WHERE track_id = ?")
+                    .bind(tid)
+                    .fetch_all(&state.db.read)
+                    .await
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            for e_arid in extra_arids {
+                affected_artists.insert(e_arid);
+            }
             targets.push(TrackToDelete {
                 track_id: tid,
                 media_file_id: mf_id,
@@ -1835,7 +1871,13 @@ async fn delete_tracks_and_prune_parents(
                 .fetch_one(&mut *tx)
                 .await
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        if remaining_tracks == 0 && remaining_albums == 0 {
+        let remaining_contributing: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM track_artists WHERE artist_id = ?")
+                .bind(arid)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if remaining_tracks == 0 && remaining_albums == 0 && remaining_contributing == 0 {
             sqlx::query("DELETE FROM favorites WHERE entity_type = 'artist' AND entity_id = ?")
                 .bind(arid)
                 .execute(&mut *tx)

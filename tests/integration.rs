@@ -1069,3 +1069,166 @@ async fn delete_track_and_album_physically_removes_files_and_prunes_parents() {
 
     shutdown.cancel();
 }
+
+#[tokio::test]
+async fn track_additional_artists_discography_search_merge_and_delete() {
+    let dir = tempdir().unwrap();
+    let media = dir.path().join("media");
+    std::fs::create_dir_all(&media).unwrap();
+
+    let f1 = media.join("private_emotion.flac.upnplay");
+    write_placeholder(
+        &f1,
+        &PlaceholderFile {
+            version: 1,
+            target_media_folder_id: "main".into(),
+            target_relative_path: "src/private_emotion.flac".into(),
+            target_xxhash64: "h_pe".into(),
+            title: "Private Emotion".into(),
+            artist: "Ricky Martin".into(),
+            album: "Sound Loaded".into(),
+            album_artist: Some("Ricky Martin".into()),
+            year: Some(2000),
+            disc_number: Some(1),
+            disc_subtitle: None,
+            track_number: Some(3),
+        },
+    )
+    .unwrap();
+
+    let mut cfg = AppConfig::default();
+    cfg.paths.db_path = dir.path().join("multi_artist.sqlite");
+    cfg.paths.media_folders = vec![MediaFolderConfig {
+        id: "main".into(),
+        path: media,
+    }];
+    cfg.users.push(UserConfig {
+        username: "admin".into(),
+        password: "secret".into(),
+        role: UserRole::Admin,
+        include_paths: Vec::new(),
+        exclude_paths: Vec::new(),
+        tabs: None,
+    });
+
+    let anon = CurrentUser::anonymous(&cfg);
+    let (app, db, shutdown) = test_app(cfg.clone()).await;
+    scan_all_folders(&db, &cfg).await.unwrap();
+
+    let login = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/login")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"username":"admin","password":"secret"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::NO_CONTENT);
+    let cookie = login
+        .headers()
+        .get_all(axum::http::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|s| s.starts_with("upnplay_session="))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    let tracks = upnplay::db::library::list_tracks(&db, &anon, Some("title"), Some("asc"))
+        .await
+        .unwrap();
+    assert_eq!(tracks.len(), 1);
+    let tid = tracks[0].id;
+    let album_id = tracks[0].album_id.unwrap();
+
+    // 1. Add Meja (and duplicate Ricky Martin which should be ignored) as additional artists
+    let edit_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("/api/admin/tracks/{tid}"))
+                .header("content-type", "application/json")
+                .header("cookie", &cookie)
+                .body(Body::from(
+                    r#"{"additional_artists":["Meja","Ricky Martin","meja"]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(edit_resp.status(), StatusCode::NO_CONTENT);
+
+    // 2. Meja appears in list_artists with 0 albums and 1 track
+    let artists = upnplay::db::library::list_artists(&db, &anon, Some("name"), Some("asc"))
+        .await
+        .unwrap();
+    let meja = artists.iter().find(|a| a.name == "Meja").expect("Meja should appear in artists");
+    assert_eq!(meja.album_count, 0);
+    assert_eq!(meja.track_count, 1);
+
+    // 3. Meja's artist detail has NO albums, but shows Private Emotion in top_tracks & all_tracks
+    let meja_detail = upnplay::db::library::get_artist_detail(&db, &anon, meja.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(meja_detail.albums.is_empty());
+    assert_eq!(meja_detail.top_tracks.len(), 1);
+    assert_eq!(meja_detail.top_tracks[0].title, "Private Emotion");
+    assert_eq!(meja_detail.top_tracks[0].album_title, "Sound Loaded");
+    assert_eq!(meja_detail.top_tracks[0].additional_artists.len(), 1);
+    assert_eq!(meja_detail.top_tracks[0].additional_artists[0].name, "Meja");
+
+    let meja_all = upnplay::db::library::list_artist_tracks(&db, &anon, meja.id, None, None)
+        .await
+        .unwrap();
+    assert_eq!(meja_all.len(), 1);
+    assert_eq!(meja_all[0].id, tid);
+
+    // 4. Album detail still has 1 album with hydrated additional_artists
+    let al_detail = upnplay::db::library::get_album_detail(&db, &anon, album_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(al_detail.tracks.len(), 1);
+    assert_eq!(al_detail.tracks[0].additional_artists.len(), 1);
+    assert_eq!(al_detail.tracks[0].additional_artists[0].name, "Meja");
+
+    // 5. Search for "Meja" finds both artist Meja and track Private Emotion
+    let search = upnplay::db::library::search_library(&db, &anon, "Meja", false)
+        .await
+        .unwrap();
+    assert!(search.artists.iter().any(|a| a.name == "Meja"));
+    assert!(search.tracks.iter().any(|t| t.id == tid));
+
+    // 6. Deleting Private Emotion prunes album + both Ricky Martin and Meja
+    let del_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/admin/tracks/{tid}"))
+                .header("content-type", "application/json")
+                .header("cookie", &cookie)
+                .body(Body::from(r#"{"confirm_name":"Private Emotion"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), StatusCode::OK);
+    let del_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(del_resp.into_body(), usize::MAX).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(del_body["deleted_tracks"], 1);
+    assert_eq!(del_body["deleted_albums"], 1);
+    assert_eq!(del_body["deleted_artists"], 2);
+
+    shutdown.cancel();
+}

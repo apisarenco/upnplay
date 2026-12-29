@@ -589,6 +589,35 @@ pub(crate) async fn merge_artists_tx(
     .execute(&mut **tx)
     .await?;
 
+    // Re-point contributing track_artists from source_id to target_id, avoiding duplicates & self-links
+    sqlx::query(
+        "INSERT OR IGNORE INTO track_artists (track_id, artist_id, position)
+         SELECT ta.track_id, ?, ta.position
+         FROM track_artists ta
+         JOIN tracks t ON t.id = ta.track_id
+         WHERE ta.artist_id = ? AND (t.artist_id IS NULL OR t.artist_id != ?)",
+    )
+    .bind(target_id)
+    .bind(source_id)
+    .bind(target_id)
+    .execute(&mut **tx)
+    .await?;
+
+    sqlx::query("DELETE FROM track_artists WHERE artist_id = ?")
+        .bind(source_id)
+        .execute(&mut **tx)
+        .await?;
+
+    sqlx::query(
+        "DELETE FROM track_artists
+         WHERE artist_id = ?
+           AND EXISTS (SELECT 1 FROM tracks t WHERE t.id = track_artists.track_id AND t.artist_id = ?)",
+    )
+    .bind(target_id)
+    .bind(target_id)
+    .execute(&mut **tx)
+    .await?;
+
     // Re-point albums owned by source_id to target_id
     sqlx::query(
         "UPDATE albums

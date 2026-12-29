@@ -39,12 +39,20 @@ pub struct AlbumDto {
     pub is_favorite: bool,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct TrackArtistRef {
+    pub id: i64,
+    pub name: String,
+}
+
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct TrackDto {
     pub id: i64,
     pub title: String,
     pub artist_id: Option<i64>,
     pub artist_name: String,
+    #[sqlx(skip)]
+    pub additional_artists: Vec<TrackArtistRef>,
     pub album_id: Option<i64>,
     pub album_title: String,
     pub album_artist: Option<String>,
@@ -257,20 +265,67 @@ fn push_artist_select(qb: &mut QueryBuilder<'_, Sqlite>, username: &str) {
             COALESCE(ar.override_name, ar.cached_name) AS name,
             COALESCE(NULLIF(TRIM(ar.override_sort_name), ''), NULLIF(ar.sort_name, ''), COALESCE(ar.override_name, ar.cached_name)) AS sort_name,
             COALESCE(ar.override_art_id, ar.art_id) AS art_id,
-            COUNT(DISTINCT t.album_id) AS album_count,
-            COUNT(t.id) AS track_count,
+            COUNT(DISTINCT at.album_id) AS album_count,
+            COUNT(at.track_id) AS track_count,
             COALESCE(SUM(mf.duration_ms), 0) AS total_duration_ms,
-            COALESCE(SUM(t.stream_count), 0) AS stream_count,
+            COALESCE(SUM(at.stream_count), 0) AS stream_count,
             EXISTS(SELECT 1 FROM favorites f WHERE f.username = ",
     );
     qb.push_bind(username.to_string());
     qb.push(
         " AND f.entity_type = 'artist' AND f.entity_id = ar.id) AS is_favorite
          FROM artists ar
-         JOIN tracks t ON t.artist_id = ar.id
-         JOIN media_files mf ON mf.id = t.media_file_id AND mf.missing = 0
+         JOIN (
+             SELECT id AS track_id, artist_id, album_id, media_file_id, stream_count
+             FROM tracks
+             WHERE artist_id IS NOT NULL
+             UNION
+             SELECT t.id AS track_id, ta.artist_id, NULL AS album_id, t.media_file_id, t.stream_count
+             FROM track_artists ta
+             JOIN tracks t ON t.id = ta.track_id
+             WHERE t.artist_id IS NULL OR t.artist_id != ta.artist_id
+         ) at ON at.artist_id = ar.id
+         JOIN media_files mf ON mf.id = at.media_file_id AND mf.missing = 0
          WHERE 1 = 1",
     );
+}
+
+pub async fn hydrate_track_artists(db: &Database, tracks: &mut [TrackDto]) -> Result<()> {
+    if tracks.is_empty() {
+        return Ok(());
+    }
+    let mut by_track: std::collections::HashMap<i64, Vec<TrackArtistRef>> =
+        std::collections::HashMap::new();
+    let ids: Vec<i64> = tracks.iter().map(|t| t.id).collect();
+    for chunk in ids.chunks(500) {
+        let mut qb = QueryBuilder::<Sqlite>::new(
+            "SELECT ta.track_id, ar.id, COALESCE(ar.override_name, ar.cached_name) AS name
+             FROM track_artists ta
+             JOIN artists ar ON ar.id = ta.artist_id
+             WHERE ta.track_id IN (",
+        );
+        let mut sep = qb.separated(", ");
+        for id in chunk {
+            sep.push_bind(*id);
+        }
+        qb.push(") ORDER BY ta.track_id ASC, ta.position ASC, ta.artist_id ASC");
+        let rows: Vec<(i64, i64, String)> = qb.build_query_as().fetch_all(&db.read).await?;
+        for (tid, aid, name) in rows {
+            by_track
+                .entry(tid)
+                .or_default()
+                .push(TrackArtistRef { id: aid, name });
+        }
+    }
+    for t in tracks.iter_mut() {
+        if let Some(list) = by_track.remove(&t.id) {
+            t.additional_artists = list
+                .into_iter()
+                .filter(|a| Some(a.id) != t.artist_id)
+                .collect();
+        }
+    }
+    Ok(())
 }
 
 pub async fn list_albums(
@@ -346,7 +401,9 @@ pub async fn list_tracks(
     qb.push(" ORDER BY ");
     qb.push(order);
 
-    Ok(qb.build_query_as::<TrackDto>().fetch_all(&db.read).await?)
+    let mut tracks = qb.build_query_as::<TrackDto>().fetch_all(&db.read).await?;
+    hydrate_track_artists(db, &mut tracks).await?;
+    Ok(tracks)
 }
 
 pub async fn get_album_detail(
@@ -372,7 +429,8 @@ pub async fn get_album_detail(
     tqb.push_bind(album_id);
     user.path_filter.push_sql(&mut tqb, "mf");
     tqb.push(" ORDER BY COALESCE(disc_number, 1) ASC, COALESCE(track_number, 9999) ASC, title COLLATE NOCASE ASC");
-    let tracks: Vec<TrackDto> = tqb.build_query_as().fetch_all(&db.read).await?;
+    let mut tracks: Vec<TrackDto> = tqb.build_query_as().fetch_all(&db.read).await?;
+    hydrate_track_artists(db, &mut tracks).await?;
 
     let other_albums = if !album.is_compilation
         && !album.artist_name.eq_ignore_ascii_case("various artists")
@@ -437,11 +495,15 @@ pub async fn get_artist_detail(
 
     let mut tqb = QueryBuilder::new("");
     push_track_select(&mut tqb, &user.username);
-    tqb.push(" AND t.artist_id = ");
+    tqb.push(" AND (t.artist_id = ");
     tqb.push_bind(artist_id);
+    tqb.push(" OR EXISTS (SELECT 1 FROM track_artists ta WHERE ta.track_id = t.id AND ta.artist_id = ");
+    tqb.push_bind(artist_id);
+    tqb.push("))");
     user.path_filter.push_sql(&mut tqb, "mf");
     tqb.push(" ORDER BY t.stream_count DESC, title COLLATE NOCASE ASC LIMIT 5");
-    let top_tracks: Vec<TrackDto> = tqb.build_query_as().fetch_all(&db.read).await?;
+    let mut top_tracks: Vec<TrackDto> = tqb.build_query_as().fetch_all(&db.read).await?;
+    hydrate_track_artists(db, &mut top_tracks).await?;
 
     let mut aqb = QueryBuilder::new("");
     push_album_select(&mut aqb, &user.username);
@@ -555,13 +617,18 @@ pub async fn list_artist_tracks(
 
     let mut qb = QueryBuilder::new("");
     push_track_select(&mut qb, &user.username);
-    qb.push(" AND t.artist_id = ");
+    qb.push(" AND (t.artist_id = ");
     qb.push_bind(artist_id);
+    qb.push(" OR EXISTS (SELECT 1 FROM track_artists ta WHERE ta.track_id = t.id AND ta.artist_id = ");
+    qb.push_bind(artist_id);
+    qb.push("))");
     user.path_filter.push_sql(&mut qb, "mf");
     qb.push(" ORDER BY ");
     qb.push(order);
 
-    Ok(qb.build_query_as::<TrackDto>().fetch_all(&db.read).await?)
+    let mut tracks = qb.build_query_as::<TrackDto>().fetch_all(&db.read).await?;
+    hydrate_track_artists(db, &mut tracks).await?;
+    Ok(tracks)
 }
 
 pub async fn list_playlists(
@@ -638,10 +705,13 @@ pub async fn search_library(
     tr_qb.push_bind(like.clone());
     tr_qb.push(" COLLATE NOCASE OR COALESCE(t.override_artist, ar.override_name, t.cached_artist) LIKE ");
     tr_qb.push_bind(like.clone());
-    tr_qb.push(" COLLATE NOCASE)");
+    tr_qb.push(" COLLATE NOCASE OR EXISTS (SELECT 1 FROM track_artists ta JOIN artists tar ON tar.id = ta.artist_id WHERE ta.track_id = t.id AND COALESCE(tar.override_name, tar.cached_name) LIKE ");
+    tr_qb.push_bind(like.clone());
+    tr_qb.push(" COLLATE NOCASE))");
     user.path_filter.push_sql(&mut tr_qb, "mf");
     tr_qb.push(" ORDER BY t.stream_count DESC LIMIT 50");
-    let tracks: Vec<TrackDto> = tr_qb.build_query_as().fetch_all(&db.read).await?;
+    let mut tracks: Vec<TrackDto> = tr_qb.build_query_as().fetch_all(&db.read).await?;
+    hydrate_track_artists(db, &mut tracks).await?;
 
     let playlists = if include_playlists {
         sqlx::query_as::<_, PlaylistDto>(
@@ -859,7 +929,8 @@ pub async fn list_files(
     tqb.push(" ORDER BY ");
     tqb.push(track_order_sql(sort, dir));
 
-    let tracks: Vec<TrackDto> = tqb.build_query_as().fetch_all(&db.read).await?;
+    let mut tracks: Vec<TrackDto> = tqb.build_query_as().fetch_all(&db.read).await?;
+    hydrate_track_artists(db, &mut tracks).await?;
 
     Ok(FilesListingDto {
         folder_id: Some(fid.to_string()),
@@ -921,5 +992,7 @@ pub async fn list_files_tracks_for_dirs(
     qb.push(" ORDER BY ");
     qb.push(track_order_sql(sort, dir));
 
-    Ok(qb.build_query_as::<TrackDto>().fetch_all(&db.read).await?)
+    let mut tracks = qb.build_query_as::<TrackDto>().fetch_all(&db.read).await?;
+    hydrate_track_artists(db, &mut tracks).await?;
+    Ok(tracks)
 }
