@@ -694,6 +694,7 @@ pub async fn edit_album(
 pub struct EditArtistReq {
     pub name: Option<String>,
     pub sort_name: Option<String>,
+    pub show_name_with_logo: Option<bool>,
     pub plugin_inputs: Option<HashMap<String, serde_json::Value>>,
     #[serde(default)]
     pub confirm_merge: bool,
@@ -814,6 +815,17 @@ pub async fn edit_artist(
             "UPDATE artists SET override_sort_name = ?, updated_at = datetime('now') WHERE id = ?",
         )
         .bind(ovr_sort_val)
+        .bind(id)
+        .execute(&state.db.write)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+    }
+
+    if let Some(show_name) = body.show_name_with_logo {
+        sqlx::query(
+            "UPDATE artists SET show_name_with_logo = ?, updated_at = datetime('now') WHERE id = ?",
+        )
+        .bind(if show_name { 1i64 } else { 0i64 })
         .bind(id)
         .execute(&state.db.write)
         .await
@@ -1241,6 +1253,181 @@ pub async fn query_plugin_art(
         && !bytes.is_empty()
     {
         let mime = resp.art_mime.as_deref().unwrap_or("image/jpeg");
+        let b64 = encode_base64(&bytes);
+        return Ok(Json(QueryPluginArtResp {
+            found: true,
+            art_url: None,
+            data_url: Some(format!("data:{mime};base64,{b64}")),
+            permalink: resp.permalink,
+        }));
+    }
+
+    Ok(Json(QueryPluginArtResp {
+        found: false,
+        art_url: None,
+        data_url: None,
+        permalink: resp.permalink,
+    }))
+}
+
+pub async fn upload_artist_logo(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path(id): Path<i64>,
+    mut multipart: Multipart,
+) -> Result<StatusCode, StatusCode> {
+    require_admin(&state, &jar).await?;
+
+    let mut image_bytes: Option<(Vec<u8>, String)> = None;
+    while let Ok(Some(field)) = multipart.next_field().await {
+        let mime = field.content_type().unwrap_or("image/png").to_string();
+        if let Ok(bytes) = field.bytes().await
+            && !bytes.is_empty()
+        {
+            image_bytes = Some((bytes.to_vec(), mime));
+            break;
+        }
+    }
+
+    let Some((bytes, mime)) = image_bytes else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+
+    let art_dir = state.config.load().paths.art_cache_dir.clone();
+    let art_id = store_art_asset(&state.db, &art_dir, &bytes, &mime, "admin")
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let res = sqlx::query(
+        "UPDATE artists SET logo_art_id = ?, updated_at = datetime('now') WHERE id = ?",
+    )
+    .bind(art_id)
+    .bind(id)
+    .execute(&state.db.write)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if res.rows_affected() == 0 {
+        return Err(StatusCode::NOT_FOUND);
+    }
+
+    let _ = state.jobs.events.send(ServerEvent::LibraryUpdated);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn delete_artist_logo(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, StatusCode> {
+    require_admin(&state, &jar).await?;
+
+    sqlx::query("UPDATE artists SET logo_art_id = NULL, updated_at = datetime('now') WHERE id = ?")
+        .bind(id)
+        .execute(&state.db.write)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let _ = state.jobs.events.send(ServerEvent::LibraryUpdated);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+pub struct SaveArtistLogoUrlReq {
+    pub url: String,
+}
+
+pub async fn save_artist_logo_from_url(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path(id): Path<i64>,
+    Json(body): Json<SaveArtistLogoUrlReq>,
+) -> Result<StatusCode, StatusCode> {
+    require_admin(&state, &jar).await?;
+    let trimmed = body.url.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let resp = client
+        .get(trimmed)
+        .send()
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    if !resp.status().is_success() {
+        return Err(StatusCode::BAD_GATEWAY);
+    }
+    let mime = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("image/png")
+        .split(';')
+        .next()
+        .unwrap_or("image/png")
+        .trim()
+        .to_string();
+    let bytes = resp.bytes().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
+    if bytes.is_empty() {
+        return Err(StatusCode::BAD_GATEWAY);
+    }
+
+    let art_dir = state.config.load().paths.art_cache_dir.clone();
+    let art_id = store_art_asset(&state.db, &art_dir, &bytes, &mime, "plugin")
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    sqlx::query("UPDATE artists SET logo_art_id = ?, updated_at = datetime('now') WHERE id = ?")
+        .bind(art_id)
+        .bind(id)
+        .execute(&state.db.write)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let _ = state.jobs.events.send(ServerEvent::LibraryUpdated);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn query_plugin_artist_logo(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path(id): Path<i64>,
+    Json(body): Json<QueryPluginArtReq>,
+) -> Result<Json<QueryPluginArtResp>, StatusCode> {
+    require_admin(&state, &jar).await?;
+    let cfg = state.config.load();
+    let resp = crate::plugins::query_plugin_logo_for_artist(&state.db, &cfg, &body.plugin_name, id)
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+
+    let Some(resp) = resp else {
+        return Ok(Json(QueryPluginArtResp {
+            found: false,
+            art_url: None,
+            data_url: None,
+            permalink: None,
+        }));
+    };
+
+    if let Some(ref url) = resp.logo_url
+        && (url.starts_with("http://") || url.starts_with("https://"))
+    {
+        return Ok(Json(QueryPluginArtResp {
+            found: true,
+            art_url: Some(url.clone()),
+            data_url: None,
+            permalink: resp.permalink,
+        }));
+    }
+
+    if let Some(ref logo_p) = resp.logo_path
+        && let Ok(bytes) = std::fs::read(logo_p)
+        && !bytes.is_empty()
+    {
+        let mime = resp.logo_mime.as_deref().unwrap_or("image/png");
         let b64 = encode_base64(&bytes);
         return Ok(Json(QueryPluginArtResp {
             found: true,

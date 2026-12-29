@@ -13,12 +13,17 @@
     onOpenArtist: () => void;
     onOpenMenu?: ((e: MouseEvent) => void) | null;
   } = $props();
+  let imgFailed = $state(false);
+  $effect(() => {
+    const _id = artist.art_id;
+    imgFailed = false;
+  });
 </script>
 
 <div class="row" onclick={onOpenArtist}>
   <div class="art thumb circle">
-    {#if artist.art_id}
-      <img src={artUrl(artist.art_id, 'tiny')} alt="" loading="lazy" />
+    {#if artist.art_id && !imgFailed}
+      <img src={artUrl(artist.art_id, 'tiny')} alt="" loading="lazy" onerror={() => (imgFailed = true)} />
     {:else}
       <div class="art-ph"><Icon name="artist" size={24} /></div>
     {/if}

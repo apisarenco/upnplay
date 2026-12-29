@@ -21,12 +21,17 @@
   } = $props();
 
   const sub = $derived(formatAlbumSub(album));
+  let imgFailed = $state(false);
+  $effect(() => {
+    const _id = album.art_id;
+    imgFailed = false;
+  });
 </script>
 
 <div class="tile" onclick={onOpenAlbum}>
   <div class="art square">
-    {#if album.art_id}
-      <img src={artUrl(album.art_id)} alt={album.title} loading="lazy" />
+    {#if album.art_id && !imgFailed}
+      <img src={artUrl(album.art_id)} alt={album.title} loading="lazy" onerror={() => (imgFailed = true)} />
     {:else}
       <div class="art-ph"><Icon name="music" size={24} /></div>
     {/if}

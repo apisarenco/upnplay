@@ -18,6 +18,7 @@
     onOpenAlbum,
     onPlaylistShare,
     onOpenArt,
+    onOpenLogo = null,
     onAlbumPlayNext,
     onAlbumPlayLast,
     onAlbumAddToPlaylist,
@@ -43,6 +44,7 @@
     onOpenAlbum: (albumId: number) => void;
     onPlaylistShare: () => void;
     onOpenArt: () => void;
+    onOpenLogo?: (() => void) | null;
     onAlbumPlayNext: () => void;
     onAlbumPlayLast: () => void;
     onAlbumAddToPlaylist: () => void;
@@ -117,28 +119,43 @@
   onclick={(e) => e.stopPropagation()}
 >
   {#if kind === 'track'}
-    <button onclick={() => { onTrackPlayNext(); onClose(); }}>Play next</button>
-    <button onclick={() => { onTrackPlayLast(); onClose(); }}>Play last</button>
+    <button onclick={() => { onTrackPlayNext(); onClose(); }}>
+      <Icon name="queue-next" size={15} />
+      <span>Play next</span>
+    </button>
+    <button onclick={() => { onTrackPlayLast(); onClose(); }}>
+      <Icon name="queue-add" size={15} />
+      <span>Play last</span>
+    </button>
     {#if uiConfig?.features.favorites}
       <button onclick={() => { onToggleFavorite(); onClose(); }}>
-        {item.is_favorite ? 'Remove favorite' : 'Add to favorites'}
+        <Icon name="heart" size={15} filled={Boolean(item.is_favorite)} />
+        <span>{item.is_favorite ? 'Remove favorite' : 'Add to favorites'}</span>
       </button>
     {/if}
     {#if uiConfig?.features.playlists}
-      <button onclick={() => { onTrackAddToPlaylist(); onClose(); }}>Add to playlist</button>
+      <button onclick={() => { onTrackAddToPlaylist(); onClose(); }}>
+        <Icon name="playlist-add" size={15} />
+        <span>Add to playlist</span>
+      </button>
     {/if}
     {#if item.artist_id}
       <button onclick={() => { onOpenArtist(item.artist_id); }}>
-        {(item.additional_artists?.length ?? 0) > 0 ? `View ${item.artist_name}` : 'View Artist'}
+        <Icon name="artist" size={15} />
+        <span>{(item.additional_artists?.length ?? 0) > 0 ? `View ${item.artist_name}` : 'View Artist'}</span>
       </button>
     {/if}
     {#each item.additional_artists ?? [] as extra (extra.id)}
       <button onclick={() => { onOpenArtist(extra.id); }}>
-        View {extra.name}
+        <Icon name="artist" size={15} />
+        <span>View {extra.name}</span>
       </button>
     {/each}
     {#if item.album_id}
-      <button onclick={() => { onOpenAlbum(item.album_id); }}>View Album</button>
+      <button onclick={() => { onOpenAlbum(item.album_id); }}>
+        <Icon name="album" size={15} />
+        <span>View Album</span>
+      </button>
     {/if}
   {/if}
 
@@ -180,6 +197,12 @@
       <Icon name="image" size={15} />
       <span>Modify Art</span>
     </button>
+    {#if kind === 'artist' && onOpenLogo}
+      <button onclick={() => { onOpenLogo(); onClose(); }}>
+        <Icon name="image" size={15} />
+        <span>Modify Logo</span>
+      </button>
+    {/if}
     {#if kind === 'album' || kind === 'artist'}
       <button onclick={() => { onRescan(); onClose(); }}>
         <Icon name="refresh" size={15} />

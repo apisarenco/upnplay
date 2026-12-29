@@ -91,8 +91,6 @@ fn write_resized_jpeg(bytes: &[u8], dest: &Path, max_px: u32) {
         } else {
             let _ = std::fs::remove_file(&tmp);
         }
-    } else if !dest.exists() {
-        let _ = std::fs::write(dest, bytes);
     }
 }
 
@@ -117,6 +115,9 @@ pub async fn store_art_asset(
         return Ok(existing_id);
     }
 
+    // Reject corrupt or non-image payloads before writing files or DB rows.
+    let img = image::load_from_memory(bytes).context("invalid or corrupt image data")?;
+
     let ext = match mime_type {
         "image/png" => "png",
         "image/webp" => "webp",
@@ -131,24 +132,18 @@ pub async fn store_art_asset(
     let tiny_path = sized_art_path(&orig_path, &hash, ArtSize::Tiny);
     let medium_path = sized_art_path(&orig_path, &hash, ArtSize::Medium);
     let large_path = sized_art_path(&orig_path, &hash, ArtSize::Large);
-    if let Ok(img) = image::load_from_memory(bytes) {
-        for (dest, size) in [
-            (&tiny_path, ArtSize::Tiny),
-            (&medium_path, ArtSize::Medium),
-            (&large_path, ArtSize::Large),
-        ] {
-            let resized = img.thumbnail(size.max_px(), size.max_px()).to_rgb8();
-            let tmp = dest.with_extension(format!("jpg.tmp.{}", std::process::id()));
-            if resized.save_with_format(&tmp, ImageFormat::Jpeg).is_ok() {
-                let _ = std::fs::rename(&tmp, dest);
-            } else {
-                let _ = std::fs::remove_file(&tmp);
-            }
+    for (dest, size) in [
+        (&tiny_path, ArtSize::Tiny),
+        (&medium_path, ArtSize::Medium),
+        (&large_path, ArtSize::Large),
+    ] {
+        let resized = img.thumbnail(size.max_px(), size.max_px()).to_rgb8();
+        let tmp = dest.with_extension(format!("jpg.tmp.{}", std::process::id()));
+        if resized.save_with_format(&tmp, ImageFormat::Jpeg).is_ok() {
+            let _ = std::fs::rename(&tmp, dest);
+        } else {
+            let _ = std::fs::remove_file(&tmp);
         }
-    } else {
-        let _ = std::fs::write(&tiny_path, bytes);
-        let _ = std::fs::write(&medium_path, bytes);
-        let _ = std::fs::write(&large_path, bytes);
     }
 
     let orig_str = orig_path.to_string_lossy().to_string();

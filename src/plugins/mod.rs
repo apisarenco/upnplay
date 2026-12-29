@@ -159,6 +159,9 @@ pub struct PluginQueryResponse {
     pub art_path: Option<String>,
     pub art_url: Option<String>,
     pub art_mime: Option<String>,
+    pub logo_path: Option<String>,
+    pub logo_url: Option<String>,
+    pub logo_mime: Option<String>,
     pub permalink: Option<String>,
     #[serde(default)]
     pub resolved_inputs: serde_json::Value,
@@ -357,6 +360,50 @@ pub async fn run_enrichment_for_entities(
 
 /// Queries a single named plugin for one entity (`album`, `artist`, or `track`)
 /// WITHOUT mutating `albums`/`artists`/`plugin_cache` — used for live preview in Modify Art.
+/// Queries a single plugin for an artist logo, returning `Ok(None)` if the plugin
+/// does not declare `"logo"` in `provides.artist`.
+pub async fn query_plugin_logo_for_artist(
+    db: &Database,
+    cfg: &AppConfig,
+    plugin_name: &str,
+    artist_id: i64,
+) -> Result<Option<PluginQueryResponse>> {
+    if !cfg.features.plugins {
+        return Ok(None);
+    }
+    let plugins = discover_all_plugins(cfg).await;
+    let Some(plugin) = plugins.into_iter().find(|p| {
+        p.info.name == plugin_name
+            && p.info.capabilities.iter().any(|c| c == "artist")
+            && p.info
+                .provides
+                .get("artist")
+                .is_some_and(|list| list.iter().any(|f| f == "logo"))
+    }) else {
+        return Ok(None);
+    };
+
+    let row: Option<(String,)> =
+        sqlx::query_as("SELECT COALESCE(override_name, cached_name) FROM artists WHERE id = ?")
+            .bind(artist_id)
+            .fetch_optional(&db.read)
+            .await?;
+    let Some((name,)) = row else {
+        return Ok(None);
+    };
+    let plugin_input = load_plugin_input(db, "artist", artist_id, &plugin.info.name).await;
+    let payload = serde_json::json!({
+        "scope": "artist",
+        "media_type": "logo",
+        "artist_id": artist_id,
+        "name": name,
+        "plugin_input": plugin_input,
+        "plugin_config": cfg.plugin_config(&plugin.info.name),
+    });
+    let resp = run_plugin_query(&plugin.path, &payload, cfg.scanning.plugin_timeout_secs).await?;
+    Ok(Some(resp))
+}
+
 pub async fn query_single_plugin_for_entity(
     db: &Database,
     cfg: &AppConfig,

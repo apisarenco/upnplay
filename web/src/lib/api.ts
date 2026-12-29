@@ -33,6 +33,8 @@ export interface ArtistDto {
   name: string;
   sort_name: string;
   art_id: number | null;
+  logo_art_id?: number | null;
+  show_name_with_logo?: boolean;
   album_count: number;
   track_count: number;
   total_duration_ms: number;
@@ -537,6 +539,23 @@ export const api = {
     fd.append('file', file);
     return req<void>(`/api/admin/${entityType}/${id}/art`, { method: 'POST', body: fd });
   },
+  uploadArtistLogo: (id: number, file: File) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    return req<void>(`/api/admin/artists/${id}/logo`, { method: 'POST', body: fd });
+  },
+  deleteArtistLogo: (id: number) =>
+    req<void>(`/api/admin/artists/${id}/logo`, { method: 'DELETE' }),
+  saveArtistLogoFromUrl: (id: number, url: string) =>
+    req<void>(`/api/admin/artists/${id}/logo/from-url`, {
+      method: 'POST',
+      body: JSON.stringify({ url }),
+    }),
+  queryPluginArtistLogo: (id: number, pluginName: string) =>
+    req<{ found: boolean; art_url: string | null; data_url: string | null; permalink: string | null }>(
+      `/api/admin/artists/${id}/logo/query-plugin`,
+      { method: 'POST', body: JSON.stringify({ plugin_name: pluginName }) },
+    ),
   artCandidates: (entityType: string, id: number) =>
     req<ArtCandidateDto[]>(`/api/admin/${entityType}/${id}/art-candidates`),
   artCandidatePreviewUrl: (candidateId: string) =>

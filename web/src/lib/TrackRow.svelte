@@ -13,8 +13,10 @@
     subSuffix = null,
     showTech = true,
     showFavorite = true,
+    showCheckbox = true,
     selected = false,
     onPlay,
+    onPause = null,
     onToggleFavorite,
     onToggleSelect = null,
     onOpenArtist = null,
@@ -32,8 +34,10 @@
     subSuffix?: string | null;
     showTech?: boolean;
     showFavorite?: boolean;
+    showCheckbox?: boolean;
     selected?: boolean;
     onPlay: () => void;
+    onPause?: (() => void) | null;
     onToggleFavorite: (e: MouseEvent) => void;
     onToggleSelect?: (() => void) | null;
     onOpenArtist?: ((artistId: number) => void) | null;
@@ -41,18 +45,66 @@
     onOpenDuplicates?: ((e: MouseEvent) => void) | null;
     onRemove?: ((e: MouseEvent) => void) | null;
   } = $props();
+
+  const isCurrentlyPlaying = $derived(isPlayingTrack && isPlaying);
+  let imgFailed = $state(false);
+  $effect(() => {
+    const _id = track.art_id;
+    imgFailed = false;
+  });
 </script>
 
-<div class="row" class:compact class:playing={isPlayingTrack} class:selected onclick={onPlay}>
+<div
+  class="row"
+  class:compact
+  class:playing={isPlayingTrack}
+  class:selected
+  onclick={() => {
+    if (onToggleSelect) onToggleSelect();
+    else onPlay();
+  }}
+>
   {#if trackNumber !== null}
-    <div class="track-num tabular">{trackNumber}</div>
+    <button
+      type="button"
+      class="track-num-btn tabular"
+      class:is-playing={isCurrentlyPlaying}
+      aria-label={isCurrentlyPlaying ? `Pause ${track.title}` : `Play ${track.title}`}
+      title={isCurrentlyPlaying ? 'Pause' : 'Play'}
+      onclick={(e) => {
+        e.stopPropagation();
+        if (isPlayingTrack && onPause) onPause();
+        else onPlay();
+      }}
+    >
+      {#if isCurrentlyPlaying}
+        <span class="tn-pause"><Icon name="pause" size={14} filled={true} /></span>
+      {:else}
+        <span class="tn-label">{trackNumber}</span>
+        <span class="tn-play"><Icon name="play" size={14} filled={true} /></span>
+      {/if}
+    </button>
   {:else}
     <div class="art thumb">
-      {#if track.art_id}
-        <img src={artUrl(track.art_id, 'tiny')} alt="" loading="lazy" />
+      {#if track.art_id && !imgFailed}
+        <img src={artUrl(track.art_id, 'tiny')} alt="" loading="lazy" onerror={() => (imgFailed = true)} />
       {:else}
         <div class="art-ph"><Icon name="music" size={20} /></div>
       {/if}
+      <button
+        type="button"
+        class="thumb-play-overlay"
+        class:always-visible={isCurrentlyPlaying}
+        aria-label={isCurrentlyPlaying ? `Pause ${track.title}` : `Play ${track.title}`}
+        title={isCurrentlyPlaying ? 'Pause' : 'Play'}
+        onclick={(e) => {
+          e.stopPropagation();
+          if (isPlayingTrack && onPause) onPause();
+          else onPlay();
+        }}
+      >
+        <Icon name={isCurrentlyPlaying ? 'pause' : 'play'} size={16} filled={true} />
+      </button>
     </div>
   {/if}
 
@@ -151,7 +203,7 @@
         <Icon name="heart" size={15} filled={track.is_favorite} />
       </button>
     {/if}
-    {#if onToggleSelect}
+    {#if onToggleSelect && showCheckbox}
       <input
         type="checkbox"
         class="track-select-cb"
@@ -233,12 +285,63 @@
     justify-content: center;
     color: var(--text-secondary);
   }
-  .track-num {
+  .track-num-btn {
     width: 28px;
-    text-align: center;
+    height: 28px;
+    padding: 0;
+    border: none;
+    border-radius: 50%;
+    background: transparent;
     color: var(--text-secondary);
     font-weight: 600;
+    font-size: 0.9rem;
     flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+  .track-num-btn:hover {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .track-num-btn .tn-play {
+    display: none;
+  }
+  .row:hover .track-num-btn:not(.is-playing) .tn-label,
+  .track-num-btn:focus-visible .tn-label {
+    display: none;
+  }
+  .row:hover .track-num-btn:not(.is-playing) .tn-play,
+  .track-num-btn:focus-visible .tn-play {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--accent);
+  }
+  .track-num-btn.is-playing {
+    color: var(--accent);
+  }
+  .thumb-play-overlay {
+    position: absolute;
+    inset: 0;
+    padding: 0;
+    border: none;
+    border-radius: inherit;
+    background: rgba(0, 0, 0, 0.45);
+    color: #fff;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    opacity: 0;
+    transition: opacity 140ms ease;
+  }
+  .row:hover .thumb-play-overlay,
+  .thumb-play-overlay:focus-visible,
+  .thumb-play-overlay.always-visible {
+    opacity: 1;
   }
   .row-meta {
     flex: 1;

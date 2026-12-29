@@ -1,0 +1,2 @@
+ALTER TABLE artists ADD COLUMN logo_art_id INTEGER REFERENCES art_assets(id) ON DELETE SET NULL;
+ALTER TABLE artists ADD COLUMN show_name_with_logo INTEGER NOT NULL DEFAULT 1;

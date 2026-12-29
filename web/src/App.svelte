@@ -21,6 +21,7 @@
   import DeleteConfirmModal from './lib/modals/DeleteConfirmModal.svelte';
   import MergeConfirmModal from './lib/modals/MergeConfirmModal.svelte';
   import ArtModal, { type ArtModalState } from './lib/modals/ArtModal.svelte';
+  import ArtistLogoModal from './lib/modals/ArtistLogoModal.svelte';
   import TrackDuplicatesModal from './lib/modals/TrackDuplicatesModal.svelte';
   import DiscNameModal from './lib/modals/DiscNameModal.svelte';
   import EncodingModal from './lib/modals/EncodingModal.svelte';
@@ -200,6 +201,12 @@
     busyKey: string | null;
   } | null>(null);
   let artModal = $state<ArtModalState | null>(null);
+  let logoModal = $state<{
+    id: number;
+    name: string;
+    currentLogoArtId: number | null;
+    showNameWithLogo: boolean;
+  } | null>(null);
 
   const currentTrack = $derived(queue[queueIndex] ?? null);
   const needsAuth = $derived(Boolean(uiConfig?.auth_required && !uiConfig?.is_authenticated));
@@ -212,6 +219,7 @@
         editModal ||
         mergeConfirmModal ||
         artModal ||
+        logoModal ||
         discModal ||
         dupModal ||
         encodingModal ||
@@ -2073,6 +2081,34 @@
     showToast('Tag write-back queued');
   }
 
+  function logoCapablePlugins(): PluginInfo[] {
+    return adminPlugins.filter((p) => {
+      if (!p.capabilities.includes('artist')) return false;
+      const prov = p.provides?.artist;
+      return Array.isArray(prov) && prov.includes('logo');
+    });
+  }
+
+  async function openLogoModal(artist: {
+    id: number;
+    name: string;
+    logo_art_id?: number | null;
+    show_name_with_logo?: boolean;
+  }) {
+    logoModal = {
+      id: artist.id,
+      name: artist.name,
+      currentLogoArtId: artist.logo_art_id ?? null,
+      showNameWithLogo: artist.show_name_with_logo !== false,
+    };
+    if (uiConfig?.features.plugins && !adminPluginsLoaded) {
+      try {
+        adminPlugins = await api.adminPlugins();
+        adminPluginsLoaded = true;
+      } catch {}
+    }
+  }
+
   function artCapablePlugins(kind: 'track' | 'album' | 'artist' | 'playlist'): PluginInfo[] {
     if (kind === 'playlist') return [];
     return adminPlugins.filter((p) => {
@@ -2416,68 +2452,6 @@
                 <button class:active={theme === t} onclick={() => applyTheme(t as any)}>{t}</button>
               {/each}
             </div>
-            {#if uiConfig?.features.admin_ui}
-              {#if uiConfig.is_admin && selectedTrackIds.size > 0}
-                <hr />
-                <button onclick={() => {
-                  openBulkEditModal();
-                  showHamburger = false;
-                }}>
-                  <Icon name="edit" size={15} />
-                  <span>Edit Metadata ({selectedTrackIds.size})</span>
-                </button>
-              {/if}
-              {#if uiConfig.is_admin && ((currentScreen.kind === 'album' && albumDetail) || (currentScreen.kind === 'artist' && artistDetail))}
-                {@const activeKind = currentScreen.kind === 'album' ? 'album' : 'artist'}
-                {@const activeItem = currentScreen.kind === 'album' ? albumDetail!.album : artistDetail!.artist}
-                <hr />
-                <div class="popover-label">{activeKind === 'album' ? 'This Album' : 'This Artist'}</div>
-                <button onclick={() => {
-                  openEditModal(activeKind, activeItem);
-                  showHamburger = false;
-                }}>
-                  <Icon name="edit" size={15} />
-                  <span>Edit metadata</span>
-                </button>
-                <button onclick={() => { openArtModal(activeKind, activeItem.id, activeItem.art_id); showHamburger = false; }}>
-                  <Icon name="image" size={15} />
-                  <span>Modify Art</span>
-                </button>
-                <button onclick={() => { triggerEntityRescan(activeKind, activeItem.id); showHamburger = false; }}>
-                  <Icon name="refresh" size={15} />
-                  <span>Re-scan</span>
-                </button>
-                {#if activeKind === 'album'}
-                  <button onclick={() => { encodingModal = { kind: 'album', id: activeItem.id, encoding: 'koi8-r' }; showHamburger = false; }}>
-                    <Icon name="charset" size={15} />
-                    <span>Re-scan encoding</span>
-                  </button>
-                {/if}
-                {#if uiConfig.features.tag_writeback}
-                  <button onclick={() => { triggerWriteTags(activeKind, activeItem.id); showHamburger = false; }}>
-                    <Icon name="save" size={15} />
-                    <span>Write tags to file</span>
-                  </button>
-                {/if}
-                {#if activeKind === 'album' && pluginActionsFor('album').length}
-                  <hr />
-                  {#each pluginActionsFor('album') as { plugin, action } (`${plugin.name}:${action.id}`)}
-                    <button
-                      class="ext-menu-item"
-                      title={`External plugin: ${plugin.display_name || plugin.name}`}
-                      onclick={() => {
-                        showHamburger = false;
-                        triggerAlbumPluginAction(activeItem.id, plugin, action);
-                      }}
-                    >
-                      <Icon name="external" size={15} />
-                      <span class="ext-menu-label">{action.label}</span>
-                      <span class="ext-badge">Ext</span>
-                    </button>
-                  {/each}
-                {/if}
-              {/if}
-            {/if}
             {#if uiConfig?.is_authenticated}
               <hr />
               <div class="popover-label">
@@ -2599,11 +2573,14 @@
                 navigate({ kind: 'artist', id });
               }}
               showFavorite={Boolean(uiConfig?.features.favorites)}
+              showCheckbox={selectedTrackIds.size > 0}
               selected={selectedTrackIds.has(tr.id)}
+              onPause={togglePlayPause}
               onPlay={() => startQueue(searchResults!.tracks, idx)}
               onToggleFavorite={() => toggleFavorite('track', tr.id, tr.is_favorite)}
               onToggleSelect={() => toggleTrackSelect(tr.id)}
               onOpenMenu={(e) => openMenu(e, 'track', tr)}
+              onOpenDuplicates={uiConfig?.features.deduplication && uiConfig?.is_admin ? () => openTrackDuplicatesModal(tr) : null}
             />
           {/each}
         {/if}
@@ -2687,11 +2664,14 @@
                 navigate({ kind: 'artist', id });
               }}
               showFavorite={Boolean(uiConfig?.features.favorites)}
+              showCheckbox={selectedTrackIds.size > 0}
               selected={selectedTrackIds.has(tr.id)}
+              onPause={togglePlayPause}
               onPlay={() => startQueue(tracks, idx)}
               onToggleFavorite={() => toggleFavorite('track', tr.id, tr.is_favorite)}
               onToggleSelect={() => toggleTrackSelect(tr.id)}
               onOpenMenu={(e) => openMenu(e, 'track', tr)}
+              onOpenDuplicates={uiConfig?.features.deduplication && uiConfig?.is_admin ? () => openTrackDuplicatesModal(tr) : null}
             />
           {/each}
 
@@ -2760,11 +2740,14 @@
                 navigate({ kind: 'artist', id });
               }}
                 showFavorite={Boolean(uiConfig?.features.favorites)}
-                selected={selectedTrackIds.has(tr.id)}
+                showCheckbox={selectedTrackIds.size > 0}
+              selected={selectedTrackIds.has(tr.id)}
+              onPause={togglePlayPause}
                 onPlay={() => startQueue(filesListing!.tracks, idx)}
                 onToggleFavorite={() => toggleFavorite('track', tr.id, tr.is_favorite)}
                 onToggleSelect={() => toggleTrackSelect(tr.id)}
                 onOpenMenu={(e) => openMenu(e, 'track', tr)}
+                onOpenDuplicates={uiConfig?.features.deduplication && uiConfig?.is_admin ? () => openTrackDuplicatesModal(tr) : null}
               />
             {/each}
             {#if !filesListing.directories.length && !filesListing.tracks.length}
@@ -2812,11 +2795,14 @@
                 navigate({ kind: 'artist', id });
               }}
                 showFavorite={Boolean(uiConfig?.features.favorites)}
-                selected={selectedTrackIds.has(tr.id)}
+                showCheckbox={selectedTrackIds.size > 0}
+              selected={selectedTrackIds.has(tr.id)}
+              onPause={togglePlayPause}
                 onPlay={() => startQueue(favorites.tracks, idx)}
                 onToggleFavorite={() => toggleFavorite('track', tr.id, tr.is_favorite)}
                 onToggleSelect={() => toggleTrackSelect(tr.id)}
                 onOpenMenu={(e) => openMenu(e, 'track', tr)}
+                onOpenDuplicates={uiConfig?.features.deduplication && uiConfig?.is_admin ? () => openTrackDuplicatesModal(tr) : null}
               />
             {/each}
           {/if}
@@ -2938,7 +2924,7 @@
                 class="circle-btn sm"
                 aria-label="Selected track actions"
                 title={albumSelCount ? 'Actions for selected tracks' : 'Select tracks for bulk actions'}
-                disabled={!albumSelCount || !uiConfig?.is_admin}
+                disabled={!albumSelCount}
                 onclick={(e) => {
                   e.stopPropagation();
                   showBulkMenu = !showBulkMenu;
@@ -2946,12 +2932,39 @@
               >
                 <Icon name="more" size={16} />
               </button>
-              {#if showBulkMenu && albumSelCount > 0 && uiConfig?.is_admin}
+              {#if showBulkMenu && albumSelCount > 0}
+                {@const selTracks = selectedFrom(albumDetail.tracks)}
                 <div class="popover bulk-popover" onclick={(e) => e.stopPropagation()}>
-                  <button onclick={() => openBulkEditModal()}>
-                    <Icon name="edit" size={15} />
-                    <span>Edit Metadata ({albumSelCount})</span>
+                  <button onclick={() => { insertPlayNext(selTracks); showBulkMenu = false; }}>
+                    <Icon name="queue-next" size={15} />
+                    <span>Play next</span>
                   </button>
+                  <button onclick={() => {
+                    queue = [...queue, ...selTracks];
+                    showToast(`Added ${selTracks.length} track${selTracks.length === 1 ? '' : 's'} to end of queue`);
+                    showBulkMenu = false;
+                  }}>
+                    <Icon name="queue-add" size={15} />
+                    <span>Play last</span>
+                  </button>
+                  {#if uiConfig?.features.playlists}
+                    <button onclick={async () => {
+                      playlistModalTrackIds = selTracks.map((t) => t.id);
+                      playlists = await api.playlists();
+                      showBulkMenu = false;
+                      showPlaylistModal = true;
+                    }}>
+                      <Icon name="playlist-add" size={15} />
+                      <span>Add to playlist</span>
+                    </button>
+                  {/if}
+                  {#if uiConfig?.is_admin}
+                    <hr />
+                    <button onclick={() => openBulkEditModal()}>
+                      <Icon name="edit" size={15} />
+                      <span>Edit Metadata ({albumSelCount})</span>
+                    </button>
+                  {/if}
                 </div>
               {/if}
             </div>
@@ -2996,7 +3009,9 @@
                 showArtists={tr.artist_name !== albumDetail.album.artist_name || (tr.additional_artists?.length ?? 0) > 0}
                 onOpenArtist={(id) => navigate({ kind: 'artist', id })}
                 showFavorite={Boolean(uiConfig?.features.favorites)}
-                selected={selectedTrackIds.has(tr.id)}
+                showCheckbox={selectedTrackIds.size > 0}
+              selected={selectedTrackIds.has(tr.id)}
+              onPause={togglePlayPause}
                 onPlay={() => startQueue(albumDetail!.tracks, flatIdx)}
                 onToggleFavorite={() => toggleFavorite('track', tr.id, tr.is_favorite)}
                 onToggleSelect={() => toggleTrackSelect(tr.id)}
@@ -3030,7 +3045,20 @@
             {#if artistDetail.artist.art_id}<ProgressiveArt artId={artistDetail.artist.art_id} alt={artistDetail.artist.name} />{:else}<div class="art-ph"><Icon name="artist" size={24} /></div>{/if}
           </div>
           <div class="detail-info">
-            <h1>{artistDetail.artist.name}</h1>
+            {#if artistDetail.artist.logo_art_id}
+              <div class="artist-title-with-logo">
+                <img
+                  class="artist-logo"
+                  src={artUrl(artistDetail.artist.logo_art_id, 'large')}
+                  alt={artistDetail.artist.name}
+                />
+                {#if artistDetail.artist.show_name_with_logo !== false}
+                  <h1>{artistDetail.artist.name}</h1>
+                {/if}
+              </div>
+            {:else}
+              <h1>{artistDetail.artist.name}</h1>
+            {/if}
             <p class="detail-sub tabular">
               {artistDetail.artist.track_count} tracks · {formatDuration(artistDetail.artist.total_duration_ms)}
             </p>
@@ -3125,11 +3153,14 @@
             subLine={tr.album_title}
             onOpenArtist={(id) => navigate({ kind: 'artist', id })}
             showFavorite={Boolean(uiConfig?.features.favorites)}
-            selected={selectedTrackIds.has(tr.id)}
+            showCheckbox={selectedTrackIds.size > 0}
+              selected={selectedTrackIds.has(tr.id)}
+              onPause={togglePlayPause}
             onPlay={() => startQueue(artistDetail!.top_tracks, idx)}
             onToggleFavorite={() => toggleFavorite('track', tr.id, tr.is_favorite)}
             onToggleSelect={() => toggleTrackSelect(tr.id)}
             onOpenMenu={(e) => openMenu(e, 'track', tr)}
+            onOpenDuplicates={uiConfig?.features.deduplication && uiConfig?.is_admin ? () => openTrackDuplicatesModal(tr) : null}
           />
         {/each}
 
@@ -3193,11 +3224,14 @@
             subLine={tr.album_title}
             onOpenArtist={(id) => navigate({ kind: 'artist', id })}
             showFavorite={Boolean(uiConfig?.features.favorites)}
-            selected={selectedTrackIds.has(tr.id)}
+            showCheckbox={selectedTrackIds.size > 0}
+              selected={selectedTrackIds.has(tr.id)}
+              onPause={togglePlayPause}
             onPlay={() => startQueue(artistAllTracks, idx)}
             onToggleFavorite={() => toggleFavorite('track', tr.id, tr.is_favorite)}
             onToggleSelect={() => toggleTrackSelect(tr.id)}
             onOpenMenu={(e) => openMenu(e, 'track', tr)}
+            onOpenDuplicates={uiConfig?.features.deduplication && uiConfig?.is_admin ? () => openTrackDuplicatesModal(tr) : null}
           />
         {/each}
       </section>
@@ -3286,11 +3320,14 @@
             onOpenArtist={(id) => navigate({ kind: 'artist', id })}
             showTech={false}
             showFavorite={Boolean(uiConfig?.features.favorites)}
-            selected={selectedTrackIds.has(tr.id)}
+            showCheckbox={selectedTrackIds.size > 0}
+              selected={selectedTrackIds.has(tr.id)}
+              onPause={togglePlayPause}
             onPlay={() => startQueue(playlistDetail!.tracks, idx)}
             onToggleFavorite={() => toggleFavorite('track', tr.id, tr.is_favorite)}
             onToggleSelect={() => toggleTrackSelect(tr.id)}
             onOpenMenu={(e) => openMenu(e, 'track', tr)}
+            onOpenDuplicates={uiConfig?.features.deduplication && uiConfig?.is_admin ? () => openTrackDuplicatesModal(tr) : null}
             onRemove={playlistDetail.playlist.is_owner ? async () => {
               await api.removePlaylistTrack(playlistDetail!.playlist.id, tr.entry_id);
               playlistDetail = await api.playlist(playlistDetail!.playlist.id);
@@ -3466,6 +3503,7 @@
       onOpenAlbum={(id) => navigate({ kind: 'album', id })}
       onPlaylistShare={() => openShareModal(cm.item)}
       onOpenArt={() => openArtModal(cm.kind as any, cm.item.id, cm.item.art_id ?? null)}
+      onOpenLogo={cm.kind === 'artist' ? () => openLogoModal(cm.item) : null}
       onAlbumPlayNext={async () => {
         const tracksToAdd = await resolveAlbumTracks(cm.item.id);
         insertPlayNext(tracksToAdd);
@@ -3612,6 +3650,24 @@
       onConfirmMerge={confirmMerge}
       onKeepSeparate={mergeConfirmModal.entityType === 'album' ? keepAsSeparateVariant : null}
       onClose={() => (mergeConfirmModal = null)}
+    />
+  {/if}
+
+  <!-- Artist Logo Modal -->
+  {#if logoModal}
+    <ArtistLogoModal
+      artistId={logoModal.id}
+      artistName={logoModal.name}
+      currentLogoArtId={logoModal.currentLogoArtId}
+      initialShowNameWithLogo={logoModal.showNameWithLogo}
+      logoPlugins={logoCapablePlugins()}
+      onSaved={async (msg) => {
+        logoModal = null;
+        showToast(msg);
+        await loadScreenData(currentScreen, { preserveExisting: true });
+        await loadTabData();
+      }}
+      onClose={() => (logoModal = null)}
     />
   {/if}
 
@@ -4082,6 +4138,22 @@
   .detail-info h1 {
     margin: 0 0 4px;
     font-size: 1.7rem;
+  }
+  .artist-title-with-logo {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 14px;
+    margin: 0 0 6px;
+  }
+  .artist-title-with-logo h1 {
+    margin: 0;
+  }
+  .artist-logo {
+    max-height: 72px;
+    max-width: min(320px, 100%);
+    object-fit: contain;
+    display: block;
   }
   .detail-sub {
     margin: 0 0 12px;

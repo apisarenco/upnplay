@@ -15,15 +15,22 @@
     onOpenArtist: () => void;
     onOpenMenu?: ((e: MouseEvent) => void) | null;
   } = $props();
+  let imgFailed = $state(false);
+  $effect(() => {
+    const _id = artist.art_id;
+    imgFailed = false;
+  });
 </script>
 
 <div class="tile centered" onclick={onOpenArtist}>
-  <div class="art circle">
-    {#if artist.art_id}
-      <img src={artUrl(artist.art_id)} alt={artist.name} loading="lazy" />
-    {:else}
-      <div class="art-ph"><Icon name="artist" size={24} /></div>
-    {/if}
+  <div class="art-wrap">
+    <div class="art circle">
+      {#if artist.art_id && !imgFailed}
+        <img src={artUrl(artist.art_id)} alt={artist.name} loading="lazy" onerror={() => (imgFailed = true)} />
+      {:else}
+        <div class="art-ph"><Icon name="artist" size={24} /></div>
+      {/if}
+    </div>
     {#if showMenu && onOpenMenu}
       <button class="tile-menu-btn" aria-label="Artist options" onclick={onOpenMenu}>
         <Icon name="more" size={16} />
@@ -43,6 +50,7 @@
     display: flex;
     flex-direction: column;
     gap: 5px;
+    min-width: 0;
     transition: transform 200ms ease;
     -webkit-tap-highlight-color: transparent;
     user-select: none;
@@ -54,6 +62,11 @@
   .tile.centered {
     text-align: center;
   }
+  .art-wrap {
+    position: relative;
+    width: 100%;
+    aspect-ratio: 1 / 1;
+  }
   .art {
     position: relative;
     background: var(--bg-surface-alt);
@@ -61,13 +74,16 @@
     display: flex;
     align-items: center;
     justify-content: center;
+    overflow: hidden;
   }
   .art.circle {
     width: 100%;
-    aspect-ratio: 1;
+    height: 100%;
     border-radius: 9999px;
   }
   .art img {
+    position: absolute;
+    inset: 0;
     width: 100%;
     height: 100%;
     object-fit: cover;
@@ -84,6 +100,7 @@
     position: absolute;
     top: 4px;
     right: 4px;
+    z-index: 1;
     width: 30px;
     height: 30px;
     border-radius: 9999px;

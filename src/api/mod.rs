@@ -233,6 +233,18 @@ pub fn build_api_router_with_external(state: AppState, force_external: bool) -> 
             post(admin::apply_album_track_updates),
         )
         .route("/api/admin/artists/{id}", patch(admin::edit_artist))
+        .route(
+            "/api/admin/artists/{id}/logo",
+            post(admin::upload_artist_logo).delete(admin::delete_artist_logo),
+        )
+        .route(
+            "/api/admin/artists/{id}/logo/from-url",
+            post(admin::save_artist_logo_from_url),
+        )
+        .route(
+            "/api/admin/artists/{id}/logo/query-plugin",
+            post(admin::query_plugin_artist_logo),
+        )
         .route("/api/admin/{entity_type}/{id}/art", post(admin::upload_art))
         .route(
             "/api/admin/{entity_type}/{id}/art/from-source",
@@ -299,6 +311,12 @@ pub fn build_api_router_with_external(state: AppState, force_external: bool) -> 
         // UPnP MediaServer (DLNA)
         .route("/upnp/device.xml", get(media_server::device_xml))
         .route("/upnp/icon/{file}", get(media_server::serve_icon))
+        .route("/favicon.ico", get(media_server::serve_favicon_ico))
+        .route("/favicon.png", get(media_server::serve_favicon_png))
+        .route(
+            "/apple-touch-icon.png",
+            get(media_server::serve_apple_touch_icon),
+        )
         .route("/upnp/ContentDirectory.xml", get(media_server::content_directory_scpd))
         .route("/upnp/ConnectionManager.xml", get(media_server::connection_manager_scpd))
         .route("/upnp/MediaReceiverRegistrar.xml", get(media_server::media_receiver_scpd))

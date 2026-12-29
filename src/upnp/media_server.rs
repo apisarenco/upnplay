@@ -78,20 +78,11 @@ pub async fn device_xml(State(state): State<AppState>) -> Result<Response, Statu
     Ok(xml_response(xml))
 }
 
-/// Serves the configured `server.icon_path` resized to DLNA-standard square PNG (`48.png` or `120.png`).
-pub async fn serve_icon(
-    State(state): State<AppState>,
-    Path(file): Path<String>,
-) -> Result<Response, StatusCode> {
+/// Renders the configured `server.icon_path` resized to a square PNG of `size`×`size`.
+pub async fn render_server_icon(state: &AppState, size: u32) -> Result<Response, StatusCode> {
     let cfg = state.config.load();
-    require_feature(cfg.features.upnp_media_server)?;
     let Some(ref icon_path) = cfg.server.icon_path else {
         return Err(StatusCode::NOT_FOUND);
-    };
-    let size: u32 = match file.as_str() {
-        "48.png" => 48,
-        "120.png" => 120,
-        _ => return Err(StatusCode::NOT_FOUND),
     };
 
     let raw = tokio::fs::read(icon_path)
@@ -112,6 +103,33 @@ pub async fn serve_icon(
         HeaderValue::from_static("public, max-age=86400"),
     );
     Ok(resp)
+}
+
+/// Serves the configured `server.icon_path` resized to DLNA-standard square PNG (`48.png` or `120.png`).
+pub async fn serve_icon(
+    State(state): State<AppState>,
+    Path(file): Path<String>,
+) -> Result<Response, StatusCode> {
+    let cfg = state.config.load();
+    require_feature(cfg.features.upnp_media_server)?;
+    let size: u32 = match file.as_str() {
+        "48.png" => 48,
+        "120.png" => 120,
+        _ => return Err(StatusCode::NOT_FOUND),
+    };
+    render_server_icon(&state, size).await
+}
+
+pub async fn serve_favicon_png(State(state): State<AppState>) -> Result<Response, StatusCode> {
+    render_server_icon(&state, 48).await
+}
+
+pub async fn serve_favicon_ico(State(state): State<AppState>) -> Result<Response, StatusCode> {
+    render_server_icon(&state, 32).await
+}
+
+pub async fn serve_apple_touch_icon(State(state): State<AppState>) -> Result<Response, StatusCode> {
+    render_server_icon(&state, 180).await
 }
 
 pub async fn content_directory_scpd(State(state): State<AppState>) -> Result<Response, StatusCode> {

@@ -29,6 +29,7 @@
     | 'charset'
     | 'save'
     | 'music'
+    | 'album'
     | 'artist'
     | 'playlist'
     | 'share'
@@ -206,6 +207,11 @@
     <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
     <polyline points="15 3 21 3 21 9" />
     <line x1="10" y1="14" x2="21" y2="3" />
+  {:else if name === 'album'}
+    <rect x="2" y="4" width="20" height="16" rx="2" />
+    <line x1="6.5" y1="4" x2="6.5" y2="20" />
+    <circle cx="14.25" cy="12" r="5" />
+    <circle cx="14.25" cy="12" r="1.4" fill="currentColor" stroke="none" />
   {/if}
 </svg>
 
