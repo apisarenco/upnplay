@@ -24,7 +24,15 @@
   });
 </script>
 
-<div class="row" onclick={onOpenAlbum}>
+<div
+  class="row"
+  onclick={onOpenAlbum}
+  oncontextmenu={(e) => {
+    if (!showMenu || !onOpenMenu) return;
+    e.preventDefault();
+    onOpenMenu(e);
+  }}
+>
   <div class="art thumb">
     {#if album.art_id && !imgFailed}
       <img src={artUrl(album.art_id, 'tiny')} alt="" loading="lazy" onerror={() => (imgFailed = true)} />

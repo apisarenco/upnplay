@@ -1888,6 +1888,8 @@ pub async fn mark_strong_duplicate(
 #[derive(Deserialize, Default)]
 pub struct PruneReq {
     pub winner_track_id: Option<i64>,
+    #[serde(default)]
+    pub exclude_track_ids: Vec<i64>,
 }
 
 pub async fn prune_duplicate(
@@ -1899,8 +1901,11 @@ pub async fn prune_duplicate(
     require_admin(&state, &jar).await?;
     require_feature(state.config.load().features.deduplication)?;
     let cfg = state.config.load();
-    let winner = body.and_then(|Json(b)| b.winner_track_id);
-    crate::dedup::prune_duplicate_group(&state.db, &cfg, group_id, winner)
+    let (winner, exclude_ids) = match body {
+        Some(Json(b)) => (b.winner_track_id, b.exclude_track_ids),
+        None => (None, Vec::new()),
+    };
+    crate::dedup::prune_duplicate_group(&state.db, &cfg, group_id, winner, &exclude_ids)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let _ = state.jobs.events.send(ServerEvent::LibraryUpdated);

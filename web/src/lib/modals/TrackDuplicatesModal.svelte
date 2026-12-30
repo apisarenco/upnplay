@@ -29,14 +29,35 @@
     busyKey: string | null;
     currentTrackId: number | null;
     isPlaying: boolean;
-    onTogglePreview: (m: DuplicateMemberDto) => void;
+    onTogglePreview: (m: DuplicateMemberDto, groupMemberIds: number[]) => void;
     onOpenArtist: (artistId: number) => void;
     onOpenAlbum: (albumId: number) => void;
-    onKeep: (groupId: number, trackId: number) => void;
+    onKeep: (groupId: number, trackId: number, excludeTrackIds: number[]) => void;
     onRestore: (groupId: number, trackId: number) => void;
     onDuplicate: (groupId: number, trackId: number) => void;
     onClose: () => void;
   } = $props();
+
+  // Purely ephemeral per-modal exclusion state (never persisted anywhere)
+  let excludedByGroup = $state<Record<number, number[]>>({});
+
+  function isExcluded(groupId: number, trackId: number): boolean {
+    return (excludedByGroup[groupId] ?? []).includes(trackId);
+  }
+
+  function excludeTrack(groupId: number, trackId: number) {
+    const cur = excludedByGroup[groupId] ?? [];
+    if (cur.includes(trackId)) return;
+    excludedByGroup = { ...excludedByGroup, [groupId]: [...cur, trackId] };
+  }
+
+  function includeTrack(groupId: number, trackId: number) {
+    const cur = excludedByGroup[groupId] ?? [];
+    excludedByGroup = {
+      ...excludedByGroup,
+      [groupId]: cur.filter((id) => id !== trackId),
+    };
+  }
 </script>
 
 <ModalShell
@@ -53,14 +74,18 @@
   {:else}
     {#each groups as grp (grp.id)}
       {@const isCleared = grp.status === 'pruned' || grp.status === 'dismissed'}
-      {@const activeCount = grp.members.filter((x) => !x.is_placeholder).length}
+      {@const groupIds = grp.members.map((x) => x.track_id)}
+      {@const excludedIds = excludedByGroup[grp.id] ?? []}
+      {@const visibleMembers = grp.members.filter((x) => !isExcluded(grp.id, x.track_id))}
+      {@const excludedMembers = grp.members.filter((x) => isExcluded(grp.id, x.track_id))}
+      {@const activeCount = visibleMembers.filter((x) => !x.is_placeholder).length}
       <div class="dup-modal-group">
         <div class="dup-modal-group-head">
           <span class="dup-modal-group-title">
             Group #{grp.id} · {isCleared ? `Cleared (${grp.status})` : `${(grp.similarity_score * 100).toFixed(0)}% match`}
           </span>
         </div>
-        {#each grp.members as m (m.track_id)}
+        {#each visibleMembers as m (m.track_id)}
           {@const isThisPlaying = currentTrackId === m.track_id && isPlaying}
           {@const qualityDetail = m.bitrate_kbps
             ? `${m.bitrate_kbps} kbps`
@@ -80,8 +105,8 @@
               class="circle-btn sm dup-play-btn"
               class:active={isThisPlaying}
               aria-label={isThisPlaying ? `Pause ${m.title}` : `Play ${m.title}`}
-              title={isThisPlaying ? 'Pause' : 'Play'}
-              onclick={() => onTogglePreview(m)}
+              title={isThisPlaying ? 'Pause' : 'Play (matches current position)'}
+              onclick={() => onTogglePreview(m, groupIds)}
             >
               <Icon name={isThisPlaying ? 'pause' : 'play'} size={14} />
             </button>
@@ -150,9 +175,18 @@
               {:else if activeCount > 1}
                 <button
                   type="button"
+                  class="pill-btn sm"
+                  disabled={Boolean(busyKey)}
+                  title="Temporarily exclude this track from the current prune (not saved)"
+                  onclick={() => excludeTrack(grp.id, m.track_id)}
+                >
+                  Exclude
+                </button>
+                <button
+                  type="button"
                   class="pill-btn primary sm"
                   disabled={Boolean(busyKey)}
-                  onclick={() => onKeep(grp.id, m.track_id)}
+                  onclick={() => onKeep(grp.id, m.track_id, excludedIds)}
                 >
                   {busyKey === `keep-${grp.id}-${m.track_id}` ? 'Saving…' : 'Keep'}
                 </button>
@@ -162,6 +196,23 @@
             </div>
           </div>
         {/each}
+
+        {#if excludedMembers.length > 0}
+          <div class="dup-excluded-bar">
+            <span class="dup-excluded-label">Excluded for now:</span>
+            {#each excludedMembers as em (em.track_id)}
+              <button
+                type="button"
+                class="dup-excluded-chip"
+                title="Click to include back in this duplicate group"
+                onclick={() => includeTrack(grp.id, em.track_id)}
+              >
+                <span>{em.title} ({em.album})</span>
+                <span class="dup-excluded-undo">↩</span>
+              </button>
+            {/each}
+          </div>
+        {/if}
       </div>
     {/each}
   {/if}
@@ -252,7 +303,7 @@
     color: var(--text-secondary);
   }
   .row-sub {
-    font-size: 0.78rem;
+    font-size: 0.8rem;
     color: var(--text-secondary);
     overflow: hidden;
     text-overflow: ellipsis;
@@ -260,6 +311,9 @@
   }
   .dup-modal-action {
     flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    gap: 6px;
   }
   .dup-status-badge {
     font-size: 0.74rem;
@@ -270,5 +324,39 @@
   .dup-status-badge.keep {
     background: var(--accent-soft);
     color: var(--accent);
+  }
+  .dup-excluded-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 8px;
+    border-radius: 8px;
+    background: var(--bg-canvas);
+    border: 1px dashed var(--border-subtle);
+    font-size: 0.78rem;
+  }
+  .dup-excluded-label {
+    color: var(--text-secondary);
+    font-weight: 600;
+  }
+  .dup-excluded-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 9999px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    font-size: 0.76rem;
+    cursor: pointer;
+  }
+  .dup-excluded-chip:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+  .dup-excluded-undo {
+    font-weight: 700;
   }
 </style>

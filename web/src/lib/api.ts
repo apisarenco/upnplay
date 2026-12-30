@@ -690,10 +690,19 @@ export const api = {
     req<DuplicateGroupDto[]>(`/api/admin/tracks/${trackId}/duplicates`),
   dismissDuplicate: (groupId: number) =>
     req<void>(`/api/admin/duplicates/${groupId}/dismiss`, { method: 'POST' }),
-  pruneDuplicate: (groupId: number, winner_track_id?: number) =>
+  pruneDuplicate: (
+    groupId: number,
+    winner_track_id?: number,
+    exclude_track_ids?: number[],
+  ) =>
     req<void>(`/api/admin/duplicates/${groupId}/prune`, {
       method: 'POST',
-      body: JSON.stringify({ winner_track_id }),
+      body: JSON.stringify({
+        winner_track_id,
+        ...(exclude_track_ids && exclude_track_ids.length > 0
+          ? { exclude_track_ids }
+          : {}),
+      }),
     }),
   restoreDuplicateMember: (groupId: number, trackId: number) =>
     req<void>(`/api/admin/duplicates/${groupId}/members/${trackId}/restore`, { method: 'POST' }),

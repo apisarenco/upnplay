@@ -28,7 +28,15 @@
   });
 </script>
 
-<div class="tile" onclick={onOpenAlbum}>
+<div
+  class="tile"
+  onclick={onOpenAlbum}
+  oncontextmenu={(e) => {
+    if (!showMenu || !onOpenMenu) return;
+    e.preventDefault();
+    onOpenMenu(e);
+  }}
+>
   <div class="art square">
     {#if album.art_id && !imgFailed}
       <img src={artUrl(album.art_id)} alt={album.title} loading="lazy" onerror={() => (imgFailed = true)} />

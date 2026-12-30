@@ -118,6 +118,8 @@
   let isPlaying = $state<boolean>(false);
   let currentTime = $state<number>(0);
   let duration = $state<number>(0);
+  let pendingSeekTime: number | null = null;
+  let excludedDupMembers = $state<Record<number, number[]>>({});
   let volume = $state<number>(85);
   let scrobbledTrackId = $state<number | null>(null);
   let renderers = $state<MediaRenderer[]>([]);
@@ -147,7 +149,7 @@
   let contextMenu = $state<{
     x: number;
     y: number;
-    kind: 'track' | 'album' | 'artist' | 'playlist';
+    kind: 'track' | 'album' | 'artist' | 'playlist' | 'bulk';
     item: any;
   } | null>(null);
   let adminPlugins = $state<PluginInfo[]>([]);
@@ -651,7 +653,12 @@
   }
 
   // Dual Playback Engine (Browser HTML5 Audio + UPnP Control Point)
-  async function startQueue(list: TrackDto[], startIdx = 0, shuffle = false) {
+  async function startQueue(
+    list: TrackDto[],
+    startIdx = 0,
+    shuffle = false,
+    startAtSeconds?: number,
+  ) {
     if (!list.length) return;
     let items = [...list];
     if (shuffle) {
@@ -665,22 +672,37 @@
     queueIndex = startIdx;
     scrobbledTrackId = null;
 
+    const targetStart =
+      typeof startAtSeconds === 'number' && Number.isFinite(startAtSeconds) && startAtSeconds > 0
+        ? Math.min(startAtSeconds, Math.max(0, items[startIdx].duration_ms / 1000 - 0.5))
+        : 0;
+
     if (activeRendererId) {
       audioEl?.pause();
+      pendingSeekTime = null;
       await api.castPlayQueue(
         activeRendererId,
         items.map((t) => t.id),
         startIdx
       );
+      if (targetStart > 0) {
+        api.castSeek(activeRendererId, Math.floor(targetStart * 1000)).catch(() => {});
+      }
       isPlaying = true;
-      currentTime = 0;
+      currentTime = targetStart;
       duration = items[startIdx].duration_ms / 1000;
       updateMediaSession(items[startIdx]);
     } else if (audioEl) {
+      pendingSeekTime = targetStart > 0 ? targetStart : null;
       audioEl.src = `/stream/${items[startIdx].id}`;
-      currentTime = 0;
+      currentTime = targetStart;
       duration = items[startIdx].duration_ms / 1000;
       await audioEl.play();
+      if (pendingSeekTime !== null && audioEl.readyState >= 1) {
+        const t = pendingSeekTime;
+        pendingSeekTime = null;
+        audioEl.currentTime = t;
+      }
       isPlaying = true;
       updateMediaSession(items[startIdx]);
     }
@@ -786,11 +808,20 @@
     });
   }
 
-  async function togglePreviewDuplicate(m: DuplicateMemberDto) {
+  async function togglePreviewDuplicate(m: DuplicateMemberDto, groupMemberIds: number[] = []) {
     if (currentTrack?.id === m.track_id) {
       await togglePlayPause();
       return;
     }
+    const sameGroup =
+      currentTrack != null &&
+      groupMemberIds.length > 0 &&
+      groupMemberIds.includes(currentTrack.id);
+    const livePos =
+      !activeRendererId && audioEl && Number.isFinite(audioEl.currentTime)
+        ? audioEl.currentTime
+        : currentTime;
+    const startAt = sameGroup && livePos > 0.5 ? livePos : undefined;
     const previewTrack: TrackDto = {
       id: m.track_id,
       title: m.title,
@@ -817,7 +848,7 @@
       has_duplicates: true,
       has_cleared_duplicates: false,
     };
-    await startQueue([previewTrack], 0, false);
+    await startQueue([previewTrack], 0, false, startAt);
   }
 
   async function openTrackDuplicatesModal(track: TrackDto) {
@@ -859,11 +890,11 @@
     }
   }
 
-  async function dupModalKeep(groupId: number, trackId: number) {
+  async function dupModalKeep(groupId: number, trackId: number, excludeTrackIds: number[] = []) {
     if (!dupModal || dupModal.busyKey) return;
     dupModal.busyKey = `keep-${groupId}-${trackId}`;
     try {
-      await api.pruneDuplicate(groupId, trackId);
+      await api.pruneDuplicate(groupId, trackId, excludeTrackIds);
       showToast('Kept selected copy; others linked to it');
       await refreshDupModal();
     } catch {
@@ -1244,16 +1275,46 @@
     }
   }
 
-  function hasContextMenuItems(kind: 'track' | 'album' | 'artist' | 'playlist'): boolean {
-    if (kind === 'track' || kind === 'album') return true;
+  function currentVisibleTracks(): TrackDto[] {
+    if (searchResults) return searchResults.tracks;
+    if (currentScreen.kind === 'album' && albumDetail) return albumDetail.tracks;
+    if (currentScreen.kind === 'artist' && artistDetail) return artistDetail.top_tracks;
+    if (currentScreen.kind === 'artist_tracks') return artistAllTracks;
+    if ((currentScreen.kind === 'playlist' || currentScreen.kind === 'shared_playlist') && playlistDetail) {
+      return playlistDetail.tracks;
+    }
+    if (activeTab === 'tracks') return tracks;
+    if (activeTab === 'files' && filesListing) return filesListing.tracks;
+    if (activeTab === 'favorites') return favorites.tracks;
+    return [];
+  }
+
+  function hasContextMenuItems(kind: 'track' | 'album' | 'artist' | 'playlist' | 'bulk'): boolean {
+    if (kind === 'track' || kind === 'album' || kind === 'bulk') return true;
     if (kind === 'playlist') return Boolean(uiConfig?.features.playlists);
     return Boolean(uiConfig?.is_admin);
   }
 
   function openMenu(e: MouseEvent, kind: 'track' | 'album' | 'artist' | 'playlist', item: any) {
     e.stopPropagation();
+    // Right-clicking a track while a bulk selection is active opens the bulk menu at cursor
+    if (e.type === 'contextmenu' && kind === 'track' && selectedTrackIds.size > 0) {
+      const selTracks = selectedFrom(currentVisibleTracks());
+      if (selTracks.length > 0) {
+        showHamburger = false;
+        showCastPicker = false;
+        showBulkMenu = false;
+        contextMenu = {
+          x: e.clientX,
+          y: e.clientY,
+          kind: 'bulk',
+          item: selTracks,
+        };
+        return;
+      }
+    }
     if (!hasContextMenuItems(kind)) return;
-    if (contextMenu && contextMenu.kind === kind && contextMenu.item?.id === item?.id) {
+    if (e.type !== 'contextmenu' && contextMenu && contextMenu.kind === kind && contextMenu.item?.id === item?.id) {
       contextMenu = null;
       return;
     }
@@ -2518,6 +2579,17 @@
     if (activeRendererId) return;
     if (audioEl && Number.isFinite(audioEl.duration) && audioEl.duration > 0) {
       duration = audioEl.duration;
+    }
+    if (audioEl && pendingSeekTime !== null) {
+      const target = Math.min(
+        pendingSeekTime,
+        Number.isFinite(audioEl.duration) && audioEl.duration > 0 ? audioEl.duration - 0.25 : pendingSeekTime,
+      );
+      pendingSeekTime = null;
+      if (target > 0) {
+        audioEl.currentTime = target;
+        currentTime = target;
+      }
     }
     updateMediaSessionPosition();
   }}
@@ -3810,6 +3882,14 @@
           <p class="detail-sub">No active duplicate groups detected.</p>
         {/if}
         {#each duplicates as grp (grp.id)}
+          {@const groupIds = grp.members.map((x) => x.track_id)}
+          {@const excludedIds = excludedDupMembers[grp.id] ?? []}
+          {@const visibleMembers = grp.members.filter((x) => !excludedIds.includes(x.track_id))}
+          {@const excludedMembers = grp.members.filter((x) => excludedIds.includes(x.track_id))}
+          {@const effectiveWinnerId =
+            grp.winner_track_id != null && !excludedIds.includes(grp.winner_track_id)
+              ? grp.winner_track_id
+              : (visibleMembers[0]?.track_id ?? null)}
           <div class="dup-card">
             <div class="dup-head">
               <strong>Group #{grp.id} ({grp.status}) — {(grp.similarity_score * 100).toFixed(0)}% title match</strong>
@@ -3820,17 +3900,20 @@
                 }}>Dismiss</button>
                 <button
                   class="pill-btn primary"
-                  disabled={grp.winner_track_id == null}
+                  disabled={effectiveWinnerId == null || visibleMembers.length < 2}
                   onclick={async () => {
-                    await api.pruneDuplicate(grp.id, grp.winner_track_id ?? undefined);
+                    await api.pruneDuplicate(grp.id, effectiveWinnerId ?? undefined, excludedIds);
+                    const nextEx = { ...excludedDupMembers };
+                    delete nextEx[grp.id];
+                    excludedDupMembers = nextEx;
                     duplicates = await api.duplicates();
                     showToast('Unselected duplicates moved to Trash');
                   }}
                 >Keep selected</button>
               </div>
             </div>
-            {#each grp.members as m (m.track_id)}
-              {@const isKept = grp.winner_track_id === m.track_id}
+            {#each visibleMembers as m (m.track_id)}
+              {@const isKept = effectiveWinnerId === m.track_id}
               {@const isThisPlaying = currentTrack?.id === m.track_id && isPlaying}
               {@const qualityDetail = m.bitrate_kbps
                 ? `${m.bitrate_kbps} kbps`
@@ -3844,11 +3927,11 @@
                   class="circle-btn sm dup-play-btn"
                   class:active={isThisPlaying}
                   aria-label={isThisPlaying ? `Pause ${m.title}` : `Preview ${m.title}`}
-                  title={isThisPlaying ? 'Pause preview' : 'Play preview'}
+                  title={isThisPlaying ? 'Pause preview' : 'Play preview (matches current position)'}
                   onclick={(e) => {
                     e.preventDefault();
                     e.stopPropagation();
-                    togglePreviewDuplicate(m);
+                    togglePreviewDuplicate(m, groupIds);
                   }}
                 >
                   <Icon name={isThisPlaying ? 'pause' : 'play'} size={14} />
@@ -3864,13 +3947,51 @@
                   <span class="dup-col-tier">Tier {m.quality_tier}</span>
                   <span class="dup-col-meta">Meta {m.metadata_score}</span>
                 </div>
-                {#if grp.winner_track_id != null}
+                {#if effectiveWinnerId != null}
                   <span class="dup-status-badge" class:keep={isKept} class:trash={!isKept}>
                     {isKept ? 'Keep' : 'Trash'}
                   </span>
                 {/if}
+                {#if visibleMembers.length > 1}
+                  <button
+                    type="button"
+                    class="pill-btn sm"
+                    title="Temporarily exclude this track from the current prune (not saved)"
+                    onclick={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      const nextIds = [...excludedIds, m.track_id];
+                      excludedDupMembers = { ...excludedDupMembers, [grp.id]: nextIds };
+                      if (grp.winner_track_id === m.track_id) {
+                        const fallback = grp.members.find((x) => !nextIds.includes(x.track_id));
+                        grp.winner_track_id = fallback?.track_id ?? null;
+                      }
+                    }}
+                  >Exclude</button>
+                {/if}
               </label>
             {/each}
+            {#if excludedMembers.length > 0}
+              <div class="dup-excluded-bar">
+                <span class="dup-excluded-label">Excluded for now:</span>
+                {#each excludedMembers as em (em.track_id)}
+                  <button
+                    type="button"
+                    class="dup-excluded-chip"
+                    title="Click to include back in this duplicate group"
+                    onclick={() => {
+                      excludedDupMembers = {
+                        ...excludedDupMembers,
+                        [grp.id]: excludedIds.filter((id) => id !== em.track_id),
+                      };
+                    }}
+                  >
+                    <span>{em.title} ({em.album})</span>
+                    <span class="dup-excluded-undo">↩</span>
+                  </button>
+                {/each}
+              </div>
+            {/if}
           </div>
         {/each}
       </section>
@@ -3954,7 +4075,24 @@
       item={cm.item}
       {uiConfig}
       albumPluginActions={pluginActionsFor('album')}
+      bulkPluginActions={cm.kind === 'bulk' ? trackPluginActions() : []}
       onClose={() => (contextMenu = null)}
+      onBulkPlayNext={cm.kind === 'bulk' ? () => insertPlayNext(cm.item) : null}
+      onBulkPlayLast={cm.kind === 'bulk' ? () => {
+        const sel = cm.item as TrackDto[];
+        queue = [...queue, ...sel];
+        showToast(`Added ${sel.length} track${sel.length === 1 ? '' : 's'} to end of queue`);
+      } : null}
+      onBulkAddToPlaylist={cm.kind === 'bulk' ? async () => {
+        const sel = cm.item as TrackDto[];
+        playlistModalTrackIds = sel.map((t) => t.id);
+        playlists = await api.playlists();
+        showPlaylistModal = true;
+      } : null}
+      onBulkEdit={cm.kind === 'bulk' ? () => openBulkEditModal() : null}
+      onBulkRename={cm.kind === 'bulk' ? () => { bulkRenameTracks = cm.item as TrackDto[]; } : null}
+      onBulkPruneTwins={cm.kind === 'bulk' ? () => openPruneTwinsModal(cm.item as TrackDto[]) : null}
+      onRunTrackPluginAction={cm.kind === 'bulk' ? (plugin, action) => runBulkTrackPluginAction(plugin, action, cm.item as TrackDto[]) : null}
       onTrackPlayNext={() => {
         queue.splice(queueIndex + 1, 0, cm.item);
         queue = [...queue];
@@ -5047,6 +5185,41 @@
   .dup-status-badge.trash {
     background: rgba(184, 68, 53, 0.14);
     color: var(--danger);
+  }
+  .dup-excluded-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin-top: 6px;
+    padding: 6px 8px;
+    border-radius: 8px;
+    background: var(--bg-canvas);
+    border: 1px dashed var(--border-subtle);
+    font-size: 0.78rem;
+  }
+  .dup-excluded-label {
+    color: var(--text-secondary);
+    font-weight: 600;
+  }
+  .dup-excluded-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 9999px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    font-size: 0.76rem;
+    cursor: pointer;
+  }
+  .dup-excluded-chip:hover {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+  .dup-excluded-undo {
+    font-weight: 700;
   }
   @media (max-width: 720px) {
     .dup-member {

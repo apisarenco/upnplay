@@ -706,7 +706,9 @@ pub async fn prune_duplicate_group(
     cfg: &AppConfig,
     group_id: i64,
     override_winner_track_id: Option<i64>,
+    exclude_track_ids: &[i64],
 ) -> Result<usize> {
+    let exclude_set: HashSet<i64> = exclude_track_ids.iter().copied().collect();
     let default_winner: Option<(Option<i64>,)> =
         sqlx::query_as("SELECT winner_track_id FROM duplicate_groups WHERE id = ?")
             .bind(group_id)
@@ -716,6 +718,9 @@ pub async fn prune_duplicate_group(
     let winner_track_id = override_winner_track_id
         .or_else(|| default_winner.and_then(|(w,)| w))
         .context("no winner track specified for duplicate group")?;
+    if exclude_set.contains(&winner_track_id) {
+        anyhow::bail!("winner track cannot also be excluded");
+    }
 
     #[derive(sqlx::FromRow)]
     struct FileTrackInfo {
@@ -767,7 +772,10 @@ pub async fn prune_duplicate_group(
 
     let mut pruned_count = 0usize;
 
-    for loser in members.iter().filter(|m| m.track_id != winner_track_id) {
+    for loser in members
+        .iter()
+        .filter(|m| m.track_id != winner_track_id && !exclude_set.contains(&m.track_id))
+    {
         let folder = cfg
             .paths
             .media_folders
@@ -852,9 +860,20 @@ pub async fn prune_duplicate_group(
         pruned_count += 1;
     }
 
+    let remaining_physical = members
+        .iter()
+        .filter(|m| m.track_id == winner_track_id || exclude_set.contains(&m.track_id))
+        .count();
+    let next_status = if remaining_physical <= 1 {
+        "pruned"
+    } else {
+        "weak"
+    };
+
     sqlx::query(
-        "UPDATE duplicate_groups SET status = 'pruned', winner_track_id = ?, updated_at = datetime('now') WHERE id = ?",
+        "UPDATE duplicate_groups SET status = ?, winner_track_id = ?, updated_at = datetime('now') WHERE id = ?",
     )
+    .bind(next_status)
     .bind(winner.track_id)
     .bind(group_id)
     .execute(&db.write)

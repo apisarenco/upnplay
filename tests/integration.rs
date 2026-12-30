@@ -1574,3 +1574,159 @@ async fn prune_track_twins_enforces_safety_and_promotes_placeholder() {
 
     shutdown.cancel();
 }
+
+#[tokio::test]
+async fn prune_duplicate_respects_temporary_exclusions() {
+    let dir = tempdir().unwrap();
+    let media_dir = dir.path().join("media");
+    std::fs::create_dir_all(&media_dir).unwrap();
+
+    let f1 = media_dir.join("a1.mp3");
+    let f2 = media_dir.join("a2.mp3");
+    let f3 = media_dir.join("b1.mp3");
+    std::fs::write(&f1, b"STUDIO-BEST").unwrap();
+    std::fs::write(&f2, b"STUDIO-COPY").unwrap();
+    std::fs::write(&f3, b"ACOUSTIC-VER").unwrap();
+
+    let mut cfg = AppConfig::default();
+    cfg.paths.db_path = dir.path().join("db.sqlite");
+    cfg.paths.art_cache_dir = dir.path().join("art");
+    cfg.paths.trash_dir = dir.path().join("trash");
+    cfg.paths.media_folders = vec![MediaFolderConfig {
+        id: "main".into(),
+        path: media_dir.clone(),
+    }];
+    cfg.users.push(UserConfig {
+        username: "admin".into(),
+        password: "changeme".into(),
+        role: UserRole::Admin,
+        include_paths: Vec::new(),
+        exclude_paths: Vec::new(),
+        tabs: None,
+    });
+
+    let (app, db, shutdown) = test_app(cfg).await;
+
+    let ar_id: i64 = sqlx::query_scalar(
+        "INSERT INTO artists (cached_name, normalized_name, sort_name) VALUES ('Band', 'band', 'Band') RETURNING id",
+    )
+    .fetch_one(&db.write)
+    .await
+    .unwrap();
+    let al_id: i64 = sqlx::query_scalar(
+        "INSERT INTO albums (album_artist_id, cached_title, normalized_title, sort_name) VALUES (?, 'Alb', 'alb', 'Alb') RETURNING id",
+    )
+    .bind(ar_id)
+    .fetch_one(&db.write)
+    .await
+    .unwrap();
+
+    let mut tids = Vec::new();
+    for (rel, sz) in [("a1.mp3", 11i64), ("a2.mp3", 11i64), ("b1.mp3", 12i64)] {
+        let mf_id: i64 = sqlx::query_scalar(
+            "INSERT INTO media_files (media_folder_id, relative_path, is_placeholder, size_bytes, codec, duration_ms)
+             VALUES ('main', ?, 0, ?, 'mp3', 180000) RETURNING id",
+        )
+        .bind(rel)
+        .bind(sz)
+        .fetch_one(&db.write)
+        .await
+        .unwrap();
+        let t_id: i64 = sqlx::query_scalar(
+            "INSERT INTO tracks (media_file_id, artist_id, album_id, cached_title, cached_artist, cached_album)
+             VALUES (?, ?, ?, 'Song', 'Band', 'Alb') RETURNING id",
+        )
+        .bind(mf_id)
+        .bind(ar_id)
+        .bind(al_id)
+        .fetch_one(&db.write)
+        .await
+        .unwrap();
+        tids.push(t_id);
+    }
+
+    let gid: i64 = sqlx::query_scalar(
+        "INSERT INTO duplicate_groups (status, winner_track_id, similarity_score) VALUES ('weak', ?, 1.0) RETURNING id",
+    )
+    .bind(tids[0])
+    .fetch_one(&db.write)
+    .await
+    .unwrap();
+    for &tid in &tids {
+        sqlx::query("INSERT INTO duplicate_members (group_id, track_id) VALUES (?, ?)")
+            .bind(gid)
+            .bind(tid)
+            .execute(&db.write)
+            .await
+            .unwrap();
+    }
+
+    let login_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"username":"admin","password":"changeme"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let cookie = login_resp
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // Keep tids[0], exclude tids[2] temporarily -> only tids[1] should be pruned
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/admin/duplicates/{gid}/prune"))
+                .header("content-type", "application/json")
+                .header("cookie", &cookie)
+                .body(Body::from(
+                    serde_json::json!({
+                        "winner_track_id": tids[0],
+                        "exclude_track_ids": [tids[2]]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    // f1 (kept) and f3 (excluded) remain untouched physical files; f2 became a .upnplay link
+    assert!(f1.exists());
+    assert!(!f2.exists());
+    assert!(media_dir.join("a2.mp3.upnplay").exists());
+    assert!(f3.exists());
+    assert!(!media_dir.join("b1.mp3.upnplay").exists());
+
+    // Zero permanent records written to duplicate_ignores
+    let ignore_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM duplicate_ignores")
+        .fetch_one(&db.read)
+        .await
+        .unwrap();
+    assert_eq!(ignore_count, 0);
+
+    // Group remains active ('weak') because 2 physical tracks (winner + excluded) remain
+    let status: String = sqlx::query_scalar("SELECT status FROM duplicate_groups WHERE id = ?")
+        .bind(gid)
+        .fetch_one(&db.read)
+        .await
+        .unwrap();
+    assert_eq!(status, "weak");
+
+    shutdown.cancel();
+}

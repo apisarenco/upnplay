@@ -146,6 +146,10 @@
   onpointercancel={clearLongPress}
   onclick={handleRowClick}
   ondblclick={handleRowDblClick}
+  oncontextmenu={(e) => {
+    e.preventDefault();
+    onOpenMenu(e);
+  }}
 >
   {#if trackNumber !== null}
     <button

@@ -9,6 +9,7 @@
     item,
     uiConfig,
     albumPluginActions,
+    bulkPluginActions = [],
     onClose,
     onTrackPlayNext,
     onTrackPlayLast,
@@ -23,6 +24,13 @@
     onAlbumPlayNext,
     onAlbumPlayLast,
     onAlbumAddToPlaylist,
+    onBulkPlayNext = null,
+    onBulkPlayLast = null,
+    onBulkAddToPlaylist = null,
+    onBulkEdit = null,
+    onBulkRename = null,
+    onBulkPruneTwins = null,
+    onRunTrackPluginAction = null,
     onEdit,
     onRescan,
     onRescanEncoding,
@@ -32,10 +40,11 @@
   }: {
     x: number;
     y: number;
-    kind: 'track' | 'album' | 'artist' | 'playlist';
+    kind: 'track' | 'album' | 'artist' | 'playlist' | 'bulk';
     item: any;
     uiConfig: UiConfig | null;
     albumPluginActions: Array<{ plugin: PluginInfo; action: PluginActionDef }>;
+    bulkPluginActions?: Array<{ plugin: PluginInfo; action: PluginActionDef }>;
     onClose: () => void;
     onTrackPlayNext: () => void;
     onTrackPlayLast: () => void;
@@ -50,6 +59,13 @@
     onAlbumPlayNext: () => void;
     onAlbumPlayLast: () => void;
     onAlbumAddToPlaylist: () => void;
+    onBulkPlayNext?: (() => void) | null;
+    onBulkPlayLast?: (() => void) | null;
+    onBulkAddToPlaylist?: (() => void) | null;
+    onBulkEdit?: (() => void) | null;
+    onBulkRename?: (() => void) | null;
+    onBulkPruneTwins?: (() => void) | null;
+    onRunTrackPluginAction?: ((plugin: PluginInfo, action: PluginActionDef) => void) | null;
     onEdit: () => void;
     onRescan: () => void;
     onRescanEncoding: () => void;
@@ -123,6 +139,61 @@
   style={`left:${adjustedX}px;top:${adjustedY}px`}
   onclick={(e) => e.stopPropagation()}
 >
+  {#if kind === 'bulk'}
+    <div class="popover-label">{item.length} selected</div>
+    {#if onBulkPlayNext}
+      <button onclick={() => { onBulkPlayNext(); onClose(); }}>
+        <Icon name="queue-next" size={15} />
+        <span>Play next</span>
+      </button>
+    {/if}
+    {#if onBulkPlayLast}
+      <button onclick={() => { onBulkPlayLast(); onClose(); }}>
+        <Icon name="queue-add" size={15} />
+        <span>Play last</span>
+      </button>
+    {/if}
+    {#if uiConfig?.features.playlists && onBulkAddToPlaylist}
+      <button onclick={() => { onBulkAddToPlaylist(); onClose(); }}>
+        <Icon name="playlist-add" size={15} />
+        <span>Add to playlist</span>
+      </button>
+    {/if}
+    {#if uiConfig?.is_admin}
+      <hr />
+      {#if onBulkEdit}
+        <button onclick={() => { onBulkEdit(); onClose(); }}>
+          <Icon name="edit" size={15} />
+          <span>Edit Metadata ({item.length})</span>
+        </button>
+      {/if}
+      {#if onBulkRename}
+        <button onclick={() => { onBulkRename(); onClose(); }}>
+          <Icon name="edit" size={15} />
+          <span>Rename ({item.length})</span>
+        </button>
+      {/if}
+      {#if onBulkPruneTwins}
+        <button onclick={() => { onBulkPruneTwins(); onClose(); }}>
+          <Icon name="copy" size={15} />
+          <span>Prune Twins ({item.length})</span>
+        </button>
+      {/if}
+      {#if onRunTrackPluginAction}
+        {#each bulkPluginActions as pa (`${pa.plugin.name}:${pa.action.id}`)}
+          <button
+            class="ext-menu-item"
+            title={`External plugin: ${pa.plugin.display_name || pa.plugin.name}`}
+            onclick={() => { onRunTrackPluginAction(pa.plugin, pa.action); onClose(); }}
+          >
+            <Icon name="external" size={15} />
+            <span>{pa.action.label}</span>
+          </button>
+        {/each}
+      {/if}
+    {/if}
+  {/if}
+
   {#if kind === 'track'}
     <button onclick={() => { onTrackPlayNext(); onClose(); }}>
       <Icon name="queue-next" size={15} />
@@ -198,7 +269,7 @@
     {/if}
   {/if}
 
-  {#if uiConfig?.is_admin && kind !== 'playlist'}
+  {#if uiConfig?.is_admin && kind !== 'playlist' && kind !== 'bulk'}
     {#if kind === 'track' || kind === 'album'}<hr />{/if}
     <button onclick={() => { onEdit(); onClose(); }}>
       <Icon name="edit" size={15} />

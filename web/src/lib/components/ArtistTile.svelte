@@ -22,7 +22,15 @@
   });
 </script>
 
-<div class="tile centered" onclick={onOpenArtist}>
+<div
+  class="tile centered"
+  onclick={onOpenArtist}
+  oncontextmenu={(e) => {
+    if (!showMenu || !onOpenMenu) return;
+    e.preventDefault();
+    onOpenMenu(e);
+  }}
+>
   <div class="art-wrap">
     <div class="art circle">
       {#if artist.art_id && !imgFailed}
