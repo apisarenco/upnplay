@@ -501,15 +501,7 @@
               ? 'Artist'
               : 'Playlist';
         showToast(`${label} not found — it may have been updated or merged`);
-        const fallbackTab =
-          screen.kind === 'album'
-            ? 'albums'
-            : screen.kind === 'artist' || screen.kind === 'artist_tracks'
-              ? 'artists'
-              : 'playlists';
-        const allowedTabs = uiConfig?.tabs ?? [];
-        const nextTab = allowedTabs.includes(fallbackTab) ? fallbackTab : allowedTabs[0] || 'albums';
-        await navigate({ kind: 'main' }, { replace: true, tab: nextTab });
+        goBack();
         return;
       }
       throw err;
@@ -1753,23 +1745,13 @@
     editModal = null;
     if (res.merged) {
       showToast(targetName ? `Merged into ${targetName}` : `Merged ${kind}`);
-      if (kind === 'album' && currentScreen.kind === 'album' && currentScreen.id === sourceId) {
-        await navigate({ kind: 'album', id: res.id }, { replace: true });
-        return;
-      }
-      if (kind === 'artist' && currentScreen.kind === 'artist' && currentScreen.id === sourceId) {
-        await navigate({ kind: 'artist', id: res.id }, { replace: true });
-        return;
-      }
       if (
-        kind === 'artist' &&
-        currentScreen.kind === 'artist_tracks' &&
-        currentScreen.id === sourceId
+        (kind === 'album' && currentScreen.kind === 'album' && currentScreen.id === sourceId) ||
+        (kind === 'artist' &&
+          (currentScreen.kind === 'artist' || currentScreen.kind === 'artist_tracks') &&
+          currentScreen.id === sourceId)
       ) {
-        await navigate(
-          { kind: 'artist_tracks', id: res.id, name: targetName || currentScreen.name },
-          { replace: true },
-        );
+        goBack();
         return;
       }
     } else {
@@ -1972,7 +1954,7 @@
         (res.deleted_artists > 0 &&
           (currentScreen.kind === 'artist' || currentScreen.kind === 'artist_tracks'))
       ) {
-        await navigate({ kind: 'main' }, { replace: true });
+        goBack();
       } else {
         await loadScreenData(currentScreen);
       }
