@@ -404,14 +404,16 @@ async fn upsert_media_and_track(
         let eff_norm_album = normalize_album_title(eff_album);
         let prefer_local_art = !cfg.has_full_override_plugin();
         let keep_existing_album = if let Some(cur_aid) = t.album_id {
-            let matches: Option<(Option<i64>, String)> = sqlx::query_as(
-                "SELECT album_artist_id, normalized_title FROM albums WHERE id = ?",
+            let matches: Option<(Option<i64>, String, i64)> = sqlx::query_as(
+                "SELECT album_artist_id, normalized_title, is_compilation FROM albums WHERE id = ?",
             )
             .bind(cur_aid)
             .fetch_optional(&db.read)
             .await?;
             matches
-                .filter(|(aa, norm)| *aa == Some(album_artist_id) && *norm == eff_norm_album)
+                .filter(|(aa, norm, is_comp)| {
+                    *norm == eff_norm_album && (*aa == Some(album_artist_id) || *is_comp != 0)
+                })
                 .map(|_| cur_aid)
         } else {
             None
@@ -655,6 +657,82 @@ pub async fn scan_placeholder_file(
     .fetch_one(&db.write)
     .await?;
 
+    // If a track row already exists for this placeholder (e.g. converted in-place by
+    // deduplication pruning), preserve its existing album_id and artist_id so re-scans
+    // never move a pruned placeholder out of its album (such as a compilation, variant,
+    // or admin-edited album).
+    let existing_track: Option<(i64, Option<i64>, Option<i64>)> = sqlx::query_as(
+        "SELECT t.id, t.artist_id, t.album_id
+         FROM tracks t
+         WHERE t.media_file_id = ?",
+    )
+    .bind(file_id)
+    .fetch_optional(&db.read)
+    .await?;
+
+    if let Some((existing_tid, existing_artist_id, existing_album_id)) = existing_track {
+        let keep_album = if let Some(aid) = existing_album_id {
+            sqlx::query_scalar::<_, i64>("SELECT id FROM albums WHERE id = ?")
+                .bind(aid)
+                .fetch_optional(&db.read)
+                .await?
+        } else {
+            None
+        };
+        let keep_artist = if let Some(arid) = existing_artist_id {
+            sqlx::query_scalar::<_, i64>("SELECT id FROM artists WHERE id = ?")
+                .bind(arid)
+                .fetch_optional(&db.read)
+                .await?
+        } else {
+            None
+        };
+
+        let artist_id = match keep_artist {
+            Some(id) => id,
+            None => get_or_create_artist(db, &ph.artist).await?,
+        };
+        let album_id = match keep_album {
+            Some(id) => id,
+            None => {
+                let aa_name = ph.album_artist.as_deref().unwrap_or(&ph.artist);
+                let album_artist_id = get_or_create_artist(db, aa_name).await?;
+                get_or_create_album(db, album_artist_id, &ph.album, ph.year, None, true).await?
+            }
+        };
+
+        sqlx::query(
+            "UPDATE tracks SET
+                artist_id = ?,
+                album_id = ?,
+                cached_title = ?,
+                cached_artist = ?,
+                cached_album = ?,
+                cached_album_artist = ?,
+                cached_year = ?,
+                cached_disc_number = ?,
+                cached_disc_subtitle = ?,
+                cached_track_number = ?,
+                updated_at = datetime('now')
+             WHERE id = ?",
+        )
+        .bind(artist_id)
+        .bind(album_id)
+        .bind(&ph.title)
+        .bind(&ph.artist)
+        .bind(&ph.album)
+        .bind(&ph.album_artist)
+        .bind(ph.year)
+        .bind(ph.disc_number)
+        .bind(&ph.disc_subtitle)
+        .bind(ph.track_number)
+        .bind(existing_tid)
+        .execute(&db.write)
+        .await?;
+
+        return Ok(existing_tid);
+    }
+
     let artist_id = get_or_create_artist(db, &ph.artist).await?;
     let aa_name = ph.album_artist.as_deref().unwrap_or(&ph.artist);
     let album_artist_id = get_or_create_artist(db, aa_name).await?;
@@ -667,18 +745,6 @@ pub async fn scan_placeholder_file(
             cached_title, cached_artist, cached_album, cached_album_artist,
             cached_year, cached_disc_number, cached_disc_subtitle, cached_track_number
          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(media_file_id) DO UPDATE SET
-            artist_id = excluded.artist_id,
-            album_id = excluded.album_id,
-            cached_title = excluded.cached_title,
-            cached_artist = excluded.cached_artist,
-            cached_album = excluded.cached_album,
-            cached_album_artist = excluded.cached_album_artist,
-            cached_year = excluded.cached_year,
-            cached_disc_number = excluded.cached_disc_number,
-            cached_disc_subtitle = excluded.cached_disc_subtitle,
-            cached_track_number = excluded.cached_track_number,
-            updated_at = datetime('now')
          RETURNING id",
     )
     .bind(file_id)
@@ -1032,11 +1098,15 @@ pub async fn get_or_create_album(
 
     if let Some((id,)) = sqlx::query_as::<_, (i64,)>(
         "SELECT id FROM albums
-         WHERE album_artist_id = ? AND normalized_title = ?
+         WHERE (album_artist_id = ? AND normalized_title = ?)
+            OR (is_compilation != 0 AND normalized_title = ?)
+         ORDER BY CASE WHEN album_artist_id = ? THEN 0 ELSE 1 END ASC
          LIMIT 1",
     )
     .bind(album_artist_id)
     .bind(&norm_title)
+    .bind(&norm_title)
+    .bind(album_artist_id)
     .fetch_optional(&db.read)
     .await?
     {

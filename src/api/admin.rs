@@ -1,5 +1,5 @@
 use crate::api::external::{RequestContext, extract_client_key};
-use crate::api::{AppState, is_admin, require_admin, require_feature};
+use crate::api::{AppState, is_admin, require_admin, require_feature, resolve_current_user};
 use crate::art::store_art_asset;
 use crate::auth::{
     LEGACY_SESSION_COOKIE_NAME, SESSION_COOKIE_NAME, generate_session_token,
@@ -7,7 +7,8 @@ use crate::auth::{
 };
 use crate::db::library::EntityPluginDataDto;
 use crate::db::merge::{
-    merge_albums, merge_artists, normalize_album_title, normalize_artist_name,
+    merge_albums, merge_albums_into_target, merge_artists, normalize_album_title,
+    normalize_artist_name,
 };
 use crate::jobs::{JobKind, ServerEvent};
 use crate::plugins::PluginInfo;
@@ -205,15 +206,22 @@ pub async fn edit_track(
             };
             let eff_norm_album = normalize_album_title(eff_album);
             let keep_cur_album = if let Some(cur_aid) = cur_album_id {
-                let matches: Option<(Option<i64>, String)> = sqlx::query_as(
-                    "SELECT album_artist_id, normalized_title FROM albums WHERE id = ?",
+                let matches: Option<(Option<i64>, String, i64)> = sqlx::query_as(
+                    "SELECT album_artist_id, normalized_title, is_compilation FROM albums WHERE id = ?",
                 )
                 .bind(cur_aid)
                 .fetch_optional(&state.db.read)
                 .await
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                let explicit_aa = body
+                    .album_artist
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty());
                 matches
-                    .filter(|(aa, norm)| *aa == Some(eff_aa_id) && *norm == eff_norm_album)
+                    .filter(|(aa, norm, is_comp)| {
+                        *norm == eff_norm_album
+                            && (*aa == Some(eff_aa_id) || (*is_comp != 0 && !explicit_aa))
+                    })
                     .map(|_| cur_aid)
             } else {
                 None
@@ -2466,6 +2474,8 @@ async fn delete_tracks_and_prune_parents(
 #[derive(Deserialize)]
 pub struct PreviewTwinsReq {
     pub track_ids: Vec<i64>,
+    #[serde(default)]
+    pub scope_track_ids: Option<Vec<i64>>,
 }
 
 #[derive(Serialize)]
@@ -2513,6 +2523,10 @@ pub async fn preview_track_twins(
     }
 
     let selected_set: std::collections::HashSet<i64> = body.track_ids.iter().copied().collect();
+    let scope_set: Option<std::collections::HashSet<i64>> = body
+        .scope_track_ids
+        .filter(|ids| !ids.is_empty())
+        .map(|ids| ids.into_iter().collect());
     let mut effective_ids: Vec<i64> = Vec::new();
     let mut seen_eff = std::collections::HashSet::<i64>::new();
 
@@ -2555,7 +2569,7 @@ pub async fn preview_track_twins(
     let mut skipped_unique_count = 0usize;
 
     for eid in effective_ids {
-        let rows = sqlx::query_as::<_, TwinRow>(
+        let mut rows = sqlx::query_as::<_, TwinRow>(
             "SELECT
                 t.id AS track_id,
                 mf.id AS media_file_id,
@@ -2583,6 +2597,10 @@ pub async fn preview_track_twins(
         .fetch_all(&state.db.read)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+        if let Some(ref scope) = scope_set {
+            rows.retain(|r| scope.contains(&r.track_id));
+        }
 
         if rows.len() < 2 {
             skipped_unique_count += rows
@@ -3076,6 +3094,89 @@ pub async fn delete_album(
     let resp = delete_tracks_and_prune_parents(&state, &track_ids, &[id], &extra_artists).await?;
     let _ = state.jobs.events.send(ServerEvent::LibraryUpdated);
     Ok(Json(resp))
+}
+
+#[derive(Deserialize)]
+pub struct MergeAlbumsReq {
+    pub target_album_id: i64,
+    pub source_album_ids: Vec<i64>,
+    #[serde(default)]
+    pub mark_as_compilation: bool,
+}
+
+#[derive(Serialize)]
+pub struct MergeAlbumsResp {
+    pub id: i64,
+    pub merged_count: usize,
+    pub is_compilation: bool,
+}
+
+pub async fn get_album_merge_candidates(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path(id): Path<i64>,
+) -> Result<Json<Vec<crate::db::library::AlbumDto>>, StatusCode> {
+    require_admin(&state, &jar).await?;
+    let user = resolve_current_user(&state, &jar).await;
+    let Some(albums) = crate::db::library::list_same_title_albums(&state.db, &user, id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    Ok(Json(albums))
+}
+
+pub async fn merge_albums_bulk(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Json(body): Json<MergeAlbumsReq>,
+) -> Result<Json<MergeAlbumsResp>, StatusCode> {
+    require_admin(&state, &jar).await?;
+
+    let target_exists: Option<i64> =
+        sqlx::query_scalar("SELECT id FROM albums WHERE id = ?")
+            .bind(body.target_album_id)
+            .fetch_optional(&state.db.read)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if target_exists.is_none() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+
+    let sources: Vec<i64> = body
+        .source_album_ids
+        .into_iter()
+        .filter(|&sid| sid != body.target_album_id)
+        .collect();
+    if sources.is_empty() && !body.mark_as_compilation {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let merged_count = merge_albums_into_target(
+        &state.db,
+        body.target_album_id,
+        &sources,
+        body.mark_as_compilation,
+    )
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let is_compilation: bool =
+        sqlx::query_scalar::<_, i64>("SELECT is_compilation FROM albums WHERE id = ?")
+            .bind(body.target_album_id)
+            .fetch_optional(&state.db.read)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .unwrap_or(0)
+            != 0;
+
+    let _ = state.jobs.events.send(ServerEvent::LibraryUpdated);
+    Ok(Json(MergeAlbumsResp {
+        id: body.target_album_id,
+        merged_count,
+        is_compilation,
+    }))
 }
 
 #[derive(Deserialize)]

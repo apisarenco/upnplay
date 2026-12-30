@@ -576,6 +576,17 @@ export const api = {
       method: 'DELETE',
       body: JSON.stringify({ confirm_name }),
     }),
+  albumMergeCandidates: (albumId: number) =>
+    req<AlbumDto[]>(`/api/admin/albums/${albumId}/merge-candidates`),
+  mergeAlbums: (
+    target_album_id: number,
+    source_album_ids: number[],
+    mark_as_compilation: boolean,
+  ) =>
+    req<{ id: number; merged_count: number; is_compilation: boolean }>('/api/admin/albums/merge', {
+      method: 'POST',
+      body: JSON.stringify({ target_album_id, source_album_ids, mark_as_compilation }),
+    }),
   editAlbumDisc: (albumId: number, discNumber: number, subtitle: string) =>
     req<void>(`/api/admin/albums/${albumId}/discs/${discNumber}`, {
       method: 'PATCH',
@@ -676,10 +687,13 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ plugin_name, action_id, track_ids }),
     }),
-  previewTrackTwins: (track_ids: number[]) =>
+  previewTrackTwins: (track_ids: number[], scope_track_ids?: number[]) =>
     req<PreviewTwinsResp>('/api/admin/tracks/twins/preview', {
       method: 'POST',
-      body: JSON.stringify({ track_ids }),
+      body: JSON.stringify({
+        track_ids,
+        ...(scope_track_ids && scope_track_ids.length > 0 ? { scope_track_ids } : {}),
+      }),
     }),
   pruneTrackTwins: (delete_track_ids: number[]) =>
     req<DeleteEntityResp>('/api/admin/tracks/twins/prune', {
@@ -782,6 +796,15 @@ export function formatAlbumSub(
   al: Pick<AlbumDto, 'year' | 'release_date' | 'release_country' | 'label'>,
 ): string {
   return [extractReleaseYear(al), al.release_country, al.label]
+    .filter((v) => v != null && String(v).trim() !== '')
+    .join(' · ');
+}
+
+export function formatAlbumRowSub(
+  al: Pick<AlbumDto, 'year' | 'release_date' | 'track_count' | 'release_country' | 'label'>,
+): string {
+  const tracksLabel = `${al.track_count} ${al.track_count === 1 ? 'track' : 'tracks'}`;
+  return [extractReleaseYear(al), tracksLabel, al.release_country, al.label]
     .filter((v) => v != null && String(v).trim() !== '')
     .join(' · ');
 }

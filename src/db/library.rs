@@ -238,7 +238,10 @@ fn push_album_select(qb: &mut QueryBuilder<'_, Sqlite>, username: &str) {
             COALESCE(al.override_title, al.cached_title) AS title,
             COALESCE(NULLIF(TRIM(al.override_sort_name), ''), NULLIF(al.sort_name, ''), COALESCE(al.override_title, al.cached_title)) AS sort_name,
             al.album_artist_id AS artist_id,
-            COALESCE(ar.override_name, ar.cached_name, 'Unknown Artist') AS artist_name,
+            CASE
+                WHEN al.is_compilation != 0 AND al.album_artist_id IS NULL THEN 'Various Artists'
+                ELSE COALESCE(ar.override_name, ar.cached_name, 'Unknown Artist')
+            END AS artist_name,
             COALESCE(al.override_year, al.cached_year) AS year,
             al.release_date,
             al.release_country,
@@ -412,6 +415,33 @@ pub async fn list_tracks(
     let mut tracks = qb.build_query_as::<TrackDto>().fetch_all(&db.read).await?;
     hydrate_track_artists(db, &mut tracks).await?;
     Ok(tracks)
+}
+
+pub async fn list_same_title_albums(
+    db: &Database,
+    user: &CurrentUser,
+    album_id: i64,
+) -> Result<Option<Vec<AlbumDto>>> {
+    let norm_title: Option<String> =
+        sqlx::query_scalar("SELECT normalized_title FROM albums WHERE id = ?")
+            .bind(album_id)
+            .fetch_optional(&db.read)
+            .await?;
+    let Some(norm_title) = norm_title else {
+        return Ok(None);
+    };
+
+    let mut qb = QueryBuilder::new("");
+    push_album_select(&mut qb, &user.username);
+    qb.push(" AND al.normalized_title = ");
+    qb.push_bind(norm_title);
+    user.path_filter.push_sql(&mut qb, "mf");
+    qb.push(" GROUP BY al.id ORDER BY CASE WHEN al.id = ");
+    qb.push_bind(album_id);
+    qb.push(" THEN 0 ELSE 1 END ASC, track_count DESC, artist_name COLLATE NOCASE ASC");
+
+    let rows: Vec<AlbumDto> = qb.build_query_as().fetch_all(&db.read).await?;
+    Ok(Some(rows))
 }
 
 pub async fn get_album_detail(
@@ -876,7 +906,10 @@ pub async fn search_library_with_folder(
         "SELECT
             al.id,
             COALESCE(al.override_title, al.cached_title) AS title,
-            COALESCE(ar.override_name, ar.cached_name, '') AS artist_name,
+            CASE
+                WHEN al.is_compilation != 0 AND al.album_artist_id IS NULL THEN 'Various Artists'
+                ELSE COALESCE(ar.override_name, ar.cached_name, '')
+            END AS artist_name,
             COALESCE(NULLIF(TRIM(al.override_sort_name), ''), NULLIF(al.sort_name, ''), COALESCE(al.override_title, al.cached_title)) AS sort_name,
             COALESCE(SUM(t.stream_count), 0) AS stream_count
          FROM albums al

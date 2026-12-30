@@ -24,6 +24,7 @@
     onAlbumPlayNext,
     onAlbumPlayLast,
     onAlbumAddToPlaylist,
+    onMergeAlbums = null,
     onBulkPlayNext = null,
     onBulkPlayLast = null,
     onBulkAddToPlaylist = null,
@@ -59,6 +60,7 @@
     onAlbumPlayNext: () => void;
     onAlbumPlayLast: () => void;
     onAlbumAddToPlaylist: () => void;
+    onMergeAlbums?: (() => void) | null;
     onBulkPlayNext?: (() => void) | null;
     onBulkPlayLast?: (() => void) | null;
     onBulkAddToPlaylist?: (() => void) | null;
@@ -283,6 +285,12 @@
       <button onclick={() => { onOpenLogo(); onClose(); }}>
         <Icon name="image" size={15} />
         <span>Modify Logo</span>
+      </button>
+    {/if}
+    {#if kind === 'album' && onMergeAlbums}
+      <button onclick={() => { onMergeAlbums(); onClose(); }}>
+        <Icon name="copy" size={15} />
+        <span>Merge Albums</span>
       </button>
     {/if}
     {#if kind === 'album' || kind === 'artist'}

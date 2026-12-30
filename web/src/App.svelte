@@ -20,6 +20,7 @@
   import BulkDiscModal from './lib/modals/BulkDiscModal.svelte';
   import DeleteConfirmModal from './lib/modals/DeleteConfirmModal.svelte';
   import MergeConfirmModal from './lib/modals/MergeConfirmModal.svelte';
+  import MergeAlbumsModal from './lib/modals/MergeAlbumsModal.svelte';
   import ArtModal, { type ArtModalState } from './lib/modals/ArtModal.svelte';
   import ArtistLogoModal from './lib/modals/ArtistLogoModal.svelte';
   import TrackInfoModal from './lib/modals/TrackInfoModal.svelte';
@@ -164,6 +165,14 @@
     payload: Record<string, unknown>;
     merging: boolean;
   } | null>(null);
+  let mergeAlbumsModal = $state<{
+    albumId: number;
+    albumTitle: string;
+    candidates: AlbumDto[];
+    loading: boolean;
+    error: string | null;
+    merging: boolean;
+  } | null>(null);
   let encodingModal = $state<{ kind: 'track' | 'album'; id: number; encoding: string } | null>(null);
   let deleteModal = $state<{
     kind: 'track' | 'album';
@@ -248,6 +257,7 @@
         showPlaylistModal ||
         editModal ||
         mergeConfirmModal ||
+        mergeAlbumsModal ||
         artModal ||
         logoModal ||
         discModal ||
@@ -1911,6 +1921,64 @@
     }
   }
 
+  async function openMergeAlbumsModal(al: AlbumDto) {
+    mergeAlbumsModal = {
+      albumId: al.id,
+      albumTitle: al.title,
+      candidates: [],
+      loading: true,
+      error: null,
+      merging: false,
+    };
+    try {
+      const candidates = await api.albumMergeCandidates(al.id);
+      if (!mergeAlbumsModal || mergeAlbumsModal.albumId !== al.id) return;
+      mergeAlbumsModal = {
+        ...mergeAlbumsModal,
+        candidates,
+        loading: false,
+      };
+    } catch {
+      if (!mergeAlbumsModal || mergeAlbumsModal.albumId !== al.id) return;
+      mergeAlbumsModal = {
+        ...mergeAlbumsModal,
+        loading: false,
+        error: 'Failed to load albums with the same title.',
+      };
+    }
+  }
+
+  async function submitMergeAlbums(
+    targetAlbumId: number,
+    sourceAlbumIds: number[],
+    markAsCompilation: boolean,
+  ) {
+    if (!mergeAlbumsModal || mergeAlbumsModal.merging) return;
+    mergeAlbumsModal.merging = true;
+    try {
+      const res = await api.mergeAlbums(targetAlbumId, sourceAlbumIds, markAsCompilation);
+      mergeAlbumsModal = null;
+      if (res.merged_count > 0) {
+        showToast(
+          `Merged ${res.merged_count + 1} albums${res.is_compilation ? ' as compilation' : ''}`,
+        );
+      } else if (res.is_compilation) {
+        showToast('Marked album as compilation');
+      }
+      if (
+        currentScreen.kind === 'album' &&
+        sourceAlbumIds.includes(currentScreen.id)
+      ) {
+        navigate({ kind: 'album', id: targetAlbumId });
+      } else {
+        await loadScreenData(currentScreen);
+      }
+    } catch {
+      if (mergeAlbumsModal) mergeAlbumsModal.merging = false;
+      showToast('Failed to merge albums');
+    }
+  }
+
   function openDeleteModal(kind: 'track' | 'album', item: any) {
     deleteModal = {
       kind,
@@ -2178,7 +2246,11 @@
       preview: null,
     };
     try {
-      const preview = await api.previewTrackTwins(tracks.map((t) => t.id));
+      const scopeIds = currentVisibleTracks().map((t) => t.id);
+      const preview = await api.previewTrackTwins(
+        tracks.map((t) => t.id),
+        scopeIds.length > 0 ? scopeIds : undefined,
+      );
       if (pruneTwinsModal) {
         pruneTwinsModal = {
           ...pruneTwinsModal,
@@ -2861,6 +2933,7 @@
               showArtists={true}
               subSuffix={`${tr.album_title}${tr.year ? ` | ${tr.year}` : ''}`}
               onOpenArtist={(id) => navigate({ kind: 'artist', id })}
+              onOpenAlbum={(id) => navigate({ kind: 'album', id })}
               showFavorite={Boolean(uiConfig?.features.favorites)}
               showCheckbox={selectedTrackIds.size > 0}
               selected={selectedTrackIds.has(tr.id)}
@@ -4139,6 +4212,7 @@
         playlists = await api.playlists();
         showPlaylistModal = true;
       }}
+      onMergeAlbums={cm.kind === 'album' ? () => openMergeAlbumsModal(cm.item) : null}
       onEdit={() => openEditModal(cm.kind as any, cm.item)}
       onRescan={() => triggerEntityRescan(cm.kind as 'album' | 'artist', cm.item.id)}
       onRescanEncoding={() => {
@@ -4269,6 +4343,20 @@
       onConfirmMerge={confirmMerge}
       onKeepSeparate={mergeConfirmModal.entityType === 'album' ? keepAsSeparateVariant : null}
       onClose={() => (mergeConfirmModal = null)}
+    />
+  {/if}
+
+  <!-- Merge Albums Modal -->
+  {#if mergeAlbumsModal}
+    <MergeAlbumsModal
+      albumTitle={mergeAlbumsModal.albumTitle}
+      initialAlbumId={mergeAlbumsModal.albumId}
+      candidates={mergeAlbumsModal.candidates}
+      loading={mergeAlbumsModal.loading}
+      error={mergeAlbumsModal.error}
+      merging={mergeAlbumsModal.merging}
+      onSubmit={submitMergeAlbums}
+      onClose={() => (mergeAlbumsModal = null)}
     />
   {/if}
 

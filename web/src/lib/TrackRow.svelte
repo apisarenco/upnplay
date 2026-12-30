@@ -265,7 +265,7 @@
         {/each}
         {#if subSuffix}
           <span> | </span>
-          {#if onOpenAlbum && track.album_id != null && subSuffix === track.album_title}
+          {#if onOpenAlbum && track.album_id != null && (subSuffix === track.album_title || subSuffix.startsWith(`${track.album_title} | `))}
             <a
               class="row-artist-link"
               href={`/albums/${track.album_id}`}
@@ -274,7 +274,7 @@
                 e.stopPropagation();
                 onOpenAlbum(track.album_id!);
               }}
-            >{subSuffix}</a>
+            >{track.album_title}</a>{#if subSuffix.length > track.album_title.length}<span>{subSuffix.slice(track.album_title.length)}</span>{/if}
           {:else}
             <span>{subSuffix}</span>
           {/if}

@@ -331,6 +331,46 @@ pub async fn merge_albums(db: &Database, source_id: i64, target_id: i64) -> Resu
     Ok(())
 }
 
+/// Merges multiple `source_ids` albums into `target_id` in a single transaction.
+/// When `mark_as_compilation` is true, marks `target_id` as a compilation with
+/// `album_artist_id = NULL` (displayed as "Various Artists") while preserving each
+/// individual track's artist.
+pub async fn merge_albums_into_target(
+    db: &Database,
+    target_id: i64,
+    source_ids: &[i64],
+    mark_as_compilation: bool,
+) -> Result<usize> {
+    let mut tx = db.write.begin().await?;
+    let mut merged = 0usize;
+    let mut seen = HashSet::new();
+    seen.insert(target_id);
+
+    for &src_id in source_ids {
+        if !seen.insert(src_id) {
+            continue;
+        }
+        merge_albums_tx(&mut tx, src_id, target_id).await?;
+        merged += 1;
+    }
+
+    if mark_as_compilation {
+        sqlx::query(
+            "UPDATE albums
+             SET is_compilation = 1,
+                 album_artist_id = NULL,
+                 updated_at = datetime('now')
+             WHERE id = ?",
+        )
+        .bind(target_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    tx.commit().await?;
+    Ok(merged)
+}
+
 pub(crate) async fn merge_albums_tx(
     tx: &mut Transaction<'_, Sqlite>,
     source_id: i64,

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { artUrl, formatAlbumSub, type AlbumDto } from '../api';
+  import { artUrl, formatAlbumRowSub, type AlbumDto } from '../api';
   import Icon from '../Icon.svelte';
 
   let {
@@ -16,7 +16,7 @@
     onOpenMenu?: ((e: MouseEvent) => void) | null;
   } = $props();
 
-  const sub = $derived(formatAlbumSub(album));
+  const sub = $derived(formatAlbumRowSub(album));
   let imgFailed = $state(false);
   $effect(() => {
     const _id = album.art_id;

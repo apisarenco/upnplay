@@ -224,6 +224,11 @@ pub fn build_api_router_with_external(state: AppState, force_external: bool) -> 
             patch(admin::edit_album).delete(admin::delete_album),
         )
         .route(
+            "/api/admin/albums/{id}/merge-candidates",
+            get(admin::get_album_merge_candidates),
+        )
+        .route("/api/admin/albums/merge", post(admin::merge_albums_bulk))
+        .route(
             "/api/admin/albums/{id}/discs/{disc_number}",
             patch(admin::edit_album_disc),
         )

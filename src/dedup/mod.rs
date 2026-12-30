@@ -748,10 +748,13 @@ pub async fn prune_duplicate_group(
             mf.relative_path,
             mf.xxhash64,
             COALESCE(t.override_title, t.cached_title) AS title,
-            COALESCE(t.override_artist, t.cached_artist) AS artist,
-            COALESCE(t.override_album, t.cached_album) AS album,
-            COALESCE(t.override_album_artist, t.cached_album_artist) AS album_artist,
-            COALESCE(t.override_year, t.cached_year) AS year,
+            COALESCE(t.override_artist, ar.override_name, ar.cached_name, t.cached_artist) AS artist,
+            COALESCE(al.override_title, al.cached_title, t.override_album, t.cached_album) AS album,
+            CASE
+                WHEN al.is_compilation != 0 AND al.album_artist_id IS NULL THEN NULL
+                ELSE COALESCE(al_ar.override_name, al_ar.cached_name, t.override_album_artist, t.cached_album_artist)
+            END AS album_artist,
+            COALESCE(t.override_year, al.override_year, al.cached_year, t.cached_year) AS year,
             COALESCE(t.override_disc_number, t.cached_disc_number) AS disc_number,
             COALESCE(t.override_disc_subtitle, t.cached_disc_subtitle) AS disc_subtitle,
             COALESCE(t.override_track_number, t.cached_track_number) AS track_number,
@@ -759,6 +762,9 @@ pub async fn prune_duplicate_group(
          FROM duplicate_members dm
          JOIN tracks t ON t.id = dm.track_id
          JOIN media_files mf ON mf.id = t.media_file_id
+         LEFT JOIN artists ar ON ar.id = t.artist_id
+         LEFT JOIN albums al ON al.id = t.album_id
+         LEFT JOIN artists al_ar ON al_ar.id = al.album_artist_id
          WHERE dm.group_id = ? AND mf.is_placeholder = 0 AND mf.missing = 0",
     )
     .bind(group_id)

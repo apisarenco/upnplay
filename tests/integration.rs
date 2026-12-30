@@ -1999,3 +1999,356 @@ async fn placeholder_hard_link_semantics_on_prune_and_delete() {
 
     shutdown.cancel();
 }
+
+#[tokio::test]
+async fn merge_compilation_albums_and_preserve_across_rescan() {
+    let dir = tempdir().unwrap();
+    let media_dir = dir.path().join("media/PulpFiction");
+    std::fs::create_dir_all(&media_dir).unwrap();
+
+    // 3 soundtrack tracks with different artists, no Album Artist tag, sharing the same album title
+    for (fname, title, artist, track_no) in [
+        ("01.flac.upnplay", "Misirlou", "Dick Dale", 1),
+        ("02.flac.upnplay", "You Never Can Tell", "Chuck Berry", 2),
+        ("03.flac.upnplay", "Girl, You'll Be a Woman Soon", "Urge Overkill", 3),
+    ] {
+        let ph = PlaceholderFile {
+            version: 1,
+            target_media_folder_id: "main".into(),
+            target_relative_path: format!("src/{fname}"),
+            target_xxhash64: format!("h_{track_no}"),
+            title: title.into(),
+            artist: artist.into(),
+            album: "Pulp Fiction".into(),
+            album_artist: None,
+            year: Some(1994),
+            disc_number: Some(1),
+            disc_subtitle: None,
+            track_number: Some(track_no),
+        };
+        write_placeholder(&media_dir.join(fname), &ph).unwrap();
+    }
+
+    let mut cfg = AppConfig::default();
+    cfg.paths.db_path = dir.path().join("compilation.sqlite");
+    cfg.paths.media_folders = vec![MediaFolderConfig {
+        id: "main".into(),
+        path: dir.path().join("media"),
+    }];
+    cfg.users.push(UserConfig {
+        username: "admin".into(),
+        password: "secret".into(),
+        role: UserRole::Admin,
+        include_paths: Vec::new(),
+        exclude_paths: Vec::new(),
+        tabs: None,
+    });
+
+    let anon = CurrentUser::anonymous(&cfg);
+    let (app, db, shutdown) = test_app(cfg.clone()).await;
+    scan_all_folders(&db, &cfg).await.unwrap();
+
+    // Initially split into 3 separate 1-track albums sharing the same title
+    let initial_albums = upnplay::db::library::list_albums(&db, &anon, Some("title"), Some("asc"))
+        .await
+        .unwrap();
+    assert_eq!(initial_albums.len(), 3);
+    assert!(initial_albums.iter().all(|a| a.track_count == 1));
+
+    let login = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/login")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"username":"admin","password":"secret"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::NO_CONTENT);
+    let cookie = login
+        .headers()
+        .get_all(axum::http::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|s| s.starts_with("upnplay_session="))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    let target_id = initial_albums[0].id;
+    let source_ids: Vec<i64> = initial_albums[1..].iter().map(|a| a.id).collect();
+
+    // 1. GET merge-candidates returns all 3 albums sharing "Pulp Fiction"
+    let cand_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/admin/albums/{target_id}/merge-candidates"))
+                .header("cookie", &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cand_resp.status(), StatusCode::OK);
+    let cand_bytes = axum::body::to_bytes(cand_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let cand_json: serde_json::Value = serde_json::from_slice(&cand_bytes).unwrap();
+    assert_eq!(cand_json.as_array().unwrap().len(), 3);
+    assert_eq!(cand_json[0]["id"].as_i64(), Some(target_id));
+
+    // 2. POST /api/admin/albums/merge merges all 3 into one compilation album
+    let merge_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/albums/merge")
+                .header("content-type", "application/json")
+                .header("cookie", &cookie)
+                .body(Body::from(
+                    serde_json::json!({
+                        "target_album_id": target_id,
+                        "source_album_ids": source_ids,
+                        "mark_as_compilation": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(merge_resp.status(), StatusCode::OK);
+
+    let after_albums = upnplay::db::library::list_albums(&db, &anon, Some("title"), Some("asc"))
+        .await
+        .unwrap();
+    assert_eq!(after_albums.len(), 1);
+    assert_eq!(after_albums[0].id, target_id);
+    assert_eq!(after_albums[0].track_count, 3);
+    assert!(after_albums[0].is_compilation);
+    assert_eq!(after_albums[0].artist_id, None);
+    assert_eq!(after_albums[0].artist_name, "Various Artists");
+
+    // Each track retains its own individual artist
+    let detail = upnplay::db::library::get_album_detail(&db, &anon, target_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let track_artists: std::collections::HashSet<&str> =
+        detail.tracks.iter().map(|t| t.artist_name.as_str()).collect();
+    assert!(track_artists.contains("Dick Dale"));
+    assert!(track_artists.contains("Chuck Berry"));
+    assert!(track_artists.contains("Urge Overkill"));
+
+    // 3. Re-scanning the library preserves the merged compilation album (does NOT re-split!)
+    scan_all_folders(&db, &cfg).await.unwrap();
+    let rescan_albums = upnplay::db::library::list_albums(&db, &anon, Some("title"), Some("asc"))
+        .await
+        .unwrap();
+    assert_eq!(rescan_albums.len(), 1);
+    assert_eq!(rescan_albums[0].track_count, 3);
+    assert!(rescan_albums[0].is_compilation);
+    assert_eq!(rescan_albums[0].artist_name, "Various Artists");
+
+    shutdown.cancel();
+}
+
+#[tokio::test]
+async fn pruning_file_duplicate_to_another_album_keeps_track_in_album_across_rescan() {
+    let dir = tempdir().unwrap();
+    let media_dir = dir.path().join("media");
+    let trash_dir = dir.path().join("trash");
+    std::fs::create_dir_all(media_dir.join("AlbumA")).unwrap();
+    std::fs::create_dir_all(media_dir.join("AlbumB")).unwrap();
+
+    let file_a = media_dir.join("AlbumA/01 - Track.mp3");
+    let file_b = media_dir.join("AlbumB/01 - Track.flac");
+    std::fs::write(&file_a, b"lossy-copy").unwrap();
+    std::fs::write(&file_b, b"lossless-canonical").unwrap();
+
+    let mut cfg = AppConfig::default();
+    cfg.paths.db_path = dir.path().join("dedup_keep_in_album.sqlite");
+    cfg.paths.trash_dir = trash_dir;
+    cfg.paths.media_folders = vec![MediaFolderConfig {
+        id: "main".into(),
+        path: media_dir.clone(),
+    }];
+    cfg.users.push(UserConfig {
+        username: "admin".into(),
+        password: "secret".into(),
+        role: UserRole::Admin,
+        include_paths: Vec::new(),
+        exclude_paths: Vec::new(),
+        tabs: None,
+    });
+
+    let anon = CurrentUser::anonymous(&cfg);
+    let (app, db, shutdown) = test_app(cfg.clone()).await;
+
+    let ar_id: i64 = sqlx::query_scalar(
+        "INSERT INTO artists (cached_name, normalized_name) VALUES ('Band X', 'band x') RETURNING id",
+    )
+    .fetch_one(&db.write)
+    .await
+    .unwrap();
+    // Album A has an edited override title and is a compilation/variant; track's cached_album differs
+    let album_a: i64 = sqlx::query_scalar(
+        "INSERT INTO albums (album_artist_id, cached_title, override_title, normalized_title, is_compilation)
+         VALUES (NULL, 'Raw Comp', 'Movie Soundtrack', 'movie soundtrack', 1) RETURNING id",
+    )
+    .fetch_one(&db.write)
+    .await
+    .unwrap();
+    let album_b: i64 = sqlx::query_scalar(
+        "INSERT INTO albums (album_artist_id, cached_title, normalized_title)
+         VALUES (?, 'Studio Album', 'studio album') RETURNING id",
+    )
+    .bind(ar_id)
+    .fetch_one(&db.write)
+    .await
+    .unwrap();
+
+    let mf_a: i64 = sqlx::query_scalar(
+        "INSERT INTO media_files (media_folder_id, relative_path, is_placeholder, size_bytes, xxhash64, codec, duration_ms)
+         VALUES ('main', 'AlbumA/01 - Track.mp3', 0, 10, 'hash_a', 'mp3', 200000) RETURNING id",
+    )
+    .fetch_one(&db.write)
+    .await
+    .unwrap();
+    let mf_b: i64 = sqlx::query_scalar(
+        "INSERT INTO media_files (media_folder_id, relative_path, is_placeholder, size_bytes, xxhash64, codec, duration_ms)
+         VALUES ('main', 'AlbumB/01 - Track.flac', 0, 18, 'hash_b', 'flac', 200000) RETURNING id",
+    )
+    .fetch_one(&db.write)
+    .await
+    .unwrap();
+
+    let t_a: i64 = sqlx::query_scalar(
+        "INSERT INTO tracks (media_file_id, artist_id, album_id, cached_title, cached_artist, cached_album)
+         VALUES (?, ?, ?, 'Hit Song', 'Band X', 'Stale Tag Album') RETURNING id",
+    )
+    .bind(mf_a)
+    .bind(ar_id)
+    .bind(album_a)
+    .fetch_one(&db.write)
+    .await
+    .unwrap();
+    let t_b: i64 = sqlx::query_scalar(
+        "INSERT INTO tracks (media_file_id, artist_id, album_id, cached_title, cached_artist, cached_album)
+         VALUES (?, ?, ?, 'Hit Song', 'Band X', 'Studio Album') RETURNING id",
+    )
+    .bind(mf_b)
+    .bind(ar_id)
+    .bind(album_b)
+    .fetch_one(&db.write)
+    .await
+    .unwrap();
+
+    let gid: i64 = sqlx::query_scalar(
+        "INSERT INTO duplicate_groups (status, winner_track_id, similarity_score) VALUES ('weak', ?, 1.0) RETURNING id",
+    )
+    .bind(t_b)
+    .fetch_one(&db.write)
+    .await
+    .unwrap();
+    for tid in [t_a, t_b] {
+        sqlx::query("INSERT INTO duplicate_members (group_id, track_id) VALUES (?, ?)")
+            .bind(gid)
+            .bind(tid)
+            .execute(&db.write)
+            .await
+            .unwrap();
+    }
+
+    let login = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/login")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"username":"admin","password":"secret"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::NO_CONTENT);
+    let cookie = login
+        .headers()
+        .get_all(axum::http::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|s| s.starts_with("upnplay_session="))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // Prune duplicate choosing t_b (in Album B, NOT in Album A) as the canonical file
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/admin/duplicates/{gid}/prune"))
+                .header("content-type", "application/json")
+                .header("cookie", &cookie)
+                .body(Body::from(
+                    serde_json::json!({ "winner_track_id": t_b }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    // 1. Track t_a MUST remain in Album A as a linked placeholder
+    let detail_before = upnplay::db::library::get_album_detail(&db, &anon, album_a)
+        .await
+        .unwrap()
+        .expect("Album A must still exist");
+    assert_eq!(detail_before.tracks.len(), 1);
+    assert_eq!(detail_before.tracks[0].id, t_a);
+    assert!(detail_before.tracks[0].is_placeholder);
+    assert!(!detail_before.tracks[0].dangling);
+
+    // Written .upnplay file must reflect the true effective album title ("Movie Soundtrack")
+    let ph_path = media_dir.join("AlbumA/01 - Track.mp3.upnplay");
+    let ph = upnplay::scanner::placeholder::read_placeholder(&ph_path).unwrap();
+    assert_eq!(ph.album, "Movie Soundtrack");
+    assert_eq!(ph.target_relative_path, "AlbumB/01 - Track.flac");
+
+    // 2. Simulate inotify/rescan running scan_placeholder_file on the newly created .upnplay
+    upnplay::scanner::scan_placeholder_file(
+        &db,
+        "main",
+        "AlbumA/01 - Track.mp3.upnplay",
+        &ph_path,
+    )
+    .await
+    .unwrap();
+
+    let detail_after = upnplay::db::library::get_album_detail(&db, &anon, album_a)
+        .await
+        .unwrap()
+        .expect("Album A must still exist after rescan");
+    assert_eq!(
+        detail_after.tracks.len(),
+        1,
+        "track must NOT disappear from Album A after rescan"
+    );
+    assert_eq!(detail_after.tracks[0].id, t_a);
+    assert!(detail_after.tracks[0].is_placeholder);
+    assert!(!detail_after.tracks[0].dangling);
+
+    shutdown.cancel();
+}
