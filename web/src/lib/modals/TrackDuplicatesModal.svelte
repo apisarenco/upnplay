@@ -105,7 +105,11 @@
               class="circle-btn sm dup-play-btn"
               class:active={isThisPlaying}
               aria-label={isThisPlaying ? `Pause ${m.title}` : `Play ${m.title}`}
-              title={isThisPlaying ? 'Pause' : 'Play (matches current position)'}
+              title={isThisPlaying
+                ? 'Pause'
+                : m.is_placeholder && m.trash_exists
+                  ? 'Play trashed original (matches current position)'
+                  : 'Play (matches current position)'}
               onclick={() => onTogglePreview(m, groupIds)}
             >
               <Icon name={isThisPlaying ? 'pause' : 'play'} size={14} />

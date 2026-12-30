@@ -2352,3 +2352,292 @@ async fn pruning_file_duplicate_to_another_album_keeps_track_in_album_across_res
 
     shutdown.cancel();
 }
+
+#[tokio::test]
+async fn duplicate_trash_stream_and_restore_preserves_high_quality_copy() {
+    let dir = tempdir().unwrap();
+    let media_dir = dir.path().join("media");
+    let trash_dir = dir.path().join("trash");
+    std::fs::create_dir_all(&media_dir).unwrap();
+
+    let low_bytes = b"LOW-QUALITY-MP3-BYTES";
+    let high_bytes = b"HIGH-QUALITY-FLAC-BYTES-LOSSLESS";
+    let low_path = media_dir.join("low.mp3");
+    let high_path = media_dir.join("high.flac");
+    std::fs::write(&low_path, low_bytes).unwrap();
+    std::fs::write(&high_path, high_bytes).unwrap();
+
+    let mut cfg = AppConfig::default();
+    cfg.paths.db_path = dir.path().join("trash_restore.sqlite");
+    cfg.paths.trash_dir = trash_dir;
+    cfg.paths.media_folders = vec![MediaFolderConfig {
+        id: "main".into(),
+        path: media_dir.clone(),
+    }];
+    cfg.users.push(UserConfig {
+        username: "admin".into(),
+        password: "secret".into(),
+        role: UserRole::Admin,
+        include_paths: Vec::new(),
+        exclude_paths: Vec::new(),
+        tabs: None,
+    });
+
+    let (app, db, shutdown) = test_app(cfg).await;
+
+    let ar_id: i64 = sqlx::query_scalar(
+        "INSERT INTO artists (cached_name, normalized_name) VALUES ('Artist Q', 'artist q') RETURNING id",
+    )
+    .fetch_one(&db.write)
+    .await
+    .unwrap();
+    let al_id: i64 = sqlx::query_scalar(
+        "INSERT INTO albums (album_artist_id, cached_title, normalized_title) VALUES (?, 'Album Q', 'album q') RETURNING id",
+    )
+    .bind(ar_id)
+    .fetch_one(&db.write)
+    .await
+    .unwrap();
+
+    let mf_low: i64 = sqlx::query_scalar(
+        "INSERT INTO media_files (media_folder_id, relative_path, is_placeholder, size_bytes, xxhash64, codec, bitrate_kbps, duration_ms)
+         VALUES ('main', 'low.mp3', 0, ?, 'h_low', 'mp3', 128, 180000) RETURNING id",
+    )
+    .bind(low_bytes.len() as i64)
+    .fetch_one(&db.write)
+    .await
+    .unwrap();
+    let mf_high: i64 = sqlx::query_scalar(
+        "INSERT INTO media_files (media_folder_id, relative_path, is_placeholder, size_bytes, xxhash64, codec, sample_rate, bit_depth, duration_ms)
+         VALUES ('main', 'high.flac', 0, ?, 'h_high', 'flac', 44100, 16, 180000) RETURNING id",
+    )
+    .bind(high_bytes.len() as i64)
+    .fetch_one(&db.write)
+    .await
+    .unwrap();
+
+    let t_low: i64 = sqlx::query_scalar(
+        "INSERT INTO tracks (media_file_id, artist_id, album_id, cached_title, cached_artist, cached_album)
+         VALUES (?, ?, ?, 'Song Q', 'Artist Q', 'Album Q') RETURNING id",
+    )
+    .bind(mf_low)
+    .bind(ar_id)
+    .bind(al_id)
+    .fetch_one(&db.write)
+    .await
+    .unwrap();
+    let t_high: i64 = sqlx::query_scalar(
+        "INSERT INTO tracks (media_file_id, artist_id, album_id, cached_title, cached_artist, cached_album)
+         VALUES (?, ?, ?, 'Song Q', 'Artist Q', 'Album Q') RETURNING id",
+    )
+    .bind(mf_high)
+    .bind(ar_id)
+    .bind(al_id)
+    .fetch_one(&db.write)
+    .await
+    .unwrap();
+
+    let gid: i64 = sqlx::query_scalar(
+        "INSERT INTO duplicate_groups (status, winner_track_id, similarity_score) VALUES ('weak', ?, 1.0) RETURNING id",
+    )
+    .bind(t_high)
+    .fetch_one(&db.write)
+    .await
+    .unwrap();
+    for tid in [t_low, t_high] {
+        sqlx::query("INSERT INTO duplicate_members (group_id, track_id) VALUES (?, ?)")
+            .bind(gid)
+            .bind(tid)
+            .execute(&db.write)
+            .await
+            .unwrap();
+    }
+
+    let login = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/login")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"username":"admin","password":"secret"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let cookie = login
+        .headers()
+        .get_all(axum::http::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|s| s.starts_with("upnplay_session="))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // 1. Accidentally pick low.mp3 as canonical -> high.flac moves to Trash
+    let prune_wrong = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/admin/duplicates/{gid}/prune"))
+                .header("content-type", "application/json")
+                .header("cookie", &cookie)
+                .body(Body::from(
+                    serde_json::json!({ "winner_track_id": t_low }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(prune_wrong.status(), StatusCode::NO_CONTENT);
+    assert!(!high_path.exists());
+    assert!(media_dir.join("high.flac.upnplay").exists());
+
+    // Simulate scan_placeholder_file overwriting placeholder codec with target's 'mp3'
+    sqlx::query("UPDATE media_files SET codec = 'mp3' WHERE id = ?")
+        .bind(mf_high)
+        .execute(&db.write)
+        .await
+        .unwrap();
+
+    // Duplicates view must still report the trashed original's own format ('flac'), not 'mp3'
+    let dup_view_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/admin/tracks/{t_high}/duplicates"))
+                .header("cookie", &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dup_view_resp.status(), StatusCode::OK);
+    let dup_view_bytes = axum::body::to_bytes(dup_view_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let dup_groups: serde_json::Value = serde_json::from_slice(&dup_view_bytes).unwrap();
+    let high_member = dup_groups[0]["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["track_id"].as_i64() == Some(t_high))
+        .unwrap();
+    assert_eq!(high_member["codec"].as_str(), Some("flac"));
+    assert_eq!(high_member["trash_exists"].as_bool(), Some(true));
+
+    // 2. Previewing trashed high.flac via /api/admin/tracks/{t_high}/trash-stream returns HIGH-QUALITY bytes,
+    //    while normal /stream/{t_high} returns canonical LOW-QUALITY bytes.
+    let trash_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/api/admin/tracks/{t_high}/trash-stream"))
+                .header("cookie", &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(trash_resp.status(), StatusCode::OK);
+    let trash_body = axum::body::to_bytes(trash_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(trash_body.as_ref(), high_bytes);
+
+    let live_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/stream/{t_high}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(live_resp.status(), StatusCode::OK);
+    let live_body = axum::body::to_bytes(live_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(live_body.as_ref(), low_bytes);
+
+    // 3. Restore high.flac from Trash -> original high.flac bytes & codec='flac' restored, group re-opened ('weak')
+    let restore_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/admin/duplicates/{gid}/members/{t_high}/restore"))
+                .header("cookie", &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(restore_resp.status(), StatusCode::NO_CONTENT);
+    assert!(high_path.exists());
+    assert_eq!(std::fs::read(&high_path).unwrap(), high_bytes);
+
+    let (restored_is_ph, restored_codec): (i64, String) =
+        sqlx::query_as("SELECT is_placeholder, codec FROM media_files WHERE id = ?")
+            .bind(mf_high)
+            .fetch_one(&db.read)
+            .await
+            .unwrap();
+    assert_eq!(restored_is_ph, 0);
+    assert_eq!(restored_codec, "flac");
+
+    let status_after_restore: String =
+        sqlx::query_scalar("SELECT status FROM duplicate_groups WHERE id = ?")
+            .bind(gid)
+            .fetch_one(&db.read)
+            .await
+            .unwrap();
+    assert_eq!(status_after_restore, "weak");
+
+    // 4. Now correctly pick high.flac as canonical -> low.mp3 links to high.flac
+    let prune_right = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/admin/duplicates/{gid}/prune"))
+                .header("content-type", "application/json")
+                .header("cookie", &cookie)
+                .body(Body::from(
+                    serde_json::json!({ "winner_track_id": t_high }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(prune_right.status(), StatusCode::NO_CONTENT);
+    assert!(high_path.exists());
+    assert_eq!(std::fs::read(&high_path).unwrap(), high_bytes);
+
+    let final_stream = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/stream/{t_low}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(final_stream.status(), StatusCode::OK);
+    let final_body = axum::body::to_bytes(final_stream.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(final_body.as_ref(), high_bytes);
+
+    shutdown.cancel();
+}

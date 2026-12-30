@@ -660,17 +660,60 @@ async fn fetch_group_members(
     Ok(members
         .into_iter()
         .map(|m| {
-            let trash_exists = if m.is_placeholder {
+            let trashed_path = if m.is_placeholder {
                 if let (Some(td), Some(orig_rel)) =
                     (trash_dir, m.relative_path.strip_suffix(".upnplay"))
                 {
-                    find_trashed_file(td, &m.media_folder_id, orig_rel).is_some()
+                    find_trashed_file(td, &m.media_folder_id, orig_rel)
                 } else {
-                    false
+                    None
                 }
             } else {
-                false
+                None
             };
+            let trash_exists = trashed_path.is_some();
+
+            // For trashed placeholders, display the trashed original file's own format/bitrate/etc.
+            // rather than the canonical target's technical metadata.
+            let (codec, sample_rate, bit_depth, bitrate_kbps, duration_ms) =
+                if let Some(ref tp) = trashed_path {
+                    let orig_rel = m
+                        .relative_path
+                        .strip_suffix(".upnplay")
+                        .unwrap_or(&m.relative_path);
+                    let fallback_codec = crate::scanner::codec::AudioFormat::from_path(
+                        Path::new(orig_rel),
+                    )
+                    .map(|f| f.as_str().to_string())
+                    .unwrap_or_else(|| m.codec.clone());
+
+                    if let Ok(probed) = crate::scanner::tags::read_tags(tp, Some(orig_rel), None) {
+                        (
+                            probed.format.as_str().to_string(),
+                            probed.sample_rate.map(i64::from),
+                            probed.bit_depth.map(i64::from),
+                            probed.bitrate_kbps.map(i64::from),
+                            probed.duration_ms,
+                        )
+                    } else {
+                        (
+                            fallback_codec,
+                            m.sample_rate,
+                            m.bit_depth,
+                            m.bitrate_kbps,
+                            m.duration_ms,
+                        )
+                    }
+                } else {
+                    (
+                        m.codec,
+                        m.sample_rate,
+                        m.bit_depth,
+                        m.bitrate_kbps,
+                        m.duration_ms,
+                    )
+                };
+
             DuplicateMemberDto {
                 track_id: m.track_id,
                 title: m.title,
@@ -680,11 +723,11 @@ async fn fetch_group_members(
                 album: m.album,
                 relative_path: m.relative_path,
                 media_folder_id: m.media_folder_id,
-                codec: m.codec,
-                sample_rate: m.sample_rate,
-                bit_depth: m.bit_depth,
-                bitrate_kbps: m.bitrate_kbps,
-                duration_ms: m.duration_ms,
+                codec,
+                sample_rate,
+                bit_depth,
+                bitrate_kbps,
+                duration_ms,
                 quality_tier: m.quality_tier,
                 metadata_score: m.metadata_score,
                 plugin_match_count: m.plugin_match_count,
@@ -888,25 +931,38 @@ pub async fn prune_duplicate_group(
     Ok(pruned_count)
 }
 
-fn find_trashed_file(trash_dir: &Path, media_folder_id: &str, original_rel: &str) -> Option<PathBuf> {
+pub fn find_trashed_file(
+    trash_dir: &Path,
+    media_folder_id: &str,
+    original_rel: &str,
+) -> Option<PathBuf> {
     let base = trash_dir.join(media_folder_id).join(original_rel);
+    let mut matches: Vec<PathBuf> = Vec::new();
     if base.is_file() {
-        return Some(base);
+        matches.push(base.clone());
     }
-    let parent = base.parent()?;
-    let file_name = base.file_name()?.to_str()?;
-    let prefix = format!("{file_name}.");
-    let mut matches: Vec<PathBuf> = std::fs::read_dir(parent)
-        .ok()?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| {
-            p.is_file()
-                && p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with(&prefix))
-        })
-        .collect();
-    matches.sort();
+    if let (Some(parent), Some(file_name)) = (base.parent(), base.file_name().and_then(|n| n.to_str()))
+    {
+        let prefix = format!("{file_name}.");
+        if let Ok(entries) = std::fs::read_dir(parent) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with(&prefix))
+                {
+                    matches.push(p);
+                }
+            }
+        }
+    }
+    // Prefer the most recently modified trashed copy (breaking ties by filename descending)
+    matches.sort_by(|a, b| {
+        let ma = std::fs::metadata(a).and_then(|m| m.modified()).ok();
+        let mb = std::fs::metadata(b).and_then(|m| m.modified()).ok();
+        ma.cmp(&mb).then_with(|| a.cmp(b))
+    });
     matches.pop()
 }
 
@@ -958,6 +1014,22 @@ pub async fn restore_duplicate_member(
         .unwrap_or((0, 0, 0));
     let hash = crate::scanner::hash::xxhash64_file(&dest_abs).ok();
 
+    // Re-probe the restored audio file so codec, bitrate, sample_rate, bit_depth,
+    // duration_ms, and quality_tier reflect the actual restored file rather than
+    // the canonical target's technical metadata.
+    let probed = crate::scanner::tags::read_tags(&dest_abs, Some(&orig_rel), None).ok();
+    let codec = probed
+        .as_ref()
+        .map(|p| p.format.as_str().to_string())
+        .or_else(|| {
+            crate::scanner::codec::AudioFormat::from_path(&dest_abs)
+                .map(|f| f.as_str().to_string())
+        });
+    let sample_rate = probed.as_ref().and_then(|p| p.sample_rate.map(i64::from));
+    let bit_depth = probed.as_ref().and_then(|p| p.bit_depth.map(i64::from));
+    let bitrate_kbps = probed.as_ref().and_then(|p| p.bitrate_kbps.map(i64::from));
+    let duration_ms = probed.as_ref().map(|p| p.duration_ms);
+
     sqlx::query(
         "UPDATE media_files
          SET relative_path = ?, is_placeholder = 0,
@@ -965,6 +1037,11 @@ pub async fn restore_duplicate_member(
              target_relative_path = NULL, target_xxhash64 = NULL,
              dangling = 0, size_bytes = ?, mtime_ns = ?, inode = ?,
              xxhash64 = COALESCE(?, xxhash64),
+             codec = COALESCE(?, codec),
+             sample_rate = CASE WHEN ? THEN ? ELSE sample_rate END,
+             bit_depth = CASE WHEN ? THEN ? ELSE bit_depth END,
+             bitrate_kbps = CASE WHEN ? THEN ? ELSE bitrate_kbps END,
+             duration_ms = COALESCE(?, duration_ms),
              updated_at = datetime('now')
          WHERE id = ?",
     )
@@ -973,13 +1050,54 @@ pub async fn restore_duplicate_member(
     .bind(mtime_ns)
     .bind(inode)
     .bind(hash)
+    .bind(&codec)
+    .bind(probed.is_some())
+    .bind(sample_rate)
+    .bind(probed.is_some())
+    .bind(bit_depth)
+    .bind(probed.is_some())
+    .bind(bitrate_kbps)
+    .bind(duration_ms)
     .bind(media_file_id)
     .execute(&db.write)
     .await?;
 
-    sqlx::query(
-        "UPDATE duplicate_groups SET status = 'dismissed', updated_at = datetime('now') WHERE id = ?",
+    if let Some(ref p) = probed {
+        let quality_tier = crate::scanner::codec::compute_quality_tier_rank(
+            &p.format,
+            p.sample_rate,
+            p.bit_depth,
+            &cfg.deduplication.quality_tiers,
+        );
+        sqlx::query(
+            "UPDATE tracks
+             SET quality_tier = ?, updated_at = datetime('now')
+             WHERE id = ?",
+        )
+        .bind(quality_tier)
+        .bind(track_id)
+        .execute(&db.write)
+        .await?;
+    }
+
+    // Re-open the duplicate group as active ('weak') when >=2 physical copies now exist,
+    // so the user can immediately choose the restored copy as canonical if desired.
+    let active_physical: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)
+         FROM duplicate_members dm
+         JOIN tracks t ON t.id = dm.track_id
+         JOIN media_files mf ON mf.id = t.media_file_id
+         WHERE dm.group_id = ? AND mf.is_placeholder = 0 AND mf.missing = 0",
     )
+    .bind(group_id)
+    .fetch_one(&db.read)
+    .await?;
+    let next_status = if active_physical >= 2 { "weak" } else { "dismissed" };
+
+    sqlx::query(
+        "UPDATE duplicate_groups SET status = ?, updated_at = datetime('now') WHERE id = ?",
+    )
+    .bind(next_status)
     .bind(group_id)
     .execute(&db.write)
     .await?;

@@ -420,7 +420,34 @@ async fn query_track(client: &reqwest::Client, payload: &Value) -> Result<Value>
                 && !a.eq_ignore_ascii_case("various artists")
         });
 
-    for search_type in ["master", "release"] {
+    let extract_year = |r: &Value| -> Option<i32> {
+        r.get("year")
+            .and_then(|v| {
+                v.as_i64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+            })
+            .filter(|&y| y > 0)
+            .map(|y| y as i32)
+    };
+    let is_studio_album = |r: &Value| -> bool {
+        let formats = r
+            .get("format")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|f| f.as_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        formats.iter().any(|f| f == "album") && !formats.iter().any(|f| f == "compilation")
+    };
+
+    // Query both master and release sorted by year ascending, preferring studio albums
+    // with the earliest release year.
+    let mut best: Option<(bool, i32, u8, String, Option<i32>, Option<String>)> = None;
+
+    for (type_rank, search_type) in ["master", "release"].iter().enumerate() {
         let mut url = url::Url::parse("https://api.discogs.com/database/search")?;
         {
             let mut q = url.query_pairs_mut();
@@ -429,7 +456,9 @@ async fn query_track(client: &reqwest::Client, payload: &Value) -> Result<Value>
             if let Some(ar) = artist {
                 q.append_pair("artist", ar);
             }
-            q.append_pair("per_page", "10");
+            q.append_pair("sort", "year");
+            q.append_pair("sort_order", "asc");
+            q.append_pair("per_page", "50");
         }
 
         let Some(body) = get_json(client, url.as_str()).await? else {
@@ -438,79 +467,55 @@ async fn query_track(client: &reqwest::Client, payload: &Value) -> Result<Value>
         let Some(results) = body.get("results").and_then(|v| v.as_array()) else {
             continue;
         };
-        if results.is_empty() {
-            continue;
-        }
 
-        // Prefer studio albums over compilations/singles, and pick the earliest release year.
-        let extract_year = |r: &Value| -> Option<i32> {
-            r.get("year")
-                .and_then(|v| {
-                    v.as_i64()
-                        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
-                })
-                .filter(|&y| y > 0)
-                .map(|y| y as i32)
-        };
-        let is_studio_album = |r: &Value| -> bool {
-            let formats = r
-                .get("format")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|f| f.as_str())
-                        .map(|s| s.to_ascii_lowercase())
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            formats.iter().any(|f| f == "album") && !formats.iter().any(|f| f == "compilation")
-        };
+        for r in results {
+            let raw_title = r
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            let album_title = extract_album_from_discogs_search_title(raw_title);
+            if album_title.is_empty() {
+                continue;
+            }
+            let year = extract_year(r);
+            let studio = is_studio_album(r);
+            let permalink = r
+                .get("uri")
+                .and_then(|v| v.as_str())
+                .map(|u| {
+                    if u.starts_with("http://") || u.starts_with("https://") {
+                        u.to_string()
+                    } else {
+                        format!("https://www.discogs.com{u}")
+                    }
+                });
 
-        let studio: Vec<&Value> = results.iter().filter(|r| is_studio_album(r)).collect();
-        let pool: Vec<&Value> = if !studio.is_empty() {
-            studio
-        } else {
-            results.iter().collect()
-        };
-
-        let chosen = pool
-            .into_iter()
-            .min_by_key(|r| extract_year(r).unwrap_or(i32::MAX));
-
-        let Some(chosen) = chosen else {
-            continue;
-        };
-
-        let raw_title = chosen
-            .get("title")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .unwrap_or("");
-        let album_title = extract_album_from_discogs_search_title(raw_title);
-        if album_title.is_empty() {
-            continue;
-        }
-
-        let year = chosen
-            .get("year")
-            .and_then(|v| {
-                v.as_i64()
-                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
-            })
-            .filter(|&y| y > 0)
-            .map(|y| y as i32);
-
-        let permalink = chosen
-            .get("uri")
-            .and_then(|v| v.as_str())
-            .map(|u| {
-                if u.starts_with("http://") || u.starts_with("https://") {
-                    u.to_string()
-                } else {
-                    format!("https://www.discogs.com{u}")
+            // Rank key (smaller is better):
+            // 1. studio album (false < true negated => !studio: 0 for studio, 1 for non-studio)
+            // 2. earliest known year (i32::MAX if missing)
+            // 3. prefer master (0) over release (1) on ties
+            let cand_key = (!studio, year.unwrap_or(i32::MAX), type_rank as u8);
+            let replace = match &best {
+                None => true,
+                Some((b_not_studio, b_year, b_rank, _, _, _)) => {
+                    cand_key < (*b_not_studio, *b_year, *b_rank)
                 }
-            });
+            };
+            if replace {
+                best = Some((
+                    cand_key.0,
+                    cand_key.1,
+                    cand_key.2,
+                    album_title,
+                    year,
+                    permalink,
+                ));
+            }
+        }
+    }
 
+    if let Some((_, _, _, album_title, year, permalink)) = best {
         return Ok(json!({
             "matched": true,
             "title": album_title,

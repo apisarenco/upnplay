@@ -658,11 +658,14 @@
   }
 
   // Dual Playback Engine (Browser HTML5 Audio + UPnP Control Point)
+  let activeStreamMode = $state<'normal' | 'trash'>('normal');
+
   async function startQueue(
     list: TrackDto[],
     startIdx = 0,
     shuffle = false,
     startAtSeconds?: number,
+    streamUrlOverride?: string,
   ) {
     if (!list.length) return;
     let items = [...list];
@@ -676,13 +679,14 @@
     queue = items;
     queueIndex = startIdx;
     scrobbledTrackId = null;
+    activeStreamMode = streamUrlOverride?.includes('/trash-stream') ? 'trash' : 'normal';
 
     const targetStart =
       typeof startAtSeconds === 'number' && Number.isFinite(startAtSeconds) && startAtSeconds > 0
         ? Math.min(startAtSeconds, Math.max(0, items[startIdx].duration_ms / 1000 - 0.5))
         : 0;
 
-    if (activeRendererId) {
+    if (activeRendererId && !streamUrlOverride?.includes('/trash-stream')) {
       audioEl?.pause();
       pendingSeekTime = null;
       await api.castPlayQueue(
@@ -699,7 +703,7 @@
       updateMediaSession(items[startIdx]);
     } else if (audioEl) {
       pendingSeekTime = targetStart > 0 ? targetStart : null;
-      audioEl.src = `/stream/${items[startIdx].id}`;
+      audioEl.src = streamUrlOverride ?? `/stream/${items[startIdx].id}`;
       currentTime = targetStart;
       duration = items[startIdx].duration_ms / 1000;
       await audioEl.play();
@@ -814,7 +818,9 @@
   }
 
   async function togglePreviewDuplicate(m: DuplicateMemberDto, groupMemberIds: number[] = []) {
-    if (currentTrack?.id === m.track_id) {
+    const wantsTrash = Boolean(m.is_placeholder && m.trash_exists);
+    const desiredMode: 'normal' | 'trash' = wantsTrash ? 'trash' : 'normal';
+    if (currentTrack?.id === m.track_id && activeStreamMode === desiredMode) {
       await togglePlayPause();
       return;
     }
@@ -854,7 +860,10 @@
       has_duplicates: true,
       has_cleared_duplicates: false,
     };
-    await startQueue([previewTrack], 0, false, startAt);
+    const streamUrl = wantsTrash
+      ? `/api/admin/tracks/${m.track_id}/trash-stream?v=${Date.now()}`
+      : `/stream/${m.track_id}?v=${Date.now()}`;
+    await startQueue([previewTrack], 0, false, startAt, streamUrl);
   }
 
   async function openTrackDuplicatesModal(track: TrackDto) {

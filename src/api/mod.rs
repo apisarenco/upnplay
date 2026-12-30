@@ -220,6 +220,10 @@ pub fn build_api_router_with_external(state: AppState, force_external: bool) -> 
             patch(admin::edit_track).delete(admin::delete_track),
         )
         .route(
+            "/api/admin/tracks/{id}/trash-stream",
+            get(stream::stream_trashed_track),
+        )
+        .route(
             "/api/admin/albums/{id}",
             patch(admin::edit_album).delete(admin::delete_album),
         )
