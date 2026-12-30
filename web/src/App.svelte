@@ -4306,6 +4306,8 @@
       tracks={bulkRenameTracks}
       onDone={async (count) => {
         bulkRenameTracks = null;
+        selectedTrackIds = new Set();
+        lastSelectedTrackId = null;
         showToast(`Renamed ${count} track${count === 1 ? '' : 's'}`);
         await loadScreenData(currentScreen, { preserveExisting: true });
         await loadTabData();
