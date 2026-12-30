@@ -1,8 +1,10 @@
 use crate::api::CurrentUser;
+use crate::config::{SearchConfig, SearchFolder};
 use crate::db::Database;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use sqlx::{QueryBuilder, Sqlite};
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct ArtistDto {
@@ -675,69 +677,374 @@ pub async fn list_playlists(
         .await?)
 }
 
+fn tokenize_folded(folded: &str) -> Vec<String> {
+    folded
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn tokenize_query(query: &str, folder: &SearchFolder) -> (String, Vec<String>) {
+    let folded = folder.fold(query);
+    let raw_tokens = tokenize_folded(&folded);
+    let phrase = raw_tokens.join(" ");
+    let mut seen = HashSet::new();
+    let mut unique = Vec::with_capacity(raw_tokens.len());
+    for tok in raw_tokens {
+        if seen.insert(tok.clone()) {
+            unique.push(tok);
+        }
+    }
+    (phrase, unique)
+}
+
+fn score_token(token: &str, field_folded: &str, field_words: &[String]) -> i32 {
+    if field_words.iter().any(|w| w == token) {
+        100
+    } else if field_words.iter().any(|w| w.starts_with(token)) {
+        70
+    } else if field_folded.contains(token) {
+        35
+    } else {
+        0
+    }
+}
+
+fn score_match(
+    tokens: &[String],
+    full_phrase: &str,
+    primary_raw: &str,
+    context_raws: &[&str],
+    folder: &SearchFolder,
+    require_primary_hit: bool,
+) -> Option<i32> {
+    if tokens.is_empty() {
+        return None;
+    }
+
+    let primary_folded = folder.fold(primary_raw);
+    let primary_words = tokenize_folded(&primary_folded);
+    let contexts: Vec<(String, Vec<String>)> = context_raws
+        .iter()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| {
+            let f = folder.fold(s);
+            let w = tokenize_folded(&f);
+            (f, w)
+        })
+        .collect();
+
+    let mut total_score = 0i32;
+    let mut primary_hits = 0usize;
+
+    for token in tokens {
+        let p_score = score_token(token, &primary_folded, &primary_words);
+        let c_score = contexts
+            .iter()
+            .map(|(f, w)| score_token(token, f, w))
+            .max()
+            .unwrap_or(0);
+        if p_score == 0 && c_score == 0 {
+            return None;
+        }
+        if p_score > 0 {
+            primary_hits += 1;
+        }
+        total_score += p_score * 3 + c_score;
+    }
+
+    if require_primary_hit && primary_hits == 0 {
+        return None;
+    }
+
+    if !full_phrase.is_empty() {
+        let primary_joined = primary_words.join(" ");
+        if primary_joined == full_phrase {
+            total_score += 500;
+        } else if primary_joined.starts_with(full_phrase) {
+            total_score += 200;
+        } else if primary_joined.contains(full_phrase) {
+            total_score += 100;
+        }
+    }
+
+    Some(total_score)
+}
+
+fn reorder_by_ids<T, F>(items: Vec<T>, ordered_ids: &[i64], id_fn: F) -> Vec<T>
+where
+    F: Fn(&T) -> i64,
+{
+    let mut by_id: HashMap<i64, T> = items.into_iter().map(|item| (id_fn(&item), item)).collect();
+    let mut out = Vec::with_capacity(ordered_ids.len());
+    for id in ordered_ids {
+        if let Some(item) = by_id.remove(id) {
+            out.push(item);
+        }
+    }
+    out
+}
+
 pub async fn search_library(
     db: &Database,
     user: &CurrentUser,
     query: &str,
     include_playlists: bool,
 ) -> Result<SearchResultDto> {
-    let like = format!("%{}%", query.trim());
+    let folder = SearchConfig::default().build_folder();
+    search_library_with_folder(db, user, query, include_playlists, &folder).await
+}
 
-    let mut ar_qb = QueryBuilder::new("");
-    push_artist_select(&mut ar_qb, &user.username);
-    ar_qb.push(" AND COALESCE(ar.override_name, ar.cached_name) LIKE ");
-    ar_qb.push_bind(like.clone());
-    ar_qb.push(" COLLATE NOCASE");
-    user.path_filter.push_sql(&mut ar_qb, "mf");
-    ar_qb.push(" GROUP BY ar.id ORDER BY sort_name COLLATE NOCASE ASC LIMIT 20");
-    let artists: Vec<ArtistDto> = ar_qb.build_query_as().fetch_all(&db.read).await?;
+pub async fn search_library_with_folder(
+    db: &Database,
+    user: &CurrentUser,
+    query: &str,
+    include_playlists: bool,
+    folder: &SearchFolder,
+) -> Result<SearchResultDto> {
+    let (phrase, tokens) = tokenize_query(query, folder);
+    if tokens.is_empty() {
+        return Ok(SearchResultDto {
+            artists: Vec::new(),
+            albums: Vec::new(),
+            tracks: Vec::new(),
+            playlists: Vec::new(),
+        });
+    }
 
-    let mut al_qb = QueryBuilder::new("");
-    push_album_select(&mut al_qb, &user.username);
-    al_qb.push(" AND COALESCE(al.override_title, al.cached_title) LIKE ");
-    al_qb.push_bind(like.clone());
-    al_qb.push(" COLLATE NOCASE");
-    user.path_filter.push_sql(&mut al_qb, "mf");
-    al_qb.push(" GROUP BY al.id ORDER BY sort_name COLLATE NOCASE ASC LIMIT 20");
-    let albums: Vec<AlbumDto> = al_qb.build_query_as().fetch_all(&db.read).await?;
+    // 1. Artists: lightweight candidate fetch + ranked scoring
+    let mut ar_cand_qb = QueryBuilder::<Sqlite>::new(
+        "SELECT
+            ar.id,
+            COALESCE(ar.override_name, ar.cached_name) AS name,
+            COALESCE(NULLIF(TRIM(ar.override_sort_name), ''), NULLIF(ar.sort_name, ''), COALESCE(ar.override_name, ar.cached_name)) AS sort_name,
+            COALESCE(SUM(at.stream_count), 0) AS stream_count
+         FROM artists ar
+         JOIN (
+             SELECT id AS track_id, artist_id, media_file_id, stream_count
+             FROM tracks
+             WHERE artist_id IS NOT NULL
+             UNION
+             SELECT t.id AS track_id, ta.artist_id, t.media_file_id, t.stream_count
+             FROM track_artists ta
+             JOIN tracks t ON t.id = ta.track_id
+             WHERE t.artist_id IS NULL OR t.artist_id != ta.artist_id
+         ) at ON at.artist_id = ar.id
+         JOIN media_files mf ON mf.id = at.media_file_id AND mf.missing = 0
+         WHERE 1 = 1",
+    );
+    user.path_filter.push_sql(&mut ar_cand_qb, "mf");
+    ar_cand_qb.push(" GROUP BY ar.id");
+    let ar_cands: Vec<(i64, String, String, i64)> =
+        ar_cand_qb.build_query_as().fetch_all(&db.read).await?;
+    let mut scored_artists: Vec<(i32, i64, String, i64)> = ar_cands
+        .into_iter()
+        .filter_map(|(id, name, sort_name, streams)| {
+            score_match(&tokens, &phrase, &name, &[], folder, true)
+                .map(|score| (score, streams, sort_name.to_lowercase(), id))
+        })
+        .collect();
+    scored_artists.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+    let artist_ids: Vec<i64> = scored_artists.into_iter().take(20).map(|x| x.3).collect();
+    let artists = if artist_ids.is_empty() {
+        Vec::new()
+    } else {
+        let mut ar_qb = QueryBuilder::new("");
+        push_artist_select(&mut ar_qb, &user.username);
+        ar_qb.push(" AND ar.id IN (");
+        let mut sep = ar_qb.separated(", ");
+        for id in &artist_ids {
+            sep.push_bind(*id);
+        }
+        ar_qb.push(")");
+        user.path_filter.push_sql(&mut ar_qb, "mf");
+        ar_qb.push(" GROUP BY ar.id");
+        let rows: Vec<ArtistDto> = ar_qb.build_query_as().fetch_all(&db.read).await?;
+        reorder_by_ids(rows, &artist_ids, |a| a.id)
+    };
 
-    let mut tr_qb = QueryBuilder::new("");
-    push_track_select(&mut tr_qb, &user.username);
-    tr_qb.push(" AND COALESCE(t.override_title, t.cached_title) LIKE ");
-    tr_qb.push_bind(like.clone());
-    tr_qb.push(" COLLATE NOCASE");
-    user.path_filter.push_sql(&mut tr_qb, "mf");
-    tr_qb.push(" ORDER BY t.stream_count DESC LIMIT 50");
-    let mut tracks: Vec<TrackDto> = tr_qb.build_query_as().fetch_all(&db.read).await?;
-    hydrate_track_artists(db, &mut tracks).await?;
+    // 2. Albums: score primary=title, context=[artist_name], require >=1 primary hit
+    let mut al_cand_qb = QueryBuilder::<Sqlite>::new(
+        "SELECT
+            al.id,
+            COALESCE(al.override_title, al.cached_title) AS title,
+            COALESCE(ar.override_name, ar.cached_name, '') AS artist_name,
+            COALESCE(NULLIF(TRIM(al.override_sort_name), ''), NULLIF(al.sort_name, ''), COALESCE(al.override_title, al.cached_title)) AS sort_name,
+            COALESCE(SUM(t.stream_count), 0) AS stream_count
+         FROM albums al
+         LEFT JOIN artists ar ON ar.id = al.album_artist_id
+         JOIN tracks t ON t.album_id = al.id
+         JOIN media_files mf ON mf.id = t.media_file_id AND mf.missing = 0
+         WHERE 1 = 1",
+    );
+    user.path_filter.push_sql(&mut al_cand_qb, "mf");
+    al_cand_qb.push(" GROUP BY al.id");
+    let al_cands: Vec<(i64, String, String, String, i64)> =
+        al_cand_qb.build_query_as().fetch_all(&db.read).await?;
+    let mut scored_albums: Vec<(i32, i64, String, i64)> = al_cands
+        .into_iter()
+        .filter_map(|(id, title, artist_name, sort_name, streams)| {
+            score_match(&tokens, &phrase, &title, &[&artist_name], folder, true)
+                .map(|score| (score, streams, sort_name.to_lowercase(), id))
+        })
+        .collect();
+    scored_albums.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+    let album_ids: Vec<i64> = scored_albums.into_iter().take(20).map(|x| x.3).collect();
+    let albums = if album_ids.is_empty() {
+        Vec::new()
+    } else {
+        let mut al_qb = QueryBuilder::new("");
+        push_album_select(&mut al_qb, &user.username);
+        al_qb.push(" AND al.id IN (");
+        let mut sep = al_qb.separated(", ");
+        for id in &album_ids {
+            sep.push_bind(*id);
+        }
+        al_qb.push(")");
+        user.path_filter.push_sql(&mut al_qb, "mf");
+        al_qb.push(" GROUP BY al.id");
+        let rows: Vec<AlbumDto> = al_qb.build_query_as().fetch_all(&db.read).await?;
+        reorder_by_ids(rows, &album_ids, |a| a.id)
+    };
 
+    // 3. Tracks: score primary=title, context=[artist_name, album_title, album_artist, additional artists]
+    let mut tr_cand_qb = QueryBuilder::<Sqlite>::new(
+        "SELECT
+            t.id,
+            COALESCE(t.override_title, t.cached_title) AS title,
+            COALESCE(t.override_artist, ar.override_name, t.cached_artist, '') AS artist_name,
+            COALESCE(t.override_album, al.override_title, t.cached_album, '') AS album_title,
+            COALESCE(t.override_album_artist, t.cached_album_artist, '') AS album_artist,
+            t.stream_count
+         FROM tracks t
+         JOIN media_files mf ON mf.id = t.media_file_id
+         LEFT JOIN artists ar ON ar.id = t.artist_id
+         LEFT JOIN albums al ON al.id = t.album_id
+         WHERE mf.missing = 0",
+    );
+    user.path_filter.push_sql(&mut tr_cand_qb, "mf");
+    let tr_cands: Vec<(i64, String, String, String, String, i64)> =
+        tr_cand_qb.build_query_as().fetch_all(&db.read).await?;
+
+    let extra_artist_rows: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT ta.track_id, COALESCE(ar.override_name, ar.cached_name)
+         FROM track_artists ta
+         JOIN artists ar ON ar.id = ta.artist_id",
+    )
+    .fetch_all(&db.read)
+    .await?;
+    let mut extra_artists_by_track: HashMap<i64, Vec<String>> = HashMap::new();
+    for (tid, aname) in extra_artist_rows {
+        extra_artists_by_track.entry(tid).or_default().push(aname);
+    }
+
+    let mut scored_tracks: Vec<(i32, i64, String, i64)> = tr_cands
+        .into_iter()
+        .filter_map(|(id, title, artist_name, album_title, album_artist, streams)| {
+            let mut ctx: Vec<&str> = Vec::with_capacity(4);
+            ctx.push(artist_name.as_str());
+            ctx.push(album_title.as_str());
+            ctx.push(album_artist.as_str());
+            if let Some(extras) = extra_artists_by_track.get(&id) {
+                for extra in extras {
+                    ctx.push(extra.as_str());
+                }
+            }
+            score_match(&tokens, &phrase, &title, &ctx, folder, true)
+                .map(|score| (score, streams, title.to_lowercase(), id))
+        })
+        .collect();
+    scored_tracks.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+    let track_ids: Vec<i64> = scored_tracks.into_iter().take(50).map(|x| x.3).collect();
+    let tracks = if track_ids.is_empty() {
+        Vec::new()
+    } else {
+        let mut tr_qb = QueryBuilder::new("");
+        push_track_select(&mut tr_qb, &user.username);
+        tr_qb.push(" AND t.id IN (");
+        let mut sep = tr_qb.separated(", ");
+        for id in &track_ids {
+            sep.push_bind(*id);
+        }
+        tr_qb.push(")");
+        user.path_filter.push_sql(&mut tr_qb, "mf");
+        let rows: Vec<TrackDto> = tr_qb.build_query_as().fetch_all(&db.read).await?;
+        let mut ordered = reorder_by_ids(rows, &track_ids, |t| t.id);
+        hydrate_track_artists(db, &mut ordered).await?;
+        ordered
+    };
+
+    // 4. Playlists
     let playlists = if include_playlists {
-        sqlx::query_as::<_, PlaylistDto>(
-            "SELECT
-                p.id,
-                p.title,
-                p.owner_username,
-                1 AS is_owner,
-                p.share_token,
-                COALESCE(p.override_art_id, p.art_id) AS art_id,
-                COUNT(pt.id) AS track_count,
-                COALESCE(SUM(mf.duration_ms), 0) AS total_duration_ms,
-                COALESCE(SUM(t.stream_count), 0) AS stream_count,
-                EXISTS(SELECT 1 FROM favorites f WHERE f.username = ? AND f.entity_type = 'playlist' AND f.entity_id = p.id) AS is_favorite
-             FROM playlists p
-             LEFT JOIN playlist_tracks pt ON pt.playlist_id = p.id
-             LEFT JOIN tracks t ON t.id = pt.track_id
-             LEFT JOIN media_files mf ON mf.id = t.media_file_id AND mf.missing = 0
-             WHERE p.owner_username = ? AND p.title LIKE ? COLLATE NOCASE
-             GROUP BY p.id
-             ORDER BY p.title COLLATE NOCASE ASC
-             LIMIT 20",
-        )
-        .bind(&user.username)
-        .bind(&user.username)
-        .bind(&like)
-        .fetch_all(&db.read)
-        .await?
+        let pl_cands: Vec<(i64, String)> =
+            sqlx::query_as("SELECT id, title FROM playlists WHERE owner_username = ?")
+                .bind(&user.username)
+                .fetch_all(&db.read)
+                .await?;
+        let mut scored_playlists: Vec<(i32, String, i64)> = pl_cands
+            .into_iter()
+            .filter_map(|(id, title)| {
+                score_match(&tokens, &phrase, &title, &[], folder, true)
+                    .map(|score| (score, title.to_lowercase(), id))
+            })
+            .collect();
+        scored_playlists.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        let pl_ids: Vec<i64> = scored_playlists.into_iter().take(20).map(|x| x.2).collect();
+        if pl_ids.is_empty() {
+            Vec::new()
+        } else {
+            let mut pl_qb = QueryBuilder::<Sqlite>::new(
+                "SELECT
+                    p.id,
+                    p.title,
+                    p.owner_username,
+                    1 AS is_owner,
+                    p.share_token,
+                    COALESCE(p.override_art_id, p.art_id) AS art_id,
+                    COUNT(pt.id) AS track_count,
+                    COALESCE(SUM(mf.duration_ms), 0) AS total_duration_ms,
+                    COALESCE(SUM(t.stream_count), 0) AS stream_count,
+                    EXISTS(SELECT 1 FROM favorites f WHERE f.username = ",
+            );
+            pl_qb.push_bind(user.username.clone());
+            pl_qb.push(
+                " AND f.entity_type = 'playlist' AND f.entity_id = p.id) AS is_favorite
+                 FROM playlists p
+                 LEFT JOIN playlist_tracks pt ON pt.playlist_id = p.id
+                 LEFT JOIN tracks t ON t.id = pt.track_id
+                 LEFT JOIN media_files mf ON mf.id = t.media_file_id AND mf.missing = 0
+                 WHERE p.owner_username = ",
+            );
+            pl_qb.push_bind(user.username.clone());
+            pl_qb.push(" AND p.id IN (");
+            let mut sep = pl_qb.separated(", ");
+            for id in &pl_ids {
+                sep.push_bind(*id);
+            }
+            pl_qb.push(") GROUP BY p.id");
+            let rows: Vec<PlaylistDto> = pl_qb.build_query_as().fetch_all(&db.read).await?;
+            reorder_by_ids(rows, &pl_ids, |p| p.id)
+        }
     } else {
         Vec::new()
     };
@@ -994,4 +1301,139 @@ pub async fn list_files_tracks_for_dirs(
     let mut tracks = qb.build_query_as::<TrackDto>().fetch_all(&db.read).await?;
     hydrate_track_artists(db, &mut tracks).await?;
     Ok(tracks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::io::Write;
+
+    #[test]
+    fn multi_word_cross_field_matching_and_primary_hit_guard() {
+        let folder = SearchConfig::default().build_folder();
+
+        // Multi-word "metallica master" matches album/track "Master of Puppets" by Metallica
+        let (phrase, tokens) = tokenize_query("metallica master", &folder);
+        assert!(score_match(
+            &tokens,
+            &phrase,
+            "Master of Puppets",
+            &["Metallica"],
+            &folder,
+            true
+        )
+        .is_some());
+
+        // But does NOT match unrelated track "Battery" even if both artist & album are context
+        assert!(score_match(
+            &tokens,
+            &phrase,
+            "Battery",
+            &["Metallica", "Master of Puppets"],
+            &folder,
+            true
+        )
+        .is_none());
+
+        // Single-word "metallica" matches Artist "Metallica" and Album "Metallica",
+        // but does NOT flood results with unrelated tracks/albums like "Master of Puppets"
+        let (phrase1, tokens1) = tokenize_query("metallica", &folder);
+        assert!(score_match(&tokens1, &phrase1, "Metallica", &[], &folder, true).is_some());
+        assert!(score_match(
+            &tokens1,
+            &phrase1,
+            "Master of Puppets",
+            &["Metallica"],
+            &folder,
+            true
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn diacritics_folding_matches_romanian_and_european_latin() {
+        let folder = SearchConfig::default().build_folder();
+
+        let (phrase, tokens) = tokenize_query("si", &folder);
+        assert!(score_match(&tokens, &phrase, "Și totuși", &[], &folder, true).is_some());
+        assert!(score_match(&tokens, &phrase, "și", &[], &folder, true).is_some());
+
+        let (phrase2, tokens2) = tokenize_query("motorhead", &folder);
+        assert!(score_match(&tokens2, &phrase2, "Motörhead", &[], &folder, true).is_some());
+    }
+
+    #[test]
+    fn cyrillic_transliteration_matches_latin_queries() {
+        let folder = SearchConfig::default().build_folder();
+
+        for q in ["Aria", "Ariya", "Ария"] {
+            let (phrase, tokens) = tokenize_query(q, &folder);
+            assert!(
+                score_match(&tokens, &phrase, "Ария", &[], &folder, true).is_some(),
+                "expected query '{q}' to match 'Ария'"
+            );
+        }
+
+        let (phrase_z, tokens_z) = tokenize_query("Zemfira", &folder);
+        assert!(score_match(&tokens_z, &phrase_z, "Земфира", &[], &folder, true).is_some());
+
+        // Cross-field transliterated artist + track
+        let (phrase_cross, tokens_cross) = tokenize_query("aria geroi", &folder);
+        assert!(score_match(
+            &tokens_cross,
+            &phrase_cross,
+            "Герой асфальта",
+            &["Ария"],
+            &folder,
+            true
+        )
+        .is_some());
+    }
+
+    #[test]
+    fn external_folding_file_and_inline_overrides() {
+        let mut tmp = tempfile::NamedTempFile::new().expect("temp yaml");
+        writeln!(
+            tmp,
+            "replacements:\n  \"α\": \"a\"\n  \"β\": \"b\"\n  \"ω\": \"o\""
+        )
+        .unwrap();
+
+        let mut inline = HashMap::new();
+        inline.insert("λ".to_string(), "l".to_string());
+
+        let cfg = SearchConfig {
+            presets: vec!["latin".to_string()],
+            folding_files: vec![tmp.path().to_path_buf()],
+            replacements: inline,
+        };
+        let folder = cfg.build_folder();
+
+        let (phrase, tokens) = tokenize_query("abolo", &folder);
+        assert!(score_match(&tokens, &phrase, "αβωλω", &[], &folder, true).is_some());
+    }
+
+    #[test]
+    fn relevance_ordering_prefers_exact_over_prefix_over_substring() {
+        let folder = SearchConfig::default().build_folder();
+        let (phrase, tokens) = tokenize_query("master", &folder);
+
+        let exact = score_match(&tokens, &phrase, "Master", &[], &folder, true).unwrap();
+        let prefix =
+            score_match(&tokens, &phrase, "Master of Puppets", &[], &folder, true).unwrap();
+        let word_mid =
+            score_match(&tokens, &phrase, "The Master Plan", &[], &folder, true).unwrap();
+        let substr = score_match(&tokens, &phrase, "Remastered", &[], &folder, true).unwrap();
+
+        assert!(exact > prefix, "exact ({exact}) > prefix ({prefix})");
+        assert!(
+            prefix > word_mid,
+            "prefix ({prefix}) > word_mid ({word_mid})"
+        );
+        assert!(
+            word_mid > substr,
+            "word_mid ({word_mid}) > substr ({substr})"
+        );
+    }
 }

@@ -91,6 +91,20 @@ deduplication:
     - "lossless_uncompressed"
     - "lossy"
 
+# Search normalization, diacritic folding, and script transliteration.
+# Presets are loaded from `search_folding/<name>.yaml` (embedded at build time;
+# see `search_folding/latin.yaml` and `search_folding/cyrillic.yaml` for examples).
+# Merge order (later overrides earlier): presets -> folding_files -> replacements.
+# See docs/content/getting-started/search.md for full details.
+search:
+  presets:
+    - "latin"
+    - "cyrillic"
+  folding_files: []
+  #  - "/etc/upnplay/search_folding/greek.yaml"
+  # replacements:
+  #   "ș": "s"
+
 # Per-plugin configuration (keyed by plugin `name` reported by `--json --info`).
 # Each plugin receives ONLY its own block via `plugin_config` on stdin.
 plugins:

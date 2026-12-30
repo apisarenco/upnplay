@@ -370,7 +370,8 @@ pub async fn search(
         }));
     }
     let user = resolve_current_user(&state, &jar).await;
-    db_lib::search_library(&state.db, &user, &q.q, cfg.features.playlists)
+    let folder = cfg.search.build_folder();
+    db_lib::search_library_with_folder(&state.db, &user, &q.q, cfg.features.playlists, &folder)
         .await
         .map(Json)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)

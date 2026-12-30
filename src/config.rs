@@ -24,6 +24,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub deduplication: DeduplicationConfig,
     #[serde(default)]
+    pub search: SearchConfig,
+    #[serde(default)]
     pub plugins: HashMap<String, serde_json::Value>,
 }
 
@@ -39,6 +41,7 @@ impl Default for AppConfig {
             anonymous: AnonymousConfig::default(),
             scanning: ScanningConfig::default(),
             deduplication: DeduplicationConfig::default(),
+            search: SearchConfig::default(),
             plugins: HashMap::new(),
         }
     }
@@ -566,6 +569,197 @@ fn default_plugin_timeout() -> u64 {
 }
 fn default_concurrency() -> usize {
     4
+}
+
+fn default_search_presets() -> Vec<String> {
+    vec!["latin".to_string(), "cyrillic".to_string()]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SearchConfig {
+    #[serde(default = "default_search_presets")]
+    pub presets: Vec<String>,
+    #[serde(default)]
+    pub folding_files: Vec<PathBuf>,
+    #[serde(default)]
+    pub replacements: HashMap<String, String>,
+}
+
+impl Default for SearchConfig {
+    fn default() -> Self {
+        Self {
+            presets: default_search_presets(),
+            folding_files: Vec::new(),
+            replacements: HashMap::new(),
+        }
+    }
+}
+
+#[derive(rust_embed::RustEmbed)]
+#[folder = "search_folding/"]
+struct SearchFoldingPresets;
+
+#[derive(Debug, Deserialize)]
+struct ExternalFoldingFile {
+    #[serde(default)]
+    replacements: HashMap<String, String>,
+}
+
+fn apply_folding_yaml(merged: &mut HashMap<String, String>, raw: &str, source: &str) {
+    match serde_yaml::from_str::<ExternalFoldingFile>(raw) {
+        Ok(parsed) => {
+            for (k, v) in parsed.replacements {
+                let key = k.to_lowercase();
+                if !key.is_empty() {
+                    merged.insert(key, v.to_lowercase());
+                }
+            }
+        }
+        Err(err) => {
+            tracing::warn!("Failed to parse search folding rules from '{source}': {err}");
+        }
+    }
+}
+
+/// Compiled data-driven text folder for search normalization, diacritic folding,
+/// and bidirectional script transliteration (e.g. Cyrillic <-> Latin).
+#[derive(Debug, Clone, Default)]
+pub struct SearchFolder {
+    char_map: HashMap<char, String>,
+    seq_map: Vec<(String, String)>,
+}
+
+impl SearchConfig {
+    pub fn build_folder(&self) -> SearchFolder {
+        let mut merged: HashMap<String, String> = HashMap::new();
+
+        for preset in &self.presets {
+            let name = preset.trim().to_ascii_lowercase();
+            if name.is_empty() {
+                continue;
+            }
+            let filename = if name.ends_with(".yaml") || name.ends_with(".yml") {
+                name.clone()
+            } else {
+                format!("{name}.yaml")
+            };
+            match SearchFoldingPresets::get(&filename) {
+                Some(file) => match std::str::from_utf8(file.data.as_ref()) {
+                    Ok(raw) => apply_folding_yaml(&mut merged, raw, &format!("preset:{name}")),
+                    Err(err) => tracing::warn!(
+                        "Embedded search folding preset '{filename}' is not valid UTF-8: {err}"
+                    ),
+                },
+                None => {
+                    tracing::warn!("Unknown search folding preset '{preset}' (expected file '{filename}' in search_folding/)");
+                }
+            }
+        }
+
+        for path in &self.folding_files {
+            match std::fs::read_to_string(path) {
+                Ok(raw) => apply_folding_yaml(&mut merged, &raw, &path.display().to_string()),
+                Err(err) => {
+                    tracing::warn!(
+                        "Failed to read search folding file '{}': {err}",
+                        path.display()
+                    );
+                }
+            }
+        }
+
+        for (k, v) in &self.replacements {
+            let key = k.to_lowercase();
+            if !key.is_empty() {
+                merged.insert(key, v.to_lowercase());
+            }
+        }
+
+        SearchFolder::from_map(merged)
+    }
+}
+
+impl SearchFolder {
+    pub fn from_map(map: HashMap<String, String>) -> Self {
+        let mut char_map = HashMap::new();
+        let mut seq_map = Vec::new();
+        for (k, v) in map {
+            let mut chars = k.chars();
+            if let (Some(c), None) = (chars.next(), chars.next()) {
+                char_map.insert(c, v);
+            } else if !k.is_empty() {
+                seq_map.push((k, v));
+            }
+        }
+        // Longest multi-char sequences first so e.g. "iya" matches before "ya"
+        seq_map.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+        Self { char_map, seq_map }
+    }
+
+    /// Normalizes text for search: Unicode lowercasing, stripping combining diacritics,
+    /// applying data-driven sequence & character folding/transliterations, stripping quotes,
+    /// and collapsing punctuation/separators into single spaces.
+    pub fn fold(&self, input: &str) -> String {
+        let lower = input.trim().to_lowercase();
+        let mut cleaned = String::with_capacity(lower.len());
+        for c in lower.chars() {
+            if is_combining_mark(c) {
+                continue;
+            }
+            cleaned.push(c);
+        }
+
+        // Apply multi-char sequence replacements (longest-first)
+        let mut seq_applied = String::with_capacity(cleaned.len());
+        let mut rest = cleaned.as_str();
+        while !rest.is_empty() {
+            let mut matched = false;
+            for (pat, rep) in &self.seq_map {
+                if let Some(after) = rest.strip_prefix(pat.as_str()) {
+                    seq_applied.push_str(rep);
+                    rest = after;
+                    matched = true;
+                    break;
+                }
+            }
+            if !matched {
+                if let Some(ch) = rest.chars().next() {
+                    if let Some(rep) = self.char_map.get(&ch) {
+                        seq_applied.push_str(rep);
+                    } else {
+                        seq_applied.push(ch);
+                    }
+                    rest = &rest[ch.len_utf8()..];
+                }
+            }
+        }
+
+        let mut out = String::with_capacity(seq_applied.len());
+        for c in seq_applied.chars() {
+            if c.is_alphanumeric() {
+                out.push(c);
+            } else if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '`' | '"') {
+                // Strip apostrophes/quotes without splitting words
+            } else if c.is_whitespace()
+                || c.is_ascii_punctuation()
+                || matches!(c, '–' | '—' | '‐' | '‑')
+            {
+                out.push(' ');
+            }
+        }
+        out.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+}
+
+fn is_combining_mark(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0300..=0x036F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x20D0..=0x20FF
+            | 0xFE20..=0xFE2F
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

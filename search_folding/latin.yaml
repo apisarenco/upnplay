@@ -1,0 +1,116 @@
+# Latin & European diacritic folding rules for UPnPlay search.
+#
+# Use this file as a template for your own culture-specific folding file:
+#   search:
+#     folding_files:
+#       - "./path/to/my-culture.yaml"
+#
+# Rules:
+# - Keys and values are lowercased automatically when loaded.
+# - Combining Unicode diacritic marks (U+0300..U+036F, etc.) are already
+#   stripped automatically before these rules run.
+# - Single-character keys do fast O(1) character lookup.
+# - Multi-character keys are matched longest-first before single characters.
+# - Map a key to "" to strip it completely.
+
+replacements:
+  # A
+  "à": "a"
+  "á": "a"
+  "â": "a"
+  "ã": "a"
+  "ä": "a"
+  "å": "a"
+  "ă": "a"
+  "ā": "a"
+  "ą": "a"
+
+  # C
+  "ç": "c"
+  "ć": "c"
+  "č": "c"
+  "ĉ": "c"
+
+  # D
+  "ď": "d"
+  "đ": "d"
+
+  # E
+  "è": "e"
+  "é": "e"
+  "ê": "e"
+  "ë": "e"
+  "ē": "e"
+  "ę": "e"
+  "ě": "e"
+
+  # G
+  "ğ": "g"
+  "ĝ": "g"
+
+  # I
+  "ì": "i"
+  "í": "i"
+  "î": "i"
+  "ï": "i"
+  "ī": "i"
+  "ı": "i"
+  "į": "i"
+
+  # L
+  "ł": "l"
+  "ľ": "l"
+
+  # N
+  "ñ": "n"
+  "ń": "n"
+  "ň": "n"
+
+  # O
+  "ò": "o"
+  "ó": "o"
+  "ô": "o"
+  "õ": "o"
+  "ö": "o"
+  "ø": "o"
+  "ō": "o"
+  "ő": "o"
+
+  # R
+  "ř": "r"
+
+  # S (includes both Romanian comma-below ș and legacy cedilla ş)
+  "ș": "s"
+  "ş": "s"
+  "ś": "s"
+  "š": "s"
+  "ŝ": "s"
+
+  # T (includes both Romanian comma-below ț and legacy cedilla ţ)
+  "ț": "t"
+  "ţ": "t"
+  "ť": "t"
+
+  # U
+  "ù": "u"
+  "ú": "u"
+  "û": "u"
+  "ü": "u"
+  "ū": "u"
+  "ů": "u"
+  "ű": "u"
+  "ų": "u"
+
+  # Y
+  "ý": "y"
+  "ÿ": "y"
+
+  # Z
+  "ź": "z"
+  "ż": "z"
+  "ž": "z"
+
+  # Ligatures / multi-letter Latin folds
+  "ß": "ss"
+  "æ": "ae"
+  "œ": "oe"

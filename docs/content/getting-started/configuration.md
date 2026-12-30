@@ -84,7 +84,18 @@ deduplication:
     - "lossless_compressed_hires"
     - "lossless_uncompressed"
     - "lossy"
+
+search:
+  presets:
+    - "latin"
+    - "cyrillic"
+  folding_files: []
+  #  - "/etc/upnplay/search_folding/greek.yaml"
+  # replacements:
+  #   "ș": "s"
 ```
+
+For full details on culture presets, diacritic folding, script transliteration, and writing custom YAML folding files, see the [Search & Culture Settings guide](../search/).
 
 ## Barebones Mode
 

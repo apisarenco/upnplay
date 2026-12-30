@@ -35,6 +35,7 @@ RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
 
 # Now copy real source and embedded SPA; only the upnplay crate recompiles.
 COPY migrations ./migrations
+COPY search_folding ./search_folding
 COPY src ./src
 COPY --from=web-builder /app/web/dist ./web/dist
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
@@ -48,6 +49,7 @@ WORKDIR /app
 COPY --from=rust-builder /app/target/release/upnplay /usr/local/bin/upnplay
 COPY --from=rust-builder /app/target/release/upnplay-plugin-discogs /usr/local/share/upnplay/plugins/upnplay-plugin-discogs
 COPY --from=rust-builder /app/target/release/upnplay-plugin-fanarttv /usr/local/share/upnplay/plugins/upnplay-plugin-fanarttv
+COPY search_folding /usr/local/share/upnplay/search_folding
 COPY config.example.yaml /etc/upnplay/config.yaml
 
 EXPOSE 8080/tcp

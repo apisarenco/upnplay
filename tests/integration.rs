@@ -1201,12 +1201,15 @@ async fn track_additional_artists_discography_search_merge_and_delete() {
     assert_eq!(al_detail.tracks[0].additional_artists.len(), 1);
     assert_eq!(al_detail.tracks[0].additional_artists[0].name, "Meja");
 
-    // 5. Search for "Meja" finds both artist Meja and track Private Emotion
+    // 5. Search for "Meja" finds artist Meja directly; cross-field "Meja Private" finds Private Emotion
     let search = upnplay::db::library::search_library(&db, &anon, "Meja", false)
         .await
         .unwrap();
     assert!(search.artists.iter().any(|a| a.name == "Meja"));
-    assert!(search.tracks.iter().any(|t| t.id == tid));
+    let cross_search = upnplay::db::library::search_library(&db, &anon, "Meja Private", false)
+        .await
+        .unwrap();
+    assert!(cross_search.tracks.iter().any(|t| t.id == tid));
 
     // 6. Deleting Private Emotion prunes album + both Ricky Martin and Meja
     let del_resp = app

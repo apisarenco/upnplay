@@ -198,7 +198,8 @@ pub async fn control_content_directory(
         let query = extract_xml_tag(&body, "SearchCriteria").unwrap_or_default();
         let clean = extract_quoted_term(&query).unwrap_or(query);
         let anon = CurrentUser::anonymous(&cfg);
-        let res = db_lib::search_library(&state.db, &anon, &clean, cfg.features.playlists)
+        let folder = cfg.search.build_folder();
+        let res = db_lib::search_library_with_folder(&state.db, &anon, &clean, cfg.features.playlists, &folder)
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let total = res.tracks.len();
