@@ -2204,6 +2204,538 @@ async fn delete_tracks_and_prune_parents(
     })
 }
 
+#[derive(Deserialize)]
+pub struct PreviewTwinsReq {
+    pub track_ids: Vec<i64>,
+}
+
+#[derive(Serialize)]
+pub struct DigitalTwinMemberDto {
+    pub track_id: i64,
+    pub media_file_id: i64,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub disc_number: Option<i32>,
+    pub track_number: Option<i32>,
+    pub relative_path: String,
+    pub media_folder_id: String,
+    pub is_placeholder: bool,
+    pub in_selection: bool,
+}
+
+#[derive(Serialize)]
+pub struct DigitalTwinGroupDto {
+    pub effective_file_id: i64,
+    pub canonical_path: String,
+    pub codec: String,
+    pub bitrate_kbps: Option<i64>,
+    pub duration_ms: i64,
+    pub members: Vec<DigitalTwinMemberDto>,
+}
+
+#[derive(Serialize)]
+pub struct PreviewTwinsResp {
+    pub groups: Vec<DigitalTwinGroupDto>,
+    pub skipped_unique_count: usize,
+}
+
+pub async fn preview_track_twins(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Json(body): Json<PreviewTwinsReq>,
+) -> Result<Json<PreviewTwinsResp>, StatusCode> {
+    require_admin(&state, &jar).await?;
+    if body.track_ids.is_empty() {
+        return Ok(Json(PreviewTwinsResp {
+            groups: Vec::new(),
+            skipped_unique_count: 0,
+        }));
+    }
+
+    let selected_set: std::collections::HashSet<i64> = body.track_ids.iter().copied().collect();
+    let mut effective_ids: Vec<i64> = Vec::new();
+    let mut seen_eff = std::collections::HashSet::<i64>::new();
+
+    for &tid in &body.track_ids {
+        let eff: Option<i64> = sqlx::query_scalar(
+            "SELECT COALESCE(mf.target_file_id, mf.id)
+             FROM tracks t
+             JOIN media_files mf ON mf.id = t.media_file_id
+             WHERE t.id = ? AND mf.missing = 0",
+        )
+        .bind(tid)
+        .fetch_optional(&state.db.read)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if let Some(eid) = eff
+            && seen_eff.insert(eid)
+        {
+            effective_ids.push(eid);
+        }
+    }
+
+    #[derive(sqlx::FromRow)]
+    struct TwinRow {
+        track_id: i64,
+        media_file_id: i64,
+        title: String,
+        artist: String,
+        album: String,
+        disc_number: Option<i32>,
+        track_number: Option<i32>,
+        relative_path: String,
+        media_folder_id: String,
+        is_placeholder: bool,
+        codec: String,
+        bitrate_kbps: Option<i64>,
+        duration_ms: i64,
+    }
+
+    let mut groups = Vec::new();
+    let mut skipped_unique_count = 0usize;
+
+    for eid in effective_ids {
+        let rows = sqlx::query_as::<_, TwinRow>(
+            "SELECT
+                t.id AS track_id,
+                mf.id AS media_file_id,
+                COALESCE(t.override_title, t.cached_title) AS title,
+                COALESCE(ar.override_name, ar.cached_name, t.override_artist, t.cached_artist, 'Unknown Artist') AS artist,
+                COALESCE(al.override_title, al.cached_title, t.override_album, t.cached_album, 'Unknown Album') AS album,
+                COALESCE(t.override_disc_number, t.cached_disc_number) AS disc_number,
+                COALESCE(t.override_track_number, t.cached_track_number) AS track_number,
+                mf.relative_path,
+                mf.media_folder_id,
+                (mf.is_placeholder != 0) AS is_placeholder,
+                COALESCE(target.codec, mf.codec) AS codec,
+                COALESCE(target.bitrate_kbps, mf.bitrate_kbps) AS bitrate_kbps,
+                COALESCE(target.duration_ms, mf.duration_ms) AS duration_ms
+             FROM tracks t
+             JOIN media_files mf ON mf.id = t.media_file_id
+             LEFT JOIN media_files target ON target.id = mf.target_file_id
+             LEFT JOIN albums al ON al.id = t.album_id
+             LEFT JOIN artists ar ON ar.id = COALESCE(t.artist_id, al.album_artist_id)
+             WHERE mf.missing = 0
+               AND COALESCE(mf.target_file_id, mf.id) = ?
+             ORDER BY mf.is_placeholder ASC, t.id ASC",
+        )
+        .bind(eid)
+        .fetch_all(&state.db.read)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+        if rows.len() < 2 {
+            skipped_unique_count += rows
+                .iter()
+                .filter(|r| selected_set.contains(&r.track_id))
+                .count();
+            continue;
+        }
+
+        let canonical_path = rows
+            .iter()
+            .find(|r| !r.is_placeholder)
+            .or_else(|| rows.first())
+            .map(|r| r.relative_path.clone())
+            .unwrap_or_default();
+        let codec = rows[0].codec.clone();
+        let bitrate_kbps = rows[0].bitrate_kbps;
+        let duration_ms = rows[0].duration_ms;
+
+        let members = rows
+            .into_iter()
+            .map(|r| DigitalTwinMemberDto {
+                track_id: r.track_id,
+                media_file_id: r.media_file_id,
+                title: r.title,
+                artist: r.artist,
+                album: r.album,
+                disc_number: r.disc_number,
+                track_number: r.track_number,
+                relative_path: r.relative_path,
+                media_folder_id: r.media_folder_id,
+                is_placeholder: r.is_placeholder,
+                in_selection: selected_set.contains(&r.track_id),
+            })
+            .collect();
+
+        groups.push(DigitalTwinGroupDto {
+            effective_file_id: eid,
+            canonical_path,
+            codec,
+            bitrate_kbps,
+            duration_ms,
+            members,
+        });
+    }
+
+    Ok(Json(PreviewTwinsResp {
+        groups,
+        skipped_unique_count,
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct PruneTwinsReq {
+    pub delete_track_ids: Vec<i64>,
+}
+
+pub async fn prune_track_twins(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Json(body): Json<PruneTwinsReq>,
+) -> Result<Json<DeleteEntityResp>, StatusCode> {
+    require_admin(&state, &jar).await?;
+    if body.delete_track_ids.is_empty() {
+        return Ok(Json(DeleteEntityResp {
+            deleted_tracks: 0,
+            deleted_albums: 0,
+            deleted_artists: 0,
+        }));
+    }
+
+    let delete_set: std::collections::HashSet<i64> =
+        body.delete_track_ids.iter().copied().collect();
+
+    #[derive(sqlx::FromRow, Clone)]
+    struct TwinMeta {
+        track_id: i64,
+        media_file_id: i64,
+        media_folder_id: String,
+        relative_path: String,
+        is_placeholder: bool,
+        album_id: Option<i64>,
+        artist_id: Option<i64>,
+        stream_count: i64,
+    }
+
+    // 1. Resolve all affected effective_file_ids
+    let mut eff_ids = std::collections::HashSet::<i64>::new();
+    for &tid in &delete_set {
+        let eff: Option<i64> = sqlx::query_scalar(
+            "SELECT COALESCE(mf.target_file_id, mf.id)
+             FROM tracks t
+             JOIN media_files mf ON mf.id = t.media_file_id
+             WHERE t.id = ? AND mf.missing = 0",
+        )
+        .bind(tid)
+        .fetch_optional(&state.db.read)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if let Some(eid) = eff {
+            eff_ids.insert(eid);
+        }
+    }
+
+    // 2. Verify safety invariant: EVERY affected effective_file_id MUST have >= 1 surviving track!
+    let mut plan: Vec<(Vec<TwinMeta>, Vec<TwinMeta>)> = Vec::new();
+    for eid in eff_ids {
+        let all = sqlx::query_as::<_, TwinMeta>(
+            "SELECT
+                t.id AS track_id,
+                mf.id AS media_file_id,
+                mf.media_folder_id,
+                mf.relative_path,
+                (mf.is_placeholder != 0) AS is_placeholder,
+                t.album_id,
+                t.artist_id,
+                t.stream_count
+             FROM tracks t
+             JOIN media_files mf ON mf.id = t.media_file_id
+             WHERE mf.missing = 0 AND COALESCE(mf.target_file_id, mf.id) = ?
+             ORDER BY mf.is_placeholder ASC, t.id ASC",
+        )
+        .bind(eid)
+        .fetch_all(&state.db.read)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+        let mut keepers = Vec::new();
+        let mut to_delete = Vec::new();
+        for row in all {
+            if delete_set.contains(&row.track_id) {
+                to_delete.push(row);
+            } else {
+                keepers.push(row);
+            }
+        }
+        if to_delete.is_empty() {
+            continue;
+        }
+        if keepers.is_empty() {
+            // Refusing to dereference a file completely without typed confirmation!
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        plan.push((keepers, to_delete));
+    }
+
+    let cfg = state.config.load();
+    let resolve_abs = |folder_id: &str, rel: &str| -> Option<std::path::PathBuf> {
+        cfg.paths
+            .media_folders
+            .iter()
+            .find(|f| f.id == folder_id)
+            .map(|f| f.path.join(rel))
+    };
+
+    let mut tx = state
+        .db
+        .write
+        .begin()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let mut deleted_tracks = 0usize;
+    let mut affected_albums = std::collections::HashSet::<i64>::new();
+    let mut affected_artists = std::collections::HashSet::<i64>::new();
+
+    for (keepers, to_delete) in plan {
+        let keeper = &keepers[0];
+
+        // If the physical file itself is being pruned while the chosen keeper is a placeholder,
+        // promote the keeper to own the physical file on disk so no audio is lost.
+        if let Some(phys_del) = to_delete.iter().find(|t| !t.is_placeholder)
+            && keeper.is_placeholder
+        {
+            let src_abs = resolve_abs(&phys_del.media_folder_id, &phys_del.relative_path)
+                .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+            let keeper_ph_abs = resolve_abs(&keeper.media_folder_id, &keeper.relative_path)
+                .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+            let new_rel = keeper
+                .relative_path
+                .strip_suffix(".upnplay")
+                .unwrap_or(&keeper.relative_path)
+                .to_string();
+            let dst_abs = resolve_abs(&keeper.media_folder_id, &new_rel)
+                .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+
+            if src_abs.exists() && src_abs != dst_abs {
+                if let Some(parent) = dst_abs.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if std::fs::rename(&src_abs, &dst_abs).is_err() {
+                    std::fs::copy(&src_abs, &dst_abs)
+                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                    let _ = std::fs::remove_file(&src_abs);
+                }
+            }
+            if keeper_ph_abs.exists() && keeper_ph_abs != dst_abs {
+                let _ = std::fs::remove_file(&keeper_ph_abs);
+            }
+
+            // Copy technical metadata & mark keeper as physical file
+            sqlx::query(
+                "UPDATE media_files SET
+                    relative_path = ?,
+                    is_placeholder = 0,
+                    target_file_id = NULL,
+                    target_media_folder_id = NULL,
+                    target_relative_path = NULL,
+                    target_xxhash64 = NULL,
+                    dangling = 0,
+                    size_bytes = (SELECT size_bytes FROM media_files WHERE id = ?),
+                    xxhash64 = (SELECT xxhash64 FROM media_files WHERE id = ?),
+                    codec = (SELECT codec FROM media_files WHERE id = ?),
+                    sample_rate = (SELECT sample_rate FROM media_files WHERE id = ?),
+                    bit_depth = (SELECT bit_depth FROM media_files WHERE id = ?),
+                    bitrate_kbps = (SELECT bitrate_kbps FROM media_files WHERE id = ?),
+                    duration_ms = (SELECT duration_ms FROM media_files WHERE id = ?),
+                    updated_at = datetime('now')
+                 WHERE id = ?",
+            )
+            .bind(&new_rel)
+            .bind(phys_del.media_file_id)
+            .bind(phys_del.media_file_id)
+            .bind(phys_del.media_file_id)
+            .bind(phys_del.media_file_id)
+            .bind(phys_del.media_file_id)
+            .bind(phys_del.media_file_id)
+            .bind(phys_del.media_file_id)
+            .bind(keeper.media_file_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+            // Repoint any other surviving placeholders to the newly promoted physical file
+            sqlx::query(
+                "UPDATE media_files
+                 SET target_file_id = ?, target_media_folder_id = ?, target_relative_path = ?, updated_at = datetime('now')
+                 WHERE target_file_id = ? AND id != ?",
+            )
+            .bind(keeper.media_file_id)
+            .bind(&keeper.media_folder_id)
+            .bind(&new_rel)
+            .bind(phys_del.media_file_id)
+            .bind(keeper.media_file_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        }
+
+        for del in to_delete {
+            if let Some(aid) = del.album_id {
+                affected_albums.insert(aid);
+            }
+            if let Some(arid) = del.artist_id {
+                affected_artists.insert(arid);
+            }
+
+            // If deleting a placeholder, remove its .upnplay file from disk
+            if del.is_placeholder
+                && let Some(abs) = resolve_abs(&del.media_folder_id, &del.relative_path)
+                && abs.exists()
+            {
+                let _ = std::fs::remove_file(&abs);
+            }
+
+            // Transfer stream_count, favorites, and playlist entries to the keeper track
+            if del.stream_count > 0 {
+                sqlx::query("UPDATE tracks SET stream_count = stream_count + ? WHERE id = ?")
+                    .bind(del.stream_count)
+                    .bind(keeper.track_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            }
+            sqlx::query(
+                "INSERT OR IGNORE INTO favorites (username, entity_type, entity_id)
+                 SELECT username, 'track', ? FROM favorites
+                 WHERE entity_type = 'track' AND entity_id = ?",
+            )
+            .bind(keeper.track_id)
+            .bind(del.track_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            sqlx::query("DELETE FROM favorites WHERE entity_type = 'track' AND entity_id = ?")
+                .bind(del.track_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+            sqlx::query(
+                "UPDATE playlist_tracks SET track_id = ?
+                 WHERE track_id = ?
+                   AND playlist_id NOT IN (SELECT playlist_id FROM playlist_tracks WHERE track_id = ?)",
+            )
+            .bind(keeper.track_id)
+            .bind(del.track_id)
+            .bind(keeper.track_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+            sqlx::query("DELETE FROM entity_plugin_data WHERE entity_type = 'track' AND entity_id = ?")
+                .bind(del.track_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            sqlx::query("DELETE FROM plugin_cache WHERE entity_type = 'track' AND entity_id = ?")
+                .bind(del.track_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+            // Cascades to tracks, playlist_tracks, duplicate_members, duplicate_ignores
+            sqlx::query("DELETE FROM media_files WHERE id = ?")
+                .bind(del.media_file_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+            deleted_tracks += 1;
+        }
+    }
+
+    // Remove duplicate groups that now have < 2 members
+    sqlx::query(
+        "DELETE FROM duplicate_groups
+         WHERE (SELECT COUNT(*) FROM duplicate_members dm WHERE dm.group_id = duplicate_groups.id) < 2",
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    // Prune any affected albums that now have 0 tracks
+    let mut deleted_albums = 0usize;
+    for aid in affected_albums {
+        let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE album_id = ?")
+            .bind(aid)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if remaining == 0 {
+            if let Ok(Some(Some(arid))) = sqlx::query_scalar::<_, Option<i64>>(
+                "SELECT album_artist_id FROM albums WHERE id = ?",
+            )
+            .bind(aid)
+            .fetch_optional(&mut *tx)
+            .await
+            {
+                affected_artists.insert(arid);
+            }
+            let _ = sqlx::query("DELETE FROM favorites WHERE entity_type = 'album' AND entity_id = ?")
+                .bind(aid)
+                .execute(&mut *tx)
+                .await;
+            let res = sqlx::query("DELETE FROM albums WHERE id = ?")
+                .bind(aid)
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            if res.rows_affected() > 0 {
+                deleted_albums += 1;
+            }
+        }
+    }
+
+    // Prune any affected artists that now have 0 tracks and 0 albums
+    let mut deleted_artists = 0usize;
+    for arid in affected_artists {
+        let rt: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tracks WHERE artist_id = ?")
+            .bind(arid)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let ra: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM albums WHERE album_artist_id = ?")
+            .bind(arid)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let rc: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM track_artists WHERE artist_id = ?")
+            .bind(arid)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if rt == 0 && ra == 0 && rc == 0 {
+            let _ = sqlx::query("DELETE FROM favorites WHERE entity_type = 'artist' AND entity_id = ?")
+                .bind(arid)
+                .execute(&mut *tx)
+                .await;
+            let res = sqlx::query("DELETE FROM artists WHERE id = ?")
+                .bind(arid)
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            if res.rows_affected() > 0 {
+                deleted_artists += 1;
+            }
+        }
+    }
+
+    tx.commit()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let _ = state.jobs.events.send(ServerEvent::LibraryUpdated);
+    Ok(Json(DeleteEntityResp {
+        deleted_tracks,
+        deleted_albums,
+        deleted_artists,
+    }))
+}
+
 pub async fn delete_track(
     State(state): State<AppState>,
     jar: CookieJar,

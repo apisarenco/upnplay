@@ -40,7 +40,7 @@
     onPlay: () => void;
     onPause?: (() => void) | null;
     onToggleFavorite: (e: MouseEvent) => void;
-    onToggleSelect?: (() => void) | null;
+    onToggleSelect?: ((e?: MouseEvent) => void) | null;
     onOpenArtist?: ((artistId: number) => void) | null;
     onOpenAlbum?: ((albumId: number) => void) | null;
     onOpenMenu: (e: MouseEvent) => void;
@@ -50,10 +50,89 @@
 
   const isCurrentlyPlaying = $derived(isPlayingTrack && isPlaying);
   let imgFailed = $state(false);
+  let longPressTimer: number | null = null;
+  let longPressTriggered = false;
+  let pressStartX = 0;
+  let pressStartY = 0;
+  let lastPointerType = 'mouse';
+
   $effect(() => {
     const _id = track.art_id;
     imgFailed = false;
   });
+
+  function isTouchInteraction(): boolean {
+    if (lastPointerType === 'touch' || lastPointerType === 'pen') return true;
+    return typeof window !== 'undefined' && window.matchMedia('(pointer: coarse)').matches;
+  }
+
+  function clearLongPress() {
+    if (longPressTimer !== null) {
+      window.clearTimeout(longPressTimer);
+      longPressTimer = null;
+    }
+  }
+
+  function handleRowPointerDown(e: PointerEvent) {
+    lastPointerType = e.pointerType || 'mouse';
+    longPressTriggered = false;
+    if (e.pointerType !== 'touch' || !onToggleSelect) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('button, a, input')) return;
+    pressStartX = e.clientX;
+    pressStartY = e.clientY;
+    clearLongPress();
+    longPressTimer = window.setTimeout(() => {
+      longPressTimer = null;
+      longPressTriggered = true;
+      onToggleSelect?.();
+    }, 450);
+  }
+
+  function handleRowPointerMove(e: PointerEvent) {
+    if (longPressTimer === null) return;
+    if (Math.abs(e.clientX - pressStartX) > 8 || Math.abs(e.clientY - pressStartY) > 8) {
+      clearLongPress();
+    }
+  }
+
+  function handleRowClick(e: MouseEvent) {
+    if (longPressTriggered) {
+      longPressTriggered = false;
+      return;
+    }
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('button, a, input')) return;
+
+    if (isTouchInteraction()) {
+      // Mobile: one-tap plays/pauses; if already in multi-select mode, tap toggles selection
+      if (showCheckbox && onToggleSelect) {
+        onToggleSelect(e);
+      } else if (isPlayingTrack && onPause) {
+        onPause();
+      } else {
+        onPlay();
+      }
+      return;
+    }
+
+    // Desktop: click selects (with Shift+Click range support)
+    if (onToggleSelect) {
+      if (e.shiftKey) {
+        window.getSelection()?.removeAllRanges();
+      }
+      onToggleSelect(e);
+    } else {
+      onPlay();
+    }
+  }
+
+  function handleRowDblClick(e: MouseEvent) {
+    if (isTouchInteraction()) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('button, a, input')) return;
+    onPlay();
+  }
 </script>
 
 <div
@@ -61,10 +140,12 @@
   class:compact
   class:playing={isPlayingTrack}
   class:selected
-  onclick={() => {
-    if (onToggleSelect) onToggleSelect();
-    else onPlay();
-  }}
+  onpointerdown={handleRowPointerDown}
+  onpointermove={handleRowPointerMove}
+  onpointerup={clearLongPress}
+  onpointercancel={clearLongPress}
+  onclick={handleRowClick}
+  ondblclick={handleRowDblClick}
 >
   {#if trackNumber !== null}
     <button
@@ -283,6 +364,10 @@
   }
   .row.playing {
     background: var(--accent-soft);
+    box-shadow: inset 3px 0 0 var(--accent);
+  }
+  .row.playing .title-text {
+    color: var(--accent);
   }
   .row.selected:not(.playing) {
     background: var(--bg-hover);
@@ -389,8 +474,8 @@
     white-space: nowrap;
   }
   .row-sub {
-    font-size: 0.82rem;
-    font-weight: 300;
+    font-size: 0.85rem;
+    font-weight: 400;
     color: var(--text-secondary);
     overflow: hidden;
     text-overflow: ellipsis;

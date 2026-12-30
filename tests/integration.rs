@@ -1367,3 +1367,210 @@ async fn apply_album_track_updates_modifies_only_target_album_tracks() {
 
     shutdown.cancel();
 }
+
+#[tokio::test]
+async fn prune_track_twins_enforces_safety_and_promotes_placeholder() {
+    let dir = tempdir().unwrap();
+    let media_dir = dir.path().join("media");
+    std::fs::create_dir_all(media_dir.join("a")).unwrap();
+    std::fs::create_dir_all(media_dir.join("b")).unwrap();
+
+    // Create a physical file and a .upnplay placeholder pointing to it, plus a unique file
+    let phys_path = media_dir.join("a/song.mp3");
+    let link_path = media_dir.join("b/song.mp3.upnplay");
+    let unique_path = media_dir.join("a/unique.mp3");
+    std::fs::write(&phys_path, b"AUDIO-BYTES").unwrap();
+    std::fs::write(&link_path, b"{}").unwrap();
+    std::fs::write(&unique_path, b"UNIQUE-BYTES").unwrap();
+
+    let mut cfg = AppConfig::default();
+    cfg.paths.db_path = dir.path().join("db.sqlite");
+    cfg.paths.art_cache_dir = dir.path().join("art");
+    cfg.paths.trash_dir = dir.path().join("trash");
+    cfg.paths.media_folders = vec![MediaFolderConfig {
+        id: "main".into(),
+        path: media_dir.clone(),
+    }];
+    cfg.users.push(UserConfig {
+        username: "admin".into(),
+        password: "changeme".into(),
+        role: UserRole::Admin,
+        include_paths: Vec::new(),
+        exclude_paths: Vec::new(),
+        tabs: None,
+    });
+
+    let (app, db, shutdown) = test_app(cfg).await;
+
+    let ar_id: i64 = sqlx::query_scalar(
+        "INSERT INTO artists (cached_name, normalized_name, sort_name) VALUES ('Band', 'band', 'Band') RETURNING id",
+    )
+    .fetch_one(&db.write)
+    .await
+    .unwrap();
+    let al_id: i64 = sqlx::query_scalar(
+        "INSERT INTO albums (album_artist_id, cached_title, normalized_title, sort_name) VALUES (?, 'Alb', 'alb', 'Alb') RETURNING id",
+    )
+    .bind(ar_id)
+    .fetch_one(&db.write)
+    .await
+    .unwrap();
+
+    let mf_phys: i64 = sqlx::query_scalar(
+        "INSERT INTO media_files (media_folder_id, relative_path, is_placeholder, size_bytes, codec, duration_ms)
+         VALUES ('main', 'a/song.mp3', 0, 11, 'mp3', 180000) RETURNING id",
+    )
+    .fetch_one(&db.write)
+    .await
+    .unwrap();
+    let mf_link: i64 = sqlx::query_scalar(
+        "INSERT INTO media_files (media_folder_id, relative_path, is_placeholder, target_file_id, target_media_folder_id, target_relative_path, size_bytes, codec, duration_ms)
+         VALUES ('main', 'b/song.mp3.upnplay', 1, ?, 'main', 'a/song.mp3', 2, 'mp3', 180000) RETURNING id",
+    )
+    .bind(mf_phys)
+    .fetch_one(&db.write)
+    .await
+    .unwrap();
+    let mf_uniq: i64 = sqlx::query_scalar(
+        "INSERT INTO media_files (media_folder_id, relative_path, is_placeholder, size_bytes, codec, duration_ms)
+         VALUES ('main', 'a/unique.mp3', 0, 12, 'mp3', 120000) RETURNING id",
+    )
+    .fetch_one(&db.write)
+    .await
+    .unwrap();
+
+    let t_phys: i64 = sqlx::query_scalar(
+        "INSERT INTO tracks (media_file_id, artist_id, album_id, cached_title, cached_artist, cached_album, stream_count)
+         VALUES (?, ?, ?, 'Song', 'Band', 'Alb', 7) RETURNING id",
+    )
+    .bind(mf_phys)
+    .bind(ar_id)
+    .bind(al_id)
+    .fetch_one(&db.write)
+    .await
+    .unwrap();
+    let t_link: i64 = sqlx::query_scalar(
+        "INSERT INTO tracks (media_file_id, artist_id, album_id, cached_title, cached_artist, cached_album, stream_count)
+         VALUES (?, ?, ?, 'Song', 'Band', 'Alb', 3) RETURNING id",
+    )
+    .bind(mf_link)
+    .bind(ar_id)
+    .bind(al_id)
+    .fetch_one(&db.write)
+    .await
+    .unwrap();
+    let t_uniq: i64 = sqlx::query_scalar(
+        "INSERT INTO tracks (media_file_id, artist_id, album_id, cached_title, cached_artist, cached_album)
+         VALUES (?, ?, ?, 'Unique', 'Band', 'Alb') RETURNING id",
+    )
+    .bind(mf_uniq)
+    .bind(ar_id)
+    .bind(al_id)
+    .fetch_one(&db.write)
+    .await
+    .unwrap();
+
+    let login_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"username":"admin","password":"changeme"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let cookie = login_resp
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // 1. Preview groups t_phys + t_link and skips t_uniq
+    let prev_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/tracks/twins/preview")
+                .header("content-type", "application/json")
+                .header("cookie", &cookie)
+                .body(Body::from(
+                    serde_json::json!({ "track_ids": [t_phys, t_link, t_uniq] }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(prev_resp.status(), StatusCode::OK);
+    let prev_json: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(prev_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(prev_json["groups"].as_array().unwrap().len(), 1);
+    assert_eq!(prev_json["groups"][0]["members"].as_array().unwrap().len(), 2);
+    assert_eq!(prev_json["skipped_unique_count"], 1);
+
+    // 2. Trying to prune BOTH twins (leaving 0 refs) MUST fail with 400 Bad Request
+    let bad_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/tracks/twins/prune")
+                .header("content-type", "application/json")
+                .header("cookie", &cookie)
+                .body(Body::from(
+                    serde_json::json!({ "delete_track_ids": [t_phys, t_link] }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+    assert!(phys_path.exists());
+
+    // 3. Pruning t_phys while keeping t_link promotes t_link to physical file & transfers stream_count
+    let ok_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/tracks/twins/prune")
+                .header("content-type", "application/json")
+                .header("cookie", &cookie)
+                .body(Body::from(
+                    serde_json::json!({ "delete_track_ids": [t_phys] }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    assert!(!phys_path.exists());
+    assert!(!link_path.exists());
+    let promoted_path = media_dir.join("b/song.mp3");
+    assert!(promoted_path.exists());
+    assert_eq!(std::fs::read(&promoted_path).unwrap(), b"AUDIO-BYTES");
+
+    let (is_ph, streams): (i64, i64) = sqlx::query_as(
+        "SELECT mf.is_placeholder, t.stream_count FROM tracks t JOIN media_files mf ON mf.id = t.media_file_id WHERE t.id = ?",
+    )
+    .bind(t_link)
+    .fetch_one(&db.read)
+    .await
+    .unwrap();
+    assert_eq!(is_ph, 0);
+    assert_eq!(streams, 10);
+
+    shutdown.cancel();
+}

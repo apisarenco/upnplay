@@ -73,14 +73,17 @@
     const margin = 8;
     const rect = menuEl.getBoundingClientRect();
     const vw = window.innerWidth;
-    const vh = window.innerHeight;
+    const playerBar = document.querySelector('.player-bar');
+    const bottomLimit = playerBar
+      ? Math.min(window.innerHeight, playerBar.getBoundingClientRect().top) - margin
+      : window.innerHeight - margin;
     let nextX = anchorX;
     let nextY = anchorY;
     if (nextX + rect.width > vw - margin) {
       nextX = Math.max(margin, vw - rect.width - margin);
     }
-    if (nextY + rect.height > vh - margin) {
-      nextY = Math.max(margin, vh - rect.height - margin);
+    if (nextY + rect.height > bottomLimit) {
+      nextY = Math.max(margin, bottomLimit - rect.height);
     }
     adjustedX = Math.max(margin, nextX);
     adjustedY = Math.max(margin, nextY);

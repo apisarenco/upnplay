@@ -25,6 +25,7 @@
   import TrackInfoModal from './lib/modals/TrackInfoModal.svelte';
   import BulkRenameModal from './lib/modals/BulkRenameModal.svelte';
   import BulkTrackAlbumSyncModal from './lib/modals/BulkTrackAlbumSyncModal.svelte';
+  import PruneTwinsModal from './lib/modals/PruneTwinsModal.svelte';
   import TrackDuplicatesModal from './lib/modals/TrackDuplicatesModal.svelte';
   import DiscNameModal from './lib/modals/DiscNameModal.svelte';
   import EncodingModal from './lib/modals/EncodingModal.svelte';
@@ -107,6 +108,7 @@
   let screenLoadSeq = 0;
   let duplicates = $state<DuplicateGroupDto[]>([]);
   let selectedTrackIds = $state<Set<number>>(new Set());
+  let lastSelectedTrackId = $state<number | null>(null);
   let selectedDirKeys = $state<Set<string>>(new Set());
 
   // Player & Cast state
@@ -184,6 +186,12 @@
     loading: boolean;
     error: string | null;
     preview: import('./lib/api').PluginTrackAlbumPreviewDto | null;
+  } | null>(null);
+  let pruneTwinsModal = $state<{
+    selectedCount: number;
+    loading: boolean;
+    error: string | null;
+    preview: import('./lib/api').PreviewTwinsResp | null;
   } | null>(null);
   let pluginTrackSyncModal = $state<{
     albumId: number;
@@ -524,6 +532,7 @@
     clearSearch();
     contextMenu = null;
     selectedTrackIds = new Set();
+    lastSelectedTrackId = null;
     selectedDirKeys = new Set();
     const plainScreen = cloneScreen(screen);
     const nextTab = opts.tab ?? activeTab;
@@ -581,6 +590,7 @@
     showHamburger = false;
     showCastPicker = false;
     selectedTrackIds = new Set();
+    lastSelectedTrackId = null;
     selectedDirKeys = new Set();
     const st = ev.state as RouteState | null;
     const availableTabs = uiConfig?.tabs ?? ['albums', 'artists', 'tracks', 'files', 'playlists', 'favorites'];
@@ -656,6 +666,7 @@
     scrobbledTrackId = null;
 
     if (activeRendererId) {
+      audioEl?.pause();
       await api.castPlayQueue(
         activeRendererId,
         items.map((t) => t.id),
@@ -927,7 +938,7 @@
   let lastMediaPosSync = 0;
 
   function onAudioTimeUpdate() {
-    if (!audioEl || !currentTrack) return;
+    if (activeRendererId || !audioEl || !currentTrack) return;
     currentTime = audioEl.currentTime;
     duration = (Number.isFinite(audioEl.duration) && audioEl.duration > 0)
       ? audioEl.duration
@@ -1011,11 +1022,27 @@
     }
   }
 
-  function toggleTrackSelect(id: number) {
+  function toggleTrackSelect(id: number, list?: TrackDto[], ev?: MouseEvent) {
     const next = new Set(selectedTrackIds);
+    if (ev?.shiftKey && lastSelectedTrackId !== null && list && list.length > 0) {
+      const a = list.findIndex((t) => t.id === lastSelectedTrackId);
+      const b = list.findIndex((t) => t.id === id);
+      if (a !== -1 && b !== -1) {
+        const [lo, hi] = a <= b ? [a, b] : [b, a];
+        const shouldSelect = !next.has(id);
+        for (let i = lo; i <= hi; i++) {
+          if (shouldSelect) next.add(list[i].id);
+          else next.delete(list[i].id);
+        }
+        selectedTrackIds = next;
+        lastSelectedTrackId = id;
+        return;
+      }
+    }
     if (next.has(id)) next.delete(id);
     else next.add(id);
     selectedTrackIds = next;
+    lastSelectedTrackId = id;
   }
 
   function selectedFrom(list: TrackDto[]): TrackDto[] {
@@ -1243,6 +1270,7 @@
 
   async function reloadAfterAuthChange() {
     selectedTrackIds = new Set();
+    lastSelectedTrackId = null;
     selectedDirKeys = new Set();
     adminPlugins = [];
     adminPluginsLoaded = false;
@@ -1353,6 +1381,7 @@
     searchQuery = '';
     searchResults = null;
     selectedTrackIds = new Set();
+    lastSelectedTrackId = null;
     selectedDirKeys = new Set();
     statusBanner = null;
   }
@@ -2085,6 +2114,35 @@
     }
   }
 
+  async function openPruneTwinsModal(tracks: TrackDto[]) {
+    if (!tracks.length) return;
+    showBulkMenu = false;
+    pruneTwinsModal = {
+      selectedCount: tracks.length,
+      loading: true,
+      error: null,
+      preview: null,
+    };
+    try {
+      const preview = await api.previewTrackTwins(tracks.map((t) => t.id));
+      if (pruneTwinsModal) {
+        pruneTwinsModal = {
+          ...pruneTwinsModal,
+          loading: false,
+          preview,
+        };
+      }
+    } catch {
+      if (pruneTwinsModal) {
+        pruneTwinsModal = {
+          ...pruneTwinsModal,
+          loading: false,
+          error: 'Failed to inspect selected tracks for digital twins.',
+        };
+      }
+    }
+  }
+
   function openBulkEditModal() {
     const trackIds = Array.from(selectedTrackIds);
     if (!trackIds.length) return;
@@ -2457,22 +2515,26 @@
     syncMediaSessionState();
   }}
   onloadedmetadata={() => {
+    if (activeRendererId) return;
     if (audioEl && Number.isFinite(audioEl.duration) && audioEl.duration > 0) {
       duration = audioEl.duration;
     }
     updateMediaSessionPosition();
   }}
   ondurationchange={() => {
+    if (activeRendererId) return;
     if (audioEl && Number.isFinite(audioEl.duration) && audioEl.duration > 0) {
       duration = audioEl.duration;
     }
     updateMediaSessionPosition();
   }}
   onseeked={() => {
+    if (activeRendererId) return;
     if (audioEl) currentTime = audioEl.currentTime;
     updateMediaSessionPosition();
   }}
   onended={() => {
+    if (activeRendererId) return;
     if (queueIndex < queue.length - 1) {
       stepTrack(1);
     } else {
@@ -2734,7 +2796,7 @@
               onPause={togglePlayPause}
               onPlay={() => startQueue(searchResults!.tracks, idx)}
               onToggleFavorite={() => toggleFavorite('track', tr.id, tr.is_favorite)}
-              onToggleSelect={() => toggleTrackSelect(tr.id)}
+              onToggleSelect={(e) => toggleTrackSelect(tr.id, searchResults!.tracks, e)}
               onOpenMenu={(e) => openMenu(e, 'track', tr)}
               onOpenDuplicates={uiConfig?.features.deduplication && uiConfig?.is_admin ? () => openTrackDuplicatesModal(tr) : null}
             />
@@ -2825,7 +2887,7 @@
               onPause={togglePlayPause}
               onPlay={() => startQueue(tracks, idx)}
               onToggleFavorite={() => toggleFavorite('track', tr.id, tr.is_favorite)}
-              onToggleSelect={() => toggleTrackSelect(tr.id)}
+              onToggleSelect={(e) => toggleTrackSelect(tr.id, tracks, e)}
               onOpenMenu={(e) => openMenu(e, 'track', tr)}
               onOpenDuplicates={uiConfig?.features.deduplication && uiConfig?.is_admin ? () => openTrackDuplicatesModal(tr) : null}
             />
@@ -2911,6 +2973,10 @@
                         <Icon name="edit" size={15} />
                         <span>Rename ({filesTrackSelCount})</span>
                       </button>
+                      <button onclick={() => openPruneTwinsModal(filesTrackSel)}>
+                        <Icon name="copy" size={15} />
+                        <span>Prune Twins ({filesTrackSelCount})</span>
+                      </button>
                       {#each trackPluginActions() as pa (`${pa.plugin.name}:${pa.action.id}`)}
                         <button
                           title={`External plugin: ${pa.plugin.display_name || pa.plugin.name}`}
@@ -2965,7 +3031,7 @@
               onPause={togglePlayPause}
                 onPlay={() => startQueue(filesListing!.tracks, idx)}
                 onToggleFavorite={() => toggleFavorite('track', tr.id, tr.is_favorite)}
-                onToggleSelect={() => toggleTrackSelect(tr.id)}
+                onToggleSelect={(e) => toggleTrackSelect(tr.id, filesListing!.tracks, e)}
                 onOpenMenu={(e) => openMenu(e, 'track', tr)}
                 onOpenDuplicates={uiConfig?.features.deduplication && uiConfig?.is_admin ? () => openTrackDuplicatesModal(tr) : null}
               />
@@ -3020,7 +3086,7 @@
               onPause={togglePlayPause}
                 onPlay={() => startQueue(favorites.tracks, idx)}
                 onToggleFavorite={() => toggleFavorite('track', tr.id, tr.is_favorite)}
-                onToggleSelect={() => toggleTrackSelect(tr.id)}
+                onToggleSelect={(e) => toggleTrackSelect(tr.id, favorites.tracks, e)}
                 onOpenMenu={(e) => openMenu(e, 'track', tr)}
                 onOpenDuplicates={uiConfig?.features.deduplication && uiConfig?.is_admin ? () => openTrackDuplicatesModal(tr) : null}
               />
@@ -3047,8 +3113,8 @@
       {@const discs = groupByDisc(albumDetail.tracks)}
       <section in:fly={{ y: 12, duration: 220 }}>
         <div class="detail-header">
-          <div class="art detail-art">
-            {#if albumDetail.album.art_id}<ProgressiveArt artId={albumDetail.album.art_id} alt={albumDetail.album.title} />{:else}<div class="art-ph"><Icon name="music" size={24} /></div>{/if}
+          <div class="art detail-art detail-art-lg">
+            {#if albumDetail.album.art_id}<ProgressiveArt artId={albumDetail.album.art_id} alt={albumDetail.album.title} />{:else}<div class="art-ph"><Icon name="music" size={32} /></div>{/if}
           </div>
           <div class="detail-info">
             <h1>{albumDetail.album.title}</h1>
@@ -3188,6 +3254,10 @@
                       <Icon name="edit" size={15} />
                       <span>Rename ({albumSelCount})</span>
                     </button>
+                    <button onclick={() => openPruneTwinsModal(selTracks)}>
+                      <Icon name="copy" size={15} />
+                      <span>Prune Twins ({albumSelCount})</span>
+                    </button>
                     {#each trackPluginActions() as pa (`${pa.plugin.name}:${pa.action.id}`)}
                       <button
                         title={`External plugin: ${pa.plugin.display_name || pa.plugin.name}`}
@@ -3247,7 +3317,7 @@
               onPause={togglePlayPause}
                 onPlay={() => startQueue(albumDetail!.tracks, flatIdx)}
                 onToggleFavorite={() => toggleFavorite('track', tr.id, tr.is_favorite)}
-                onToggleSelect={() => toggleTrackSelect(tr.id)}
+                onToggleSelect={(e) => toggleTrackSelect(tr.id, albumDetail!.tracks, e)}
                 onOpenMenu={(e) => openMenu(e, 'track', tr)}
                 onOpenDuplicates={uiConfig?.features.deduplication && uiConfig?.is_admin ? () => openTrackDuplicatesModal(tr) : null}
               />
@@ -3274,8 +3344,8 @@
       {#key artistDetail.artist.id}
       <section in:fly={{ y: 12, duration: 220 }}>
         <div class="detail-header">
-          <div class="art detail-art circle">
-            {#if artistDetail.artist.art_id}<ProgressiveArt artId={artistDetail.artist.art_id} alt={artistDetail.artist.name} />{:else}<div class="art-ph"><Icon name="artist" size={24} /></div>{/if}
+          <div class="art detail-art detail-art-lg circle">
+            {#if artistDetail.artist.art_id}<ProgressiveArt artId={artistDetail.artist.art_id} alt={artistDetail.artist.name} />{:else}<div class="art-ph"><Icon name="artist" size={32} /></div>{/if}
           </div>
           <div class="detail-info">
             {#if artistDetail.artist.logo_art_id}
@@ -3421,6 +3491,10 @@
                         <Icon name="edit" size={15} />
                         <span>Rename ({artistTopSelCount})</span>
                       </button>
+                      <button onclick={() => openPruneTwinsModal(selTracks)}>
+                        <Icon name="copy" size={15} />
+                        <span>Prune Twins ({artistTopSelCount})</span>
+                      </button>
                       {#each trackPluginActions() as pa (`${pa.plugin.name}:${pa.action.id}`)}
                         <button
                           title={`External plugin: ${pa.plugin.display_name || pa.plugin.name}`}
@@ -3456,7 +3530,7 @@
               onPause={togglePlayPause}
             onPlay={() => startQueue(artistDetail!.top_tracks, idx)}
             onToggleFavorite={() => toggleFavorite('track', tr.id, tr.is_favorite)}
-            onToggleSelect={() => toggleTrackSelect(tr.id)}
+            onToggleSelect={(e) => toggleTrackSelect(tr.id, artistDetail!.top_tracks, e)}
             onOpenMenu={(e) => openMenu(e, 'track', tr)}
             onOpenDuplicates={uiConfig?.features.deduplication && uiConfig?.is_admin ? () => openTrackDuplicatesModal(tr) : null}
           />
@@ -3562,6 +3636,10 @@
                         <Icon name="edit" size={15} />
                         <span>Rename ({artistAllSelCount})</span>
                       </button>
+                      <button onclick={() => openPruneTwinsModal(selTracks)}>
+                        <Icon name="copy" size={15} />
+                        <span>Prune Twins ({artistAllSelCount})</span>
+                      </button>
                       {#each trackPluginActions() as pa (`${pa.plugin.name}:${pa.action.id}`)}
                         <button
                           title={`External plugin: ${pa.plugin.display_name || pa.plugin.name}`}
@@ -3594,7 +3672,7 @@
               onPause={togglePlayPause}
             onPlay={() => startQueue(artistAllTracks, idx)}
             onToggleFavorite={() => toggleFavorite('track', tr.id, tr.is_favorite)}
-            onToggleSelect={() => toggleTrackSelect(tr.id)}
+            onToggleSelect={(e) => toggleTrackSelect(tr.id, artistAllTracks, e)}
             onOpenMenu={(e) => openMenu(e, 'track', tr)}
             onOpenDuplicates={uiConfig?.features.deduplication && uiConfig?.is_admin ? () => openTrackDuplicatesModal(tr) : null}
           />
@@ -3690,7 +3768,7 @@
               onPause={togglePlayPause}
             onPlay={() => startQueue(playlistDetail!.tracks, idx)}
             onToggleFavorite={() => toggleFavorite('track', tr.id, tr.is_favorite)}
-            onToggleSelect={() => toggleTrackSelect(tr.id)}
+            onToggleSelect={(e) => toggleTrackSelect(tr.id, playlistDetail!.tracks, e)}
             onOpenMenu={(e) => openMenu(e, 'track', tr)}
             onOpenDuplicates={uiConfig?.features.deduplication && uiConfig?.is_admin ? () => openTrackDuplicatesModal(tr) : null}
             onRemove={playlistDetail.playlist.is_owner ? async () => {
@@ -3829,10 +3907,26 @@
         renderers = await api.renderers();
         showCastPicker = !showCastPicker;
       }}
-      onSelectRenderer={(r) => {
+      onSelectRenderer={async (r) => {
+        const prevRenderer = activeRendererId;
         activeRendererId = r ? r.id : null;
         showCastPicker = false;
-        if (r) showToast(`Casting to ${r.friendly_name}`);
+        if (r) {
+          audioEl?.pause();
+          showToast(`Casting to ${r.friendly_name}`);
+          if (currentTrack && queue.length > 0 && isPlaying) {
+            await api.castPlayQueue(
+              r.id,
+              queue.map((t) => t.id),
+              queueIndex,
+            );
+            syncMediaSessionState();
+          }
+        } else if (prevRenderer) {
+          api.castAction(prevRenderer, 'pause').catch(() => {});
+          isPlaying = false;
+          syncMediaSessionState();
+        }
       }}
       onToggleQueueDrawer={() => (showQueueDrawer = !showQueueDrawer)}
     />
@@ -4100,6 +4194,25 @@
     />
   {/if}
 
+  <!-- Prune Digital Twins Modal -->
+  {#if pruneTwinsModal}
+    <PruneTwinsModal
+      selectedCount={pruneTwinsModal.selectedCount}
+      loading={pruneTwinsModal.loading}
+      error={pruneTwinsModal.error}
+      preview={pruneTwinsModal.preview}
+      onDone={async (deletedCount) => {
+        pruneTwinsModal = null;
+        selectedTrackIds = new Set();
+        lastSelectedTrackId = null;
+        showToast(`Pruned ${deletedCount} digital twin${deletedCount === 1 ? '' : 's'}`);
+        await loadScreenData(currentScreen, { preserveExisting: true });
+        await loadTabData();
+      }}
+      onClose={() => (pruneTwinsModal = null)}
+    />
+  {/if}
+
   <!-- Modify Art Modal -->
   {#if artModal}
     <ArtModal
@@ -4224,7 +4337,7 @@
   }
   @media (max-width: 680px) {
     .shell {
-      padding-bottom: 136px;
+      padding-bottom: calc(196px + env(safe-area-inset-bottom, 0px));
     }
   }
   .sticky-chrome {
@@ -4249,6 +4362,7 @@
   .brand {
     background: none;
     border: none;
+    font-family: var(--font-display);
     font-size: 1.25rem;
     font-weight: 700;
     cursor: pointer;
@@ -4434,6 +4548,11 @@
     border-radius: 14px;
     flex-shrink: 0;
   }
+  .art.detail-art.detail-art-lg {
+    width: 264px;
+    height: 264px;
+    border-radius: 18px;
+  }
   .art.detail-art.circle {
     border-radius: 9999px;
   }
@@ -4490,7 +4609,7 @@
   }
   .tile-sub {
     font-size: 0.85rem;
-    font-weight: 300;
+    font-weight: 400;
     color: var(--text-secondary);
     overflow: hidden;
     text-overflow: ellipsis;
@@ -4525,7 +4644,7 @@
   }
   .row-sub {
     font-size: 0.82rem;
-    font-weight: 300;
+    font-weight: 400;
     color: var(--text-secondary);
     overflow: hidden;
     text-overflow: ellipsis;
@@ -4548,16 +4667,34 @@
   }
   .detail-header {
     display: flex;
-    gap: 18px;
-    align-items: center;
+    gap: 22px;
+    align-items: stretch;
     margin-bottom: 18px;
-    flex-wrap: wrap;
+  }
+  .detail-info {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    padding: 4px 0;
+  }
+  .detail-info .bulk-buttons {
+    margin-top: auto;
+    padding-top: 12px;
   }
   @media (max-width: 640px) {
     .detail-header {
       flex-direction: column;
       align-items: center;
       text-align: center;
+    }
+    .detail-info {
+      align-items: center;
+      padding: 0;
+    }
+    .detail-info .bulk-buttons {
+      margin-top: 0;
+      padding-top: 4px;
     }
     .art.detail-art {
       width: 75vw;
@@ -4602,7 +4739,7 @@
   .detail-sub {
     margin: 0 0 12px;
     color: var(--text-secondary);
-    font-weight: 300;
+    font-weight: 400;
   }
   .artist-link {
     color: var(--text-primary);

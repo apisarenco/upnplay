@@ -279,6 +279,14 @@ pub fn build_api_router_with_external(state: AppState, force_external: bool) -> 
             "/api/admin/tracks/plugin-action/preview",
             post(admin::preview_tracks_plugin_action),
         )
+        .route(
+            "/api/admin/tracks/twins/preview",
+            post(admin::preview_track_twins),
+        )
+        .route(
+            "/api/admin/tracks/twins/prune",
+            post(admin::prune_track_twins),
+        )
         .route("/api/admin/duplicates", get(admin::list_duplicates))
         .route(
             "/api/admin/duplicates/rescan",

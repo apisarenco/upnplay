@@ -181,6 +181,34 @@ export interface PluginAlbumMetadataPreviewDto {
   changed: boolean;
 }
 
+export interface DigitalTwinMemberDto {
+  track_id: number;
+  media_file_id: number;
+  title: string;
+  artist: string;
+  album: string;
+  disc_number: number | null;
+  track_number: number | null;
+  relative_path: string;
+  media_folder_id: string;
+  is_placeholder: boolean;
+  in_selection: boolean;
+}
+
+export interface DigitalTwinGroupDto {
+  effective_file_id: number;
+  canonical_path: string;
+  codec: string;
+  bitrate_kbps: number | null;
+  duration_ms: number;
+  members: DigitalTwinMemberDto[];
+}
+
+export interface PreviewTwinsResp {
+  groups: DigitalTwinGroupDto[];
+  skipped_unique_count: number;
+}
+
 export interface PluginTrackAlbumMatchDto {
   track_id: number;
   track_title: string;
@@ -645,6 +673,16 @@ export const api = {
     req<PluginTrackAlbumPreviewDto>('/api/admin/tracks/plugin-action/preview', {
       method: 'POST',
       body: JSON.stringify({ plugin_name, action_id, track_ids }),
+    }),
+  previewTrackTwins: (track_ids: number[]) =>
+    req<PreviewTwinsResp>('/api/admin/tracks/twins/preview', {
+      method: 'POST',
+      body: JSON.stringify({ track_ids }),
+    }),
+  pruneTrackTwins: (delete_track_ids: number[]) =>
+    req<DeleteEntityResp>('/api/admin/tracks/twins/prune', {
+      method: 'POST',
+      body: JSON.stringify({ delete_track_ids }),
     }),
   duplicates: () => req<DuplicateGroupDto[]>('/api/admin/duplicates'),
   rescanDuplicates: () => req<void>('/api/admin/duplicates/rescan', { method: 'POST' }),

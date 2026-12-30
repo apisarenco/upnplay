@@ -96,8 +96,8 @@
     white-space: nowrap;
   }
   .row-sub {
-    font-size: 0.82rem;
-    font-weight: 300;
+    font-size: 0.85rem;
+    font-weight: 400;
     color: var(--text-secondary);
     overflow: hidden;
     text-overflow: ellipsis;
