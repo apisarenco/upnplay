@@ -232,6 +232,7 @@ pub async fn get_files_tracks(
 pub struct TrackInfoDto {
     pub id: i64,
     pub title: String,
+    pub display_title: Option<String>,
     pub artist_name: String,
     pub album_title: String,
     pub disc_number: Option<i32>,
@@ -254,6 +255,7 @@ pub async fn get_track_info(
     struct Row {
         id: i64,
         title: String,
+        display_title: Option<String>,
         artist_name: String,
         album_title: String,
         disc_number: Option<i32>,
@@ -273,6 +275,7 @@ pub async fn get_track_info(
         "SELECT
             t.id,
             COALESCE(t.override_title, t.cached_title) AS title,
+            t.display_title,
             COALESCE(ar.override_name, ar.cached_name, t.override_artist, t.cached_artist, 'Unknown Artist') AS artist_name,
             COALESCE(al.override_title, al.cached_title, t.override_album, t.cached_album, 'Unknown Album') AS album_title,
             COALESCE(t.override_disc_number, t.cached_disc_number) AS disc_number,
@@ -310,6 +313,7 @@ pub async fn get_track_info(
     Ok(Json(TrackInfoDto {
         id: row.id,
         title: row.title,
+        display_title: row.display_title,
         artist_name: row.artist_name,
         album_title: row.album_title,
         disc_number: row.disc_number,

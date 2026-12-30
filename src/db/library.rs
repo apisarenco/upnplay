@@ -53,6 +53,7 @@ pub struct TrackArtistRef {
 pub struct TrackDto {
     pub id: i64,
     pub title: String,
+    pub display_title: Option<String>,
     pub artist_id: Option<i64>,
     pub artist_name: String,
     #[sqlx(skip)]
@@ -188,6 +189,7 @@ fn push_track_select(qb: &mut QueryBuilder<'_, Sqlite>, username: &str) {
         "SELECT
             t.id,
             COALESCE(t.override_title, t.cached_title) AS title,
+            t.display_title,
             t.artist_id,
             COALESCE(t.override_artist, ar.override_name, t.cached_artist) AS artist_name,
             t.album_id,
@@ -918,11 +920,12 @@ pub async fn search_library_with_folder(
         reorder_by_ids(rows, &album_ids, |a| a.id)
     };
 
-    // 3. Tracks: score primary=title, context=[artist_name, album_title, album_artist, additional artists]
+    // 3. Tracks: score primary=title (or display_title), context=[artist_name, album_title, album_artist, additional artists]
     let mut tr_cand_qb = QueryBuilder::<Sqlite>::new(
         "SELECT
             t.id,
             COALESCE(t.override_title, t.cached_title) AS title,
+            t.display_title,
             COALESCE(t.override_artist, ar.override_name, t.cached_artist, '') AS artist_name,
             COALESCE(t.override_album, al.override_title, t.cached_album, '') AS album_title,
             COALESCE(t.override_album_artist, t.cached_album_artist, '') AS album_artist,
@@ -934,7 +937,7 @@ pub async fn search_library_with_folder(
          WHERE mf.missing = 0",
     );
     user.path_filter.push_sql(&mut tr_cand_qb, "mf");
-    let tr_cands: Vec<(i64, String, String, String, String, i64)> =
+    let tr_cands: Vec<(i64, String, Option<String>, String, String, String, i64)> =
         tr_cand_qb.build_query_as().fetch_all(&db.read).await?;
 
     let extra_artist_rows: Vec<(i64, String)> = sqlx::query_as(
@@ -951,7 +954,7 @@ pub async fn search_library_with_folder(
 
     let mut scored_tracks: Vec<(i32, i64, String, i64)> = tr_cands
         .into_iter()
-        .filter_map(|(id, title, artist_name, album_title, album_artist, streams)| {
+        .filter_map(|(id, title, display_title, artist_name, album_title, album_artist, streams)| {
             let mut ctx: Vec<&str> = Vec::with_capacity(4);
             ctx.push(artist_name.as_str());
             ctx.push(album_title.as_str());
@@ -961,8 +964,23 @@ pub async fn search_library_with_folder(
                     ctx.push(extra.as_str());
                 }
             }
-            score_match(&tokens, &phrase, &title, &ctx, folder, true)
-                .map(|score| (score, streams, title.to_lowercase(), id))
+            let s_title = score_match(&tokens, &phrase, &title, &ctx, folder, true);
+            let s_display = display_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|dt| score_match(&tokens, &phrase, dt, &ctx, folder, true));
+            let best = match (s_title, s_display) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            let sort_title = display_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&title)
+                .to_lowercase();
+            best.map(|score| (score, streams, sort_title, id))
         })
         .collect();
     scored_tracks.sort_by(|a, b| {

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { artUrl, formatTech, type TrackDto } from './api';
+  import { artUrl, formatTech, trackDisplayTitle, type TrackDto } from './api';
   import Icon from './Icon.svelte';
 
   let {
@@ -156,7 +156,7 @@
       type="button"
       class="track-num-btn tabular"
       class:is-playing={isCurrentlyPlaying}
-      aria-label={isCurrentlyPlaying ? `Pause ${track.title}` : `Play ${track.title}`}
+      aria-label={isCurrentlyPlaying ? `Pause ${trackDisplayTitle(track)}` : `Play ${trackDisplayTitle(track)}`}
       title={isCurrentlyPlaying ? 'Pause' : 'Play'}
       onclick={(e) => {
         e.stopPropagation();
@@ -182,7 +182,7 @@
         type="button"
         class="thumb-play-overlay"
         class:always-visible={isCurrentlyPlaying}
-        aria-label={isCurrentlyPlaying ? `Pause ${track.title}` : `Play ${track.title}`}
+        aria-label={isCurrentlyPlaying ? `Pause ${trackDisplayTitle(track)}` : `Play ${trackDisplayTitle(track)}`}
         title={isCurrentlyPlaying ? 'Pause' : 'Play'}
         onclick={(e) => {
           e.stopPropagation();
@@ -203,7 +203,7 @@
             {#each [1, 2, 3, 4, 5, 6] as _}<span class="eq-bar"></span>{/each}
           </span>
         {/if}
-        <span class="title-text">{track.title}</span>
+        <span class="title-text">{trackDisplayTitle(track)}</span>
       </span>
       {#if track.has_duplicates || track.has_cleared_duplicates}
         {@const isCleared = !track.has_duplicates && track.has_cleared_duplicates}
@@ -322,7 +322,7 @@
         type="checkbox"
         class="track-select-cb"
         checked={selected}
-        aria-label={`Select ${track.title}`}
+        aria-label={`Select ${trackDisplayTitle(track)}`}
         title={selected ? 'Deselect track' : 'Select track'}
         onclick={(e) => e.stopPropagation()}
         onchange={() => onToggleSelect?.()}

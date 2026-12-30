@@ -42,6 +42,11 @@
       <dt>Title</dt>
       <dd>{info.title}</dd>
 
+      {#if info.display_title?.trim()}
+        <dt>Display title</dt>
+        <dd>{info.display_title}</dd>
+      {/if}
+
       <dt>Artist</dt>
       <dd>{info.artist_name}</dd>
 

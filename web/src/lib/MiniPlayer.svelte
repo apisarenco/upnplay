@@ -5,6 +5,7 @@
     artUrl,
     formatDuration,
     type MediaRenderer,
+    trackDisplayTitle,
     type TrackDto,
   } from './api';
 
@@ -170,7 +171,7 @@
 
     <div class="row-meta">
       <div class="player-title-row">
-        <span class="player-title">{track.title}</span>
+        <span class="player-title">{trackDisplayTitle(track)}</span>
       </div>
       <div class="row-sub player-sub">
         {#if track.artist_id != null}

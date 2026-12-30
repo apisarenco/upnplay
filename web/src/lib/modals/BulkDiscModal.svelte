@@ -5,6 +5,8 @@
   let {
     trackCount,
     artists = [],
+    titleSource = $bindable(''),
+    displayTitleSource = $bindable(''),
     artist = $bindable(''),
     album = $bindable(''),
     discNumber = $bindable(''),
@@ -15,6 +17,8 @@
   }: {
     trackCount: number;
     artists?: ArtistDto[];
+    titleSource: string;
+    displayTitleSource: string;
     artist: string;
     album: string;
     discNumber: string | number;
@@ -26,7 +30,9 @@
 
   const hasAnyValue = $derived(
     Boolean(
-      String(artist ?? '').trim() ||
+      String(titleSource ?? '').trim() ||
+        String(displayTitleSource ?? '').trim() ||
+        String(artist ?? '').trim() ||
         String(album ?? '').trim() ||
         String(discNumber ?? '').trim() ||
         String(discTotal ?? '').trim(),
@@ -43,8 +49,28 @@
   {onClose}
 >
   <p class="modal-desc">
-    Apply changes to {trackCount} selected {trackCount === 1 ? 'track' : 'tracks'}. Leave a field blank to keep its current value.
+    Apply changes to {trackCount} selected {trackCount === 1 ? 'track' : 'tracks'}. Leave a field blank or set to "Don't change" to keep its current value.
   </p>
+
+  <label class="bulk-field">
+    <span>Title</span>
+    <select disabled={saving} bind:value={titleSource}>
+      <option value="">Don't change</option>
+      <option value="tags">From tags</option>
+      <option value="filename">From file name</option>
+    </select>
+  </label>
+
+  <label class="bulk-field">
+    <span>Display title</span>
+    <select disabled={saving} bind:value={displayTitleSource}>
+      <option value="">Don't change</option>
+      <option value="empty">Empty</option>
+      <option value="title">From title</option>
+      <option value="tags">From tags</option>
+      <option value="filename">From file name</option>
+    </select>
+  </label>
 
   <label class="bulk-field">
     <span>Artist</span>

@@ -1733,3 +1733,269 @@ async fn prune_duplicate_respects_temporary_exclusions() {
 
     shutdown.cancel();
 }
+
+#[tokio::test]
+async fn placeholder_hard_link_semantics_on_prune_and_delete() {
+    let dir = tempdir().unwrap();
+    let media_dir = dir.path().join("media");
+    let trash_dir = dir.path().join("trash");
+    std::fs::create_dir_all(media_dir.join("AlbumA")).unwrap();
+    std::fs::create_dir_all(media_dir.join("AlbumB")).unwrap();
+    std::fs::create_dir_all(media_dir.join("AlbumC")).unwrap();
+    std::fs::create_dir_all(trash_dir.join("main/AlbumB")).unwrap();
+    std::fs::create_dir_all(trash_dir.join("main/AlbumC")).unwrap();
+
+    let payload = b"REAL-AUDIO-PAYLOAD-HARDLINK-TEST";
+    let phys_a = media_dir.join("AlbumA/01 - Song.flac");
+    std::fs::write(&phys_a, payload).unwrap();
+
+    let link_b = media_dir.join("AlbumB/01 - Song.flac.upnplay");
+    let link_c = media_dir.join("AlbumC/01 - Song.flac.upnplay");
+    for (path, album) in [(&link_b, "Album B"), (&link_c, "Album C")] {
+        let ph = PlaceholderFile {
+            version: 1,
+            target_media_folder_id: "main".into(),
+            target_relative_path: "AlbumA/01 - Song.flac".into(),
+            target_xxhash64: "deadbeef".into(),
+            title: "Shared Song".into(),
+            artist: "Test Artist".into(),
+            album: album.into(),
+            album_artist: Some("Test Artist".into()),
+            year: Some(2020),
+            disc_number: Some(1),
+            disc_subtitle: None,
+            track_number: Some(1),
+        };
+        write_placeholder(path, &ph).unwrap();
+    }
+
+    // Seed trashed entries (as created by deduplication pruning) for both placeholder tracks
+    let trash_b = trash_dir.join("main/AlbumB/01 - Song.flac");
+    let trash_c = trash_dir.join("main/AlbumC/01 - Song.flac");
+    let trash_c_extra = trash_dir.join("main/AlbumC/01 - Song.flac.12345");
+    std::fs::write(&trash_b, b"trashed-b").unwrap();
+    std::fs::write(&trash_c, b"trashed-c").unwrap();
+    std::fs::write(&trash_c_extra, b"trashed-c-2").unwrap();
+
+    let mut cfg = AppConfig::default();
+    cfg.paths.db_path = dir.path().join("hardlink.sqlite");
+    cfg.paths.trash_dir = trash_dir.clone();
+    cfg.paths.media_folders = vec![MediaFolderConfig {
+        id: "main".into(),
+        path: media_dir.clone(),
+    }];
+    cfg.users.push(UserConfig {
+        username: "admin".into(),
+        password: "secret".into(),
+        role: UserRole::Admin,
+        include_paths: Vec::new(),
+        exclude_paths: Vec::new(),
+        tabs: None,
+    });
+
+    let (app, db, shutdown) = test_app(cfg).await;
+
+    let ar_id: i64 = sqlx::query_scalar(
+        "INSERT INTO artists (cached_name, normalized_name) VALUES ('Test Artist', 'test artist') RETURNING id",
+    )
+    .fetch_one(&db.write)
+    .await
+    .unwrap();
+    let al_id: i64 = sqlx::query_scalar(
+        "INSERT INTO albums (album_artist_id, cached_title, normalized_title) VALUES (?, 'Shared Album', 'shared album') RETURNING id",
+    )
+    .bind(ar_id)
+    .fetch_one(&db.write)
+    .await
+    .unwrap();
+
+    let mf_a: i64 = sqlx::query_scalar(
+        "INSERT INTO media_files (media_folder_id, relative_path, is_placeholder, size_bytes, xxhash64, codec, duration_ms)
+         VALUES ('main', 'AlbumA/01 - Song.flac', 0, ?, 'deadbeef', 'flac', 180000) RETURNING id",
+    )
+    .bind(payload.len() as i64)
+    .fetch_one(&db.write)
+    .await
+    .unwrap();
+    let mf_b: i64 = sqlx::query_scalar(
+        "INSERT INTO media_files (media_folder_id, relative_path, is_placeholder, target_file_id, target_media_folder_id, target_relative_path, size_bytes, codec, duration_ms)
+         VALUES ('main', 'AlbumB/01 - Song.flac.upnplay', 1, ?, 'main', 'AlbumA/01 - Song.flac', 0, 'flac', 180000) RETURNING id",
+    )
+    .bind(mf_a)
+    .fetch_one(&db.write)
+    .await
+    .unwrap();
+    let mf_c: i64 = sqlx::query_scalar(
+        "INSERT INTO media_files (media_folder_id, relative_path, is_placeholder, target_file_id, target_media_folder_id, target_relative_path, size_bytes, codec, duration_ms)
+         VALUES ('main', 'AlbumC/01 - Song.flac.upnplay', 1, ?, 'main', 'AlbumA/01 - Song.flac', 0, 'flac', 180000) RETURNING id",
+    )
+    .bind(mf_a)
+    .fetch_one(&db.write)
+    .await
+    .unwrap();
+
+    let mut tids = Vec::new();
+    for mf_id in [mf_a, mf_b, mf_c] {
+        let tid: i64 = sqlx::query_scalar(
+            "INSERT INTO tracks (media_file_id, artist_id, album_id, cached_title, cached_artist, cached_album)
+             VALUES (?, ?, ?, 'Shared Song', 'Test Artist', 'Shared Album') RETURNING id",
+        )
+        .bind(mf_id)
+        .bind(ar_id)
+        .bind(al_id)
+        .fetch_one(&db.write)
+        .await
+        .unwrap();
+        tids.push(tid);
+    }
+    let (t_a, t_b, t_c) = (tids[0], tids[1], tids[2]);
+
+    let login = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/login")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"username":"admin","password":"secret"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::NO_CONTENT);
+    let cookie = login
+        .headers()
+        .get_all(axum::http::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|s| s.starts_with("upnplay_session="))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // 1. Prune the physical track (t_a) while keeping both links (t_b, t_c):
+    //    t_b is promoted to own the physical file; t_c is repointed (DB + .upnplay file) to t_b.
+    let prune_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/tracks/twins/prune")
+                .header("content-type", "application/json")
+                .header("cookie", &cookie)
+                .body(Body::from(
+                    serde_json::json!({ "delete_track_ids": [t_a] }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(prune_resp.status(), StatusCode::OK);
+
+    let phys_b = media_dir.join("AlbumB/01 - Song.flac");
+    assert!(!phys_a.exists(), "original physical path should be moved");
+    assert!(phys_b.exists(), "promoted track B should own the physical file");
+    assert_eq!(std::fs::read(&phys_b).unwrap(), payload);
+    assert!(!link_b.exists(), "promoted track B .upnplay should be removed");
+    assert!(!trash_b.exists(), "promoted track B trashed entry should be cleaned up");
+
+    let (b_is_ph, b_dangling): (i64, i64) = sqlx::query_as(
+        "SELECT is_placeholder, dangling FROM media_files WHERE id = ?",
+    )
+    .bind(mf_b)
+    .fetch_one(&db.read)
+    .await
+    .unwrap();
+    assert_eq!((b_is_ph, b_dangling), (0, 0));
+
+    let (c_is_ph, c_dangling, c_target, c_target_rel): (i64, i64, Option<i64>, Option<String>) =
+        sqlx::query_as(
+            "SELECT is_placeholder, dangling, target_file_id, target_relative_path FROM media_files WHERE id = ?",
+        )
+        .bind(mf_c)
+        .fetch_one(&db.read)
+        .await
+        .unwrap();
+    assert_eq!(c_is_ph, 1);
+    assert_eq!(c_dangling, 0);
+    assert_eq!(c_target, Some(mf_b));
+    assert_eq!(c_target_rel.as_deref(), Some("AlbumB/01 - Song.flac"));
+
+    let ph_c_disk = upnplay::scanner::placeholder::read_placeholder(&link_c).unwrap();
+    assert_eq!(ph_c_disk.target_relative_path, "AlbumB/01 - Song.flac");
+
+    // 2. Delete the now-physical track (t_b) via DELETE /api/admin/tracks/{id}:
+    //    Hard-link semantics: t_c still references the audio, so t_c is promoted to own it!
+    let del_b = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/admin/tracks/{t_b}"))
+                .header("content-type", "application/json")
+                .header("cookie", &cookie)
+                .body(Body::from(r#"{"confirm_name":"Shared Song"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_b.status(), StatusCode::OK);
+
+    let phys_c = media_dir.join("AlbumC/01 - Song.flac");
+    assert!(!phys_b.exists(), "deleted track B physical file should be moved to C");
+    assert!(phys_c.exists(), "surviving link C should be promoted to own the physical file");
+    assert_eq!(std::fs::read(&phys_c).unwrap(), payload);
+    assert!(!link_c.exists(), "promoted track C .upnplay should be removed");
+    assert!(!trash_c.exists(), "promoted track C trashed entry should be removed");
+    assert!(!trash_c_extra.exists(), "all trashed variants for C should be removed");
+
+    let (c_is_ph2, c_dangling2, c_target2): (i64, i64, Option<i64>) = sqlx::query_as(
+        "SELECT is_placeholder, dangling, target_file_id FROM media_files WHERE id = ?",
+    )
+    .bind(mf_c)
+    .fetch_one(&db.read)
+    .await
+    .unwrap();
+    assert_eq!((c_is_ph2, c_dangling2, c_target2), (0, 0, None));
+
+    // 3. Delete the final remaining track (t_c):
+    //    Now that zero references remain, the physical file, links, trashed entries, and DB rows are all gone.
+    let del_c = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/admin/tracks/{t_c}"))
+                .header("content-type", "application/json")
+                .header("cookie", &cookie)
+                .body(Body::from(r#"{"confirm_name":"Shared Song"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_c.status(), StatusCode::OK);
+
+    assert!(!phys_a.exists());
+    assert!(!phys_b.exists());
+    assert!(!phys_c.exists());
+    assert!(!link_b.exists());
+    assert!(!link_c.exists());
+    assert!(!trash_b.exists());
+    assert!(!trash_c.exists());
+    assert!(!trash_c_extra.exists());
+
+    let remaining_tracks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tracks")
+        .fetch_one(&db.read)
+        .await
+        .unwrap();
+    let remaining_files: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM media_files")
+        .fetch_one(&db.read)
+        .await
+        .unwrap();
+    assert_eq!(remaining_tracks, 0);
+    assert_eq!(remaining_files, 0);
+
+    shutdown.cancel();
+}

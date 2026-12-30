@@ -84,6 +84,7 @@ async fn load_playlist_tracks(
         position: i64,
         id: i64,
         title: String,
+        display_title: Option<String>,
         artist_id: Option<i64>,
         artist_name: String,
         album_id: Option<i64>,
@@ -113,6 +114,7 @@ async fn load_playlist_tracks(
             pt.position,
             t.id,
             COALESCE(t.override_title, t.cached_title) AS title,
+            t.display_title,
             t.artist_id,
             COALESCE(t.override_artist, ar.override_name, t.cached_artist) AS artist_name,
             t.album_id,
@@ -161,6 +163,7 @@ async fn load_playlist_tracks(
         .map(|r| db_lib::TrackDto {
             id: r.id,
             title: r.title.clone(),
+            display_title: r.display_title.clone(),
             artist_id: r.artist_id,
             artist_name: r.artist_name.clone(),
             additional_artists: Vec::new(),

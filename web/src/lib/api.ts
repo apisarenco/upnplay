@@ -71,6 +71,7 @@ export interface TrackArtistRef {
 export interface TrackDto {
   id: number;
   title: string;
+  display_title: string | null;
   artist_id: number | null;
   artist_name: string;
   additional_artists: TrackArtistRef[];
@@ -98,6 +99,7 @@ export interface TrackDto {
 export interface TrackInfoDto {
   id: number;
   title: string;
+  display_title: string | null;
   artist_name: string;
   album_title: string;
   disc_number: number | null;
@@ -750,6 +752,13 @@ export function getBestCachedArtUrl(artId: number | null): string | null {
   if (!artId) return null;
   const size = cachedArtSizes.get(artId) ?? 'medium';
   return artUrl(artId, size, false);
+}
+
+export function trackDisplayTitle(
+  track: Pick<TrackDto, 'title' | 'display_title'>,
+): string {
+  const dt = track.display_title?.trim();
+  return dt ? dt : track.title;
 }
 
 export function formatTrackArtists(

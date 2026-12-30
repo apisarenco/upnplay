@@ -467,6 +467,7 @@ async fn browse_object(
                     "SELECT
                         t.id,
                         COALESCE(t.override_title, t.cached_title) AS title,
+                        t.display_title,
                         t.artist_id,
                         COALESCE(t.override_artist, ar.override_name, t.cached_artist) AS artist_name,
                         t.album_id,

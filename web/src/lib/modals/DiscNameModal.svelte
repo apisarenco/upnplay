@@ -26,7 +26,10 @@
   onSubmit={onSubmit}
   {onClose}
 >
-  <input placeholder="Disc name (e.g. Music for Loving)" bind:value={subtitle} />
+  <label class="disc-field">
+    <span>Disc name</span>
+    <input placeholder="e.g. Music for Loving" bind:value={subtitle} />
+  </label>
   <div class="modal-actions">
     <button type="button" class="pill-btn" disabled={saving} onclick={onClose}>Cancel</button>
     <button type="submit" class="pill-btn primary" disabled={saving}>
@@ -34,3 +37,16 @@
     </button>
   </div>
 </ModalShell>
+
+<style>
+  .disc-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 0.82rem;
+    color: var(--text-secondary);
+  }
+  .disc-field > span {
+    font-weight: 600;
+  }
+</style>

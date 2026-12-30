@@ -37,6 +37,7 @@
     formatDuration,
     formatTech,
     formatTrackArtists,
+    trackDisplayTitle,
     setLibraryId,
     setOnUnauthorized,
     type AlbumDetailDto,
@@ -175,6 +176,8 @@
   let showBulkMenu = $state(false);
   let bulkEditModal = $state<{
     trackIds: number[];
+    titleSource: string;
+    displayTitleSource: string;
     artist: string;
     album: string;
     discNumber: string;
@@ -740,7 +743,7 @@
       if (full) artwork.push({ src: new URL(full, window.location.origin).href, sizes: '512x512' });
     }
     navigator.mediaSession.metadata = new MediaMetadata({
-      title: t.title,
+      title: trackDisplayTitle(t),
       artist: t.artist_name,
       album: t.album_title,
       artwork,
@@ -817,6 +820,7 @@
     const previewTrack: TrackDto = {
       id: m.track_id,
       title: m.title,
+      display_title: null,
       artist_id: m.artist_id,
       artist_name: m.artist,
       additional_artists: [],
@@ -1586,6 +1590,7 @@
 
   function editModalFieldsSnapshot(m: {
     title: string;
+    display_title: string;
     artist: string;
     additional_artists: string[];
     newAdditionalArtist: string;
@@ -1601,6 +1606,7 @@
   }): string {
     return JSON.stringify([
       m.title,
+      m.display_title,
       m.artist,
       m.additional_artists,
       m.newAdditionalArtist,
@@ -1656,6 +1662,7 @@
         : [];
     const fields = {
       title: it.title ?? it.name ?? '',
+      display_title: it.display_title ?? '',
       artist: it.artist_name ?? '',
       additional_artists: [...initialExtras],
       newAdditionalArtist: '',
@@ -1673,6 +1680,7 @@
       kind,
       id: it.id,
       ...fields,
+      initialDisplayTitle: fields.display_title,
       initialAdditionalArtists: [...initialExtras],
       initialYear: fields.year,
       initialReleaseCountry: fields.release_country,
@@ -1777,8 +1785,11 @@
       }
       const extrasChanged =
         JSON.stringify(finalExtras) !== JSON.stringify(modal.initialAdditionalArtists);
+      const displayTitleChanged =
+        modal.display_title.trim() !== modal.initialDisplayTitle.trim();
       await api.editTrack(modal.id, {
         title: modal.title.trim() || undefined,
+        display_title: displayTitleChanged ? modal.display_title.trim() : undefined,
         artist: modal.artist.trim() || undefined,
         additional_artists: extrasChanged ? finalExtras : undefined,
         album: modal.album.trim() || undefined,
@@ -2193,6 +2204,8 @@
     bulkEditModal = {
       trackIds,
       artist: '',
+      titleSource: '',
+      displayTitleSource: '',
       album: '',
       discNumber: '',
       discTotal: '',
@@ -2204,11 +2217,15 @@
     e.preventDefault();
     if (!bulkEditModal || bulkEditModal.saving) return;
     const payload: Record<string, unknown> = {};
+    const titleSource = bulkEditModal.titleSource.trim();
+    const displayTitleSource = bulkEditModal.displayTitleSource.trim();
     const artist = bulkEditModal.artist.trim();
     const album = bulkEditModal.album.trim();
     const discRaw = String(bulkEditModal.discNumber ?? '').trim();
     const totalRaw = String(bulkEditModal.discTotal ?? '').trim();
 
+    if (titleSource) payload.title_source = titleSource;
+    if (displayTitleSource) payload.display_title_source = displayTitleSource;
     if (artist) payload.artist = artist;
     if (album) payload.album = album;
     if (discRaw) {
@@ -4218,6 +4235,8 @@
     <BulkDiscModal
       trackCount={bulkEditModal.trackIds.length}
       artists={artists}
+      bind:titleSource={bulkEditModal.titleSource}
+      bind:displayTitleSource={bulkEditModal.displayTitleSource}
       bind:artist={bulkEditModal.artist}
       bind:album={bulkEditModal.album}
       bind:discNumber={bulkEditModal.discNumber}

@@ -118,6 +118,9 @@ pub struct EditEntityResp {
 #[derive(Deserialize)]
 pub struct EditTrackReq {
     pub title: Option<String>,
+    pub title_source: Option<String>,
+    pub display_title: Option<String>,
+    pub display_title_source: Option<String>,
     pub artist: Option<String>,
     pub additional_artists: Option<Vec<String>>,
     pub album: Option<String>,
@@ -240,11 +243,108 @@ pub async fn edit_track(
         None
     };
 
+    let title_source = body
+        .title_source
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let display_title_source = body
+        .display_title_source
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let (mut update_title, mut new_title) = match body.title {
+        Some(t) => (true, Some(t)),
+        None => (false, None),
+    };
+    let mut update_display_title = body.display_title.is_some();
+    let mut new_display_title = body
+        .display_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if title_source.is_some() || matches!(display_title_source, Some("title" | "tags" | "filename")) {
+        let meta: Option<(String, Option<String>, String)> = sqlx::query_as(
+            "SELECT t.cached_title, t.override_title, mf.relative_path
+             FROM tracks t
+             JOIN media_files mf ON mf.id = t.media_file_id
+             WHERE t.id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&state.db.read)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+        if let Some((cached_title, override_title, rel_path)) = meta {
+            let file_stem = std::path::Path::new(&rel_path)
+                .file_stem()
+                .map(|s| s.to_string_lossy().trim().to_string())
+                .filter(|s| !s.is_empty());
+
+            match title_source {
+                Some("tags") => {
+                    update_title = true;
+                    new_title = None; // Clear override_title so cached_title (from tags) is used
+                }
+                Some("filename") => {
+                    if let Some(ref stem) = file_stem {
+                        update_title = true;
+                        new_title = Some(stem.clone());
+                    }
+                }
+                _ => {}
+            }
+
+            let effective_title = if update_title {
+                new_title
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&cached_title)
+                    .to_string()
+            } else {
+                override_title
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(&cached_title)
+                    .to_string()
+            };
+
+            match display_title_source {
+                Some("empty") => {
+                    update_display_title = true;
+                    new_display_title = None;
+                }
+                Some("title") => {
+                    update_display_title = true;
+                    new_display_title = Some(effective_title).filter(|s| !s.trim().is_empty());
+                }
+                Some("tags") => {
+                    update_display_title = true;
+                    new_display_title = Some(cached_title).filter(|s| !s.trim().is_empty());
+                }
+                Some("filename") => {
+                    if let Some(stem) = file_stem {
+                        update_display_title = true;
+                        new_display_title = Some(stem);
+                    }
+                }
+                _ => {}
+            }
+        }
+    } else if display_title_source == Some("empty") {
+        update_display_title = true;
+        new_display_title = None;
+    }
+
     sqlx::query(
         "UPDATE tracks SET
             artist_id = COALESCE(?, artist_id),
             album_id = COALESCE(?, album_id),
-            override_title = COALESCE(?, override_title),
+            override_title = CASE WHEN ? THEN ? ELSE override_title END,
+            display_title = CASE WHEN ? THEN ? ELSE display_title END,
             override_artist = COALESCE(?, override_artist),
             override_album = COALESCE(?, override_album),
             override_album_artist = COALESCE(?, override_album_artist),
@@ -258,7 +358,10 @@ pub async fn edit_track(
     )
     .bind(new_artist_id)
     .bind(new_album_id)
-    .bind(body.title)
+    .bind(update_title)
+    .bind(new_title)
+    .bind(update_display_title)
+    .bind(new_display_title)
     .bind(body.artist)
     .bind(body.album)
     .bind(body.album_artist)
@@ -1968,6 +2071,44 @@ pub struct DeleteEntityResp {
     pub deleted_artists: usize,
 }
 
+fn remove_trashed_entries(trash_dir: &std::path::Path, media_folder_id: &str, relative_path: &str) {
+    let orig_rel = relative_path.strip_suffix(".upnplay").unwrap_or(relative_path);
+    let base = trash_dir.join(media_folder_id).join(orig_rel);
+    if base.is_file() {
+        let _ = std::fs::remove_file(&base);
+    }
+    if let (Some(parent), Some(file_name)) = (base.parent(), base.file_name().and_then(|n| n.to_str())) {
+        let prefix = format!("{file_name}.");
+        if let Ok(entries) = std::fs::read_dir(parent) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with(&prefix))
+                {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+        }
+    }
+}
+
+fn repoint_placeholder_on_disk(
+    abs_path: &std::path::Path,
+    new_folder_id: &str,
+    new_rel_path: &str,
+) {
+    if !abs_path.is_file() {
+        return;
+    }
+    if let Ok(mut ph) = crate::scanner::placeholder::read_placeholder(abs_path) {
+        ph.target_media_folder_id = new_folder_id.to_string();
+        ph.target_relative_path = new_rel_path.to_string();
+        let _ = crate::scanner::placeholder::write_placeholder(abs_path, &ph);
+    }
+}
+
 async fn delete_tracks_and_prune_parents(
     state: &AppState,
     track_ids: &[i64],
@@ -1975,6 +2116,14 @@ async fn delete_tracks_and_prune_parents(
     extra_artist_ids: &[i64],
 ) -> Result<DeleteEntityResp, StatusCode> {
     let cfg = state.config.load();
+    let resolve_abs = |folder_id: &str, rel: &str| -> Option<std::path::PathBuf> {
+        cfg.paths
+            .media_folders
+            .iter()
+            .find(|f| f.id == folder_id)
+            .map(|f| f.path.join(rel))
+    };
+
     let mut affected_albums: std::collections::HashSet<i64> =
         extra_album_ids.iter().copied().collect();
     let mut affected_artists: std::collections::HashSet<i64> =
@@ -1985,12 +2134,13 @@ async fn delete_tracks_and_prune_parents(
         media_file_id: i64,
         media_folder_id: String,
         relative_path: String,
+        is_placeholder: bool,
     }
 
     let mut targets: Vec<TrackToDelete> = Vec::with_capacity(track_ids.len());
     for &tid in track_ids {
-        let row: Option<(i64, Option<i64>, Option<i64>, String, String)> = sqlx::query_as(
-            "SELECT t.media_file_id, t.album_id, t.artist_id, mf.media_folder_id, mf.relative_path
+        let row: Option<(i64, Option<i64>, Option<i64>, String, String, bool)> = sqlx::query_as(
+            "SELECT t.media_file_id, t.album_id, t.artist_id, mf.media_folder_id, mf.relative_path, (mf.is_placeholder != 0)
              FROM tracks t
              JOIN media_files mf ON mf.id = t.media_file_id
              WHERE t.id = ?",
@@ -2000,7 +2150,7 @@ async fn delete_tracks_and_prune_parents(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-        if let Some((mf_id, album_id, artist_id, folder_id, rel_path)) = row {
+        if let Some((mf_id, album_id, artist_id, folder_id, rel_path, is_placeholder)) = row {
             if let Some(aid) = album_id {
                 affected_albums.insert(aid);
             }
@@ -2021,33 +2171,13 @@ async fn delete_tracks_and_prune_parents(
                 media_file_id: mf_id,
                 media_folder_id: folder_id,
                 relative_path: rel_path,
+                is_placeholder,
             });
         }
     }
 
-    // Physically delete each affected file from disk (ignore NotFound if already removed)
-    for t in &targets {
-        if let Some(folder) = cfg
-            .paths
-            .media_folders
-            .iter()
-            .find(|f| f.id == t.media_folder_id)
-        {
-            let abs_path = folder.path.join(&t.relative_path);
-            match std::fs::remove_file(&abs_path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    tracing::error!(
-                        path = %abs_path.display(),
-                        error = %e,
-                        "failed to physically delete media file"
-                    );
-                    return Err(StatusCode::INTERNAL_SERVER_ERROR);
-                }
-            }
-        }
-    }
+    let deleting_mf_ids: std::collections::HashSet<i64> =
+        targets.iter().map(|t| t.media_file_id).collect();
 
     let mut tx = state
         .db
@@ -2057,16 +2187,140 @@ async fn delete_tracks_and_prune_parents(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     for t in &targets {
-        // Mark any .upnplay placeholders pointing at this file as dangling
-        sqlx::query(
-            "UPDATE media_files
-             SET dangling = 1, target_file_id = NULL, updated_at = datetime('now')
-             WHERE target_file_id = ?",
-        )
-        .bind(t.media_file_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if !t.is_placeholder {
+            // Hard-link semantics: if any surviving .upnplay placeholder still points to this
+            // physical file, promote one survivor to own the physical file and repoint the rest.
+            let survivors: Vec<(i64, String, String)> = sqlx::query_as(
+                "SELECT id, media_folder_id, relative_path
+                 FROM media_files
+                 WHERE target_file_id = ? AND is_placeholder != 0
+                 ORDER BY id ASC",
+            )
+            .bind(t.media_file_id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+            let surviving: Vec<(i64, String, String)> = survivors
+                .into_iter()
+                .filter(|(id, _, _)| !deleting_mf_ids.contains(id))
+                .collect();
+
+            if let Some((keeper_mf_id, keeper_folder, keeper_rel)) = surviving.first() {
+                let src_abs = resolve_abs(&t.media_folder_id, &t.relative_path);
+                let keeper_ph_abs = resolve_abs(keeper_folder, keeper_rel);
+                let new_rel = keeper_rel
+                    .strip_suffix(".upnplay")
+                    .unwrap_or(keeper_rel)
+                    .to_string();
+                let dst_abs = resolve_abs(keeper_folder, &new_rel);
+
+                if let (Some(src), Some(dst)) = (src_abs.as_ref(), dst_abs.as_ref())
+                    && src.exists()
+                    && src != dst
+                {
+                    if let Some(parent) = dst.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    if std::fs::rename(src, dst).is_err() {
+                        std::fs::copy(src, dst).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                        let _ = std::fs::remove_file(src);
+                    }
+                }
+                if let (Some(ph_abs), Some(dst)) = (keeper_ph_abs.as_ref(), dst_abs.as_ref())
+                    && ph_abs.exists()
+                    && ph_abs != dst
+                {
+                    let _ = std::fs::remove_file(ph_abs);
+                }
+                remove_trashed_entries(&cfg.paths.trash_dir, keeper_folder, keeper_rel);
+
+                sqlx::query(
+                    "UPDATE media_files SET
+                        relative_path = ?,
+                        is_placeholder = 0,
+                        target_file_id = NULL,
+                        target_media_folder_id = NULL,
+                        target_relative_path = NULL,
+                        target_xxhash64 = NULL,
+                        dangling = 0,
+                        size_bytes = (SELECT size_bytes FROM media_files WHERE id = ?),
+                        xxhash64 = (SELECT xxhash64 FROM media_files WHERE id = ?),
+                        codec = (SELECT codec FROM media_files WHERE id = ?),
+                        sample_rate = (SELECT sample_rate FROM media_files WHERE id = ?),
+                        bit_depth = (SELECT bit_depth FROM media_files WHERE id = ?),
+                        bitrate_kbps = (SELECT bitrate_kbps FROM media_files WHERE id = ?),
+                        duration_ms = (SELECT duration_ms FROM media_files WHERE id = ?),
+                        updated_at = datetime('now')
+                     WHERE id = ?",
+                )
+                .bind(&new_rel)
+                .bind(t.media_file_id)
+                .bind(t.media_file_id)
+                .bind(t.media_file_id)
+                .bind(t.media_file_id)
+                .bind(t.media_file_id)
+                .bind(t.media_file_id)
+                .bind(t.media_file_id)
+                .bind(keeper_mf_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+                for (other_id, other_folder, other_rel) in surviving.iter().skip(1) {
+                    sqlx::query(
+                        "UPDATE media_files
+                         SET target_file_id = ?, target_media_folder_id = ?, target_relative_path = ?, updated_at = datetime('now')
+                         WHERE id = ?",
+                    )
+                    .bind(keeper_mf_id)
+                    .bind(keeper_folder)
+                    .bind(&new_rel)
+                    .bind(other_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+                    if let Some(other_abs) = resolve_abs(other_folder, other_rel) {
+                        repoint_placeholder_on_disk(&other_abs, keeper_folder, &new_rel);
+                    }
+                }
+            } else {
+                // No surviving references: physically delete the audio file and any trashed entries.
+                if let Some(abs_path) = resolve_abs(&t.media_folder_id, &t.relative_path) {
+                    match std::fs::remove_file(&abs_path) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            tracing::error!(
+                                path = %abs_path.display(),
+                                error = %e,
+                                "failed to physically delete media file"
+                            );
+                            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+                        }
+                    }
+                }
+            }
+            remove_trashed_entries(&cfg.paths.trash_dir, &t.media_folder_id, &t.relative_path);
+        } else {
+            // Deleting a placeholder: remove its .upnplay file and any trashed entry.
+            if let Some(abs_path) = resolve_abs(&t.media_folder_id, &t.relative_path) {
+                match std::fs::remove_file(&abs_path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        tracing::error!(
+                            path = %abs_path.display(),
+                            error = %e,
+                            "failed to physically delete placeholder file"
+                        );
+                        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+                    }
+                }
+            }
+            remove_trashed_entries(&cfg.paths.trash_dir, &t.media_folder_id, &t.relative_path);
+        }
 
         sqlx::query("DELETE FROM favorites WHERE entity_type = 'track' AND entity_id = ?")
             .bind(t.track_id)
@@ -2528,6 +2782,7 @@ pub async fn prune_track_twins(
             if keeper_ph_abs.exists() && keeper_ph_abs != dst_abs {
                 let _ = std::fs::remove_file(&keeper_ph_abs);
             }
+            remove_trashed_entries(&cfg.paths.trash_dir, &keeper.media_folder_id, &keeper.relative_path);
 
             // Copy technical metadata & mark keeper as physical file
             sqlx::query(
@@ -2562,20 +2817,36 @@ pub async fn prune_track_twins(
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-            // Repoint any other surviving placeholders to the newly promoted physical file
-            sqlx::query(
-                "UPDATE media_files
-                 SET target_file_id = ?, target_media_folder_id = ?, target_relative_path = ?, updated_at = datetime('now')
+            // Repoint any other surviving placeholders to the newly promoted physical file (DB + disk)
+            let other_placeholders: Vec<(i64, String, String)> = sqlx::query_as(
+                "SELECT id, media_folder_id, relative_path
+                 FROM media_files
                  WHERE target_file_id = ? AND id != ?",
             )
-            .bind(keeper.media_file_id)
-            .bind(&keeper.media_folder_id)
-            .bind(&new_rel)
             .bind(phys_del.media_file_id)
             .bind(keeper.media_file_id)
-            .execute(&mut *tx)
+            .fetch_all(&mut *tx)
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+            for (other_id, other_folder, other_rel) in other_placeholders {
+                sqlx::query(
+                    "UPDATE media_files
+                     SET target_file_id = ?, target_media_folder_id = ?, target_relative_path = ?, updated_at = datetime('now')
+                     WHERE id = ?",
+                )
+                .bind(keeper.media_file_id)
+                .bind(&keeper.media_folder_id)
+                .bind(&new_rel)
+                .bind(other_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+                if let Some(other_abs) = resolve_abs(&other_folder, &other_rel) {
+                    repoint_placeholder_on_disk(&other_abs, &keeper.media_folder_id, &new_rel);
+                }
+            }
         }
 
         for del in to_delete {
@@ -2593,6 +2864,7 @@ pub async fn prune_track_twins(
             {
                 let _ = std::fs::remove_file(&abs);
             }
+            remove_trashed_entries(&cfg.paths.trash_dir, &del.media_folder_id, &del.relative_path);
 
             // Transfer stream_count, favorites, and playlist entries to the keeper track
             if del.stream_count > 0 {

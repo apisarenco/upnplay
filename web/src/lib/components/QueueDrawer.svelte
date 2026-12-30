@@ -1,6 +1,6 @@
 <script lang="ts">
   import { fly } from 'svelte/transition';
-  import { formatTrackArtists, type TrackDto } from '../api';
+  import { formatTrackArtists, trackDisplayTitle, type TrackDto } from '../api';
   import Icon from '../Icon.svelte';
 
   let {
@@ -36,7 +36,7 @@
       <div class="row compact" class:playing={i === queueIndex} onclick={() => onPlayIndex(i)}>
         <div class="track-num tabular">{i + 1}</div>
         <div class="row-meta">
-          <div class="row-title">{t.title}</div>
+          <div class="row-title">{trackDisplayTitle(t)}</div>
           <div class="row-sub">{formatTrackArtists(t)}</div>
         </div>
       </div>

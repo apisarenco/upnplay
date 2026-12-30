@@ -6,6 +6,8 @@
     kind: 'track' | 'album' | 'artist';
     id: number;
     title: string;
+    display_title: string;
+    initialDisplayTitle: string;
     artist: string;
     additional_artists: string[];
     initialAdditionalArtists: string[];
@@ -63,28 +65,59 @@
   onSubmit={onSubmit}
   {onClose}
 >
-  <input
-    placeholder={modal.kind === 'artist' ? 'Artist name' : 'Title'}
-    bind:value={modal.title}
-    required
-  />
+  <label class="meta-field">
+    <span>{modal.kind === 'artist' ? 'Artist name' : 'Title'}</span>
+    <input
+      placeholder={modal.kind === 'artist' ? 'Artist name' : 'Title'}
+      bind:value={modal.title}
+      required
+    />
+  </label>
 
   {#if modal.kind === 'album'}
-    <input placeholder="Album artist" bind:value={modal.artist} />
+    <label class="meta-field">
+      <span>Album artist</span>
+      <input placeholder="Album artist" bind:value={modal.artist} />
+    </label>
     <div class="modal-row">
-      <input placeholder="Year" bind:value={modal.year} />
-      <select bind:value={modal.release_format} aria-label="Release format">
-        <option value="">Format (unspecified)</option>
-        <option value="CD">CD</option>
-        <option value="LP">LP</option>
-        <option value="Digital">Digital</option>
-      </select>
+      <label class="meta-field">
+        <span>Year</span>
+        <input placeholder="Year" bind:value={modal.year} />
+      </label>
+      <label class="meta-field">
+        <span>Format</span>
+        <select bind:value={modal.release_format} aria-label="Release format">
+          <option value="">Unspecified</option>
+          <option value="CD">CD</option>
+          <option value="LP">LP</option>
+          <option value="Digital">Digital</option>
+        </select>
+      </label>
     </div>
-    <input placeholder="Country (e.g. Germany, US, Japan)" bind:value={modal.release_country} />
-    <input placeholder="Label (e.g. Harvest, Mercury)" bind:value={modal.label} />
-    <input placeholder="Catalog # (e.g. CDP 7 46025 2)" bind:value={modal.catalog_number} />
+    <label class="meta-field">
+      <span>Country</span>
+      <input placeholder="e.g. Germany, US, Japan" bind:value={modal.release_country} />
+    </label>
+    <label class="meta-field">
+      <span>Label</span>
+      <input placeholder="e.g. Harvest, Mercury" bind:value={modal.label} />
+    </label>
+    <label class="meta-field">
+      <span>Catalog #</span>
+      <input placeholder="e.g. CDP 7 46025 2" bind:value={modal.catalog_number} />
+    </label>
   {:else if modal.kind === 'track'}
-    <input placeholder="Main artist" bind:value={modal.artist} list="known-artists-list" />
+    <label class="meta-field">
+      <span>Display title</span>
+      <input
+        placeholder="UI only, optional (leave blank to use Title)"
+        bind:value={modal.display_title}
+      />
+    </label>
+    <label class="meta-field">
+      <span>Main artist</span>
+      <input placeholder="Main artist" bind:value={modal.artist} list="known-artists-list" />
+    </label>
     <div class="extra-artists-field">
       <span class="extra-artists-label">Additional artists</span>
       {#if modal.additional_artists.length}
@@ -127,13 +160,28 @@
         {/each}
       </datalist>
     </div>
-    <input placeholder="Album" bind:value={modal.album} />
-    <input placeholder="Year" bind:value={modal.year} />
+    <label class="meta-field">
+      <span>Album</span>
+      <input placeholder="Album" bind:value={modal.album} />
+    </label>
+    <label class="meta-field">
+      <span>Year</span>
+      <input placeholder="Year" bind:value={modal.year} />
+    </label>
     <div class="modal-row">
-      <input placeholder="Disc #" bind:value={modal.disc_number} />
-      <input placeholder="Track #" bind:value={modal.track_number} />
+      <label class="meta-field">
+        <span>Disc #</span>
+        <input placeholder="Disc #" bind:value={modal.disc_number} />
+      </label>
+      <label class="meta-field">
+        <span>Track #</span>
+        <input placeholder="Track #" bind:value={modal.track_number} />
+      </label>
     </div>
-    <input placeholder="Disc subtitle (e.g. Music for Loving)" bind:value={modal.disc_subtitle} />
+    <label class="meta-field">
+      <span>Disc subtitle</span>
+      <input placeholder="e.g. Music for Loving" bind:value={modal.disc_subtitle} />
+    </label>
   {/if}
 
   {#if relevantPlugins.length > 0}
@@ -187,13 +235,25 @@
 </ModalShell>
 
 <style>
+  .meta-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    font-size: 0.82rem;
+    color: var(--text-secondary);
+    flex: 1;
+    min-width: 0;
+  }
+  .meta-field > span {
+    font-weight: 600;
+  }
   .extra-artists-field {
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 4px;
   }
   .extra-artists-label {
-    font-size: 0.78rem;
+    font-size: 0.82rem;
     font-weight: 600;
     color: var(--text-secondary);
   }
