@@ -26,6 +26,7 @@
   import TrackInfoModal from './lib/modals/TrackInfoModal.svelte';
   import BulkRenameModal from './lib/modals/BulkRenameModal.svelte';
   import BulkTrackAlbumSyncModal from './lib/modals/BulkTrackAlbumSyncModal.svelte';
+  import RecognizeTracksModal from './lib/modals/RecognizeTracksModal.svelte';
   import PruneTwinsModal from './lib/modals/PruneTwinsModal.svelte';
   import TrackDuplicatesModal from './lib/modals/TrackDuplicatesModal.svelte';
   import DiscNameModal from './lib/modals/DiscNameModal.svelte';
@@ -194,6 +195,7 @@
     saving: boolean;
   } | null>(null);
   let bulkRenameTracks = $state<TrackDto[] | null>(null);
+  let recognizeModalTracks = $state<TrackDto[] | null>(null);
   let bulkTrackAlbumModal = $state<{
     pluginLabel: string;
     actionLabel: string;
@@ -2426,10 +2428,18 @@
     const out: Array<{ plugin: PluginInfo; action: PluginActionDef }> = [];
     for (const p of adminPlugins) {
       for (const a of p.actions?.track ?? []) {
+        if (a.kind === 'recognize_track') continue;
         out.push({ plugin: p, action: a });
       }
     }
     return out;
+  }
+
+  function recognizePlugins(): PluginInfo[] {
+    if (!uiConfig?.features.plugins || !uiConfig?.is_admin) return [];
+    return adminPlugins.filter((p) =>
+      (p.actions?.track ?? []).some((a) => a.kind === 'recognize_track'),
+    );
   }
 
   async function runBulkTrackPluginAction(
@@ -3355,6 +3365,12 @@
                         <Icon name="copy" size={15} />
                         <span>Prune Twins ({filesTrackSelCount})</span>
                       </button>
+                      {#if recognizePlugins().length > 0}
+                        <button onclick={() => { recognizeModalTracks = filesTrackSel; showBulkMenu = false; }}>
+                          <Icon name="search" size={15} />
+                          <span>Identify Tracks ({filesTrackSelCount})</span>
+                        </button>
+                      {/if}
                       {#each trackPluginActions() as pa (`${pa.plugin.name}:${pa.action.id}`)}
                         <button
                           title={`External plugin: ${pa.plugin.display_name || pa.plugin.name}`}
@@ -3640,6 +3656,12 @@
                       <Icon name="copy" size={15} />
                       <span>Prune Twins ({albumSelCount})</span>
                     </button>
+                    {#if recognizePlugins().length > 0}
+                      <button onclick={() => { recognizeModalTracks = selTracks; showBulkMenu = false; }}>
+                        <Icon name="search" size={15} />
+                        <span>Identify Tracks ({albumSelCount})</span>
+                      </button>
+                    {/if}
                     {#each trackPluginActions() as pa (`${pa.plugin.name}:${pa.action.id}`)}
                       <button
                         title={`External plugin: ${pa.plugin.display_name || pa.plugin.name}`}
@@ -3876,6 +3898,12 @@
                         <Icon name="copy" size={15} />
                         <span>Prune Twins ({artistTopSelCount})</span>
                       </button>
+                      {#if recognizePlugins().length > 0}
+                        <button onclick={() => { recognizeModalTracks = selTracks; showBulkMenu = false; }}>
+                          <Icon name="search" size={15} />
+                          <span>Identify Tracks ({artistTopSelCount})</span>
+                        </button>
+                      {/if}
                       {#each trackPluginActions() as pa (`${pa.plugin.name}:${pa.action.id}`)}
                         <button
                           title={`External plugin: ${pa.plugin.display_name || pa.plugin.name}`}
@@ -4020,6 +4048,12 @@
                         <Icon name="copy" size={15} />
                         <span>Prune Twins ({artistAllSelCount})</span>
                       </button>
+                      {#if recognizePlugins().length > 0}
+                        <button onclick={() => { recognizeModalTracks = selTracks; showBulkMenu = false; }}>
+                          <Icon name="search" size={15} />
+                          <span>Identify Tracks ({artistAllSelCount})</span>
+                        </button>
+                      {/if}
                       {#each trackPluginActions() as pa (`${pa.plugin.name}:${pa.action.id}`)}
                         <button
                           title={`External plugin: ${pa.plugin.display_name || pa.plugin.name}`}
@@ -4431,6 +4465,13 @@
       onBulkEdit={cm.kind === 'bulk' ? () => openBulkEditModal() : null}
       onBulkRename={cm.kind === 'bulk' ? () => { bulkRenameTracks = cm.item as TrackDto[]; } : null}
       onBulkPruneTwins={cm.kind === 'bulk' ? () => openPruneTwinsModal(cm.item as TrackDto[]) : null}
+      onRecognizeTracks={recognizePlugins().length > 0
+        ? cm.kind === 'bulk'
+          ? () => { recognizeModalTracks = cm.item as TrackDto[]; }
+          : cm.kind === 'track'
+            ? () => { recognizeModalTracks = [cm.item as TrackDto]; }
+            : null
+        : null}
       onRunTrackPluginAction={cm.kind === 'bulk' ? (plugin, action) => runBulkTrackPluginAction(plugin, action, cm.item as TrackDto[]) : null}
       onTrackPlayNext={() => insertPlayNext([cm.item])}
       onTrackPlayLast={() => appendToQueue([cm.item], 'Added to end of queue')}
@@ -4661,6 +4702,23 @@
         await loadTabData();
       }}
       onClose={() => (bulkRenameTracks = null)}
+    />
+  {/if}
+
+  <!-- Audio Recognition Modal -->
+  {#if recognizeModalTracks}
+    <RecognizeTracksModal
+      tracks={recognizeModalTracks}
+      plugins={recognizePlugins()}
+      onDone={async (count) => {
+        recognizeModalTracks = null;
+        selectedTrackIds = new Set();
+        lastSelectedTrackId = null;
+        showToast(`Updated ${count} identified track${count === 1 ? '' : 's'}`);
+        await loadScreenData(currentScreen, { preserveExisting: true });
+        await loadTabData();
+      }}
+      onClose={() => (recognizeModalTracks = null)}
     />
   {/if}
 

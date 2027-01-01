@@ -1,5 +1,6 @@
 pub mod api;
 pub mod art;
+pub mod audio_fp;
 pub mod auth;
 pub mod config;
 pub mod db;

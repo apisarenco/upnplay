@@ -3,6 +3,7 @@ use crate::config::{AppConfig, PluginAutoMode};
 use crate::db::Database;
 use crate::scanner::hash::xxhash64_bytes;
 use anyhow::{Context, Result};
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -133,6 +134,37 @@ pub struct PluginTrackAlbumPreviewDto {
     pub matches: Vec<PluginTrackAlbumMatchDto>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct RecognizePluginMeta {
+    pub name: String,
+    pub display_name: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RecognizeTrackEvent {
+    Start {
+        total_tasks: usize,
+        total_tracks: usize,
+        plugins: Vec<RecognizePluginMeta>,
+    },
+    Result {
+        track_id: i64,
+        plugin_name: String,
+        plugin_display_name: String,
+        matched: bool,
+        title: Option<String>,
+        artist: Option<String>,
+        album: Option<String>,
+        year: Option<i32>,
+        track_number: Option<i32>,
+        confidence: Option<f64>,
+        permalink: Option<String>,
+        error: Option<String>,
+    },
+    Done,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PluginInfo {
     pub name: String,
@@ -141,6 +173,8 @@ pub struct PluginInfo {
     #[serde(default)]
     pub description: Option<String>,
     pub version: String,
+    #[serde(default)]
+    pub required_config: Vec<String>,
     #[serde(default)]
     pub capabilities: Vec<String>,
     #[serde(default)]
@@ -192,7 +226,10 @@ pub struct PluginQueryResponse {
     pub cacheable: Option<bool>,
     pub title: Option<String>,
     pub artist: Option<String>,
+    pub album: Option<String>,
     pub year: Option<i32>,
+    pub track_number: Option<i32>,
+    pub confidence: Option<f64>,
     pub art_path: Option<String>,
     pub art_url: Option<String>,
     pub art_mime: Option<String>,
@@ -243,9 +280,28 @@ pub async fn discover_plugins(plugins_dir: &Path, timeout_secs: u64) -> Vec<Load
     loaded
 }
 
+/// Returns true if all config keys declared in `info.required_config` are present and non-empty
+/// in `plugins.<name>` in `config.yaml`.
+pub fn is_plugin_configured(cfg: &AppConfig, info: &PluginInfo) -> bool {
+    if info.required_config.is_empty() {
+        return true;
+    }
+    let plugin_cfg = cfg.plugin_config(&info.name);
+    info.required_config.iter().all(|key| {
+        match plugin_cfg.get(key) {
+            Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
+            Some(serde_json::Value::Bool(b)) => *b,
+            Some(serde_json::Value::Number(_)) => true,
+            Some(serde_json::Value::Array(a)) => !a.is_empty(),
+            Some(serde_json::Value::Object(o)) => !o.is_empty(),
+            _ => false,
+        }
+    })
+}
+
 /// Discovers bundled plugins (`/usr/local/share/upnplay/plugins`) plus user plugins in
 /// `cfg.paths.plugins_dir`. User plugins override bundled ones with the same `name`.
-/// Plugins with `plugins.<name>.enabled: false` in `config.yaml` are excluded.
+/// Plugins with `plugins.<name>.enabled: false` or missing `required_config` keys are excluded.
 pub async fn discover_all_plugins(cfg: &AppConfig) -> Vec<LoadedPlugin> {
     let timeout = cfg.scanning.plugin_timeout_secs;
     let mut by_name: HashMap<String, LoadedPlugin> = HashMap::new();
@@ -263,7 +319,20 @@ pub async fn discover_all_plugins(cfg: &AppConfig) -> Vec<LoadedPlugin> {
 
     let mut plugins: Vec<LoadedPlugin> = by_name
         .into_values()
-        .filter(|p| cfg.is_plugin_enabled(&p.info.name))
+        .filter(|p| {
+            if !cfg.is_plugin_enabled(&p.info.name) {
+                return false;
+            }
+            if !is_plugin_configured(cfg, &p.info) {
+                debug!(
+                    plugin = %p.info.name,
+                    required = ?p.info.required_config,
+                    "hiding plugin with missing required config"
+                );
+                return false;
+            }
+            true
+        })
         .collect();
     plugins.sort_by(|a, b| a.info.name.cmp(&b.info.name));
     plugins
@@ -478,9 +547,10 @@ pub async fn preview_tracks_plugin_action(
         .unwrap_or_else(|| plugin.info.name.clone());
     let plugin_config = cfg.plugin_config(&plugin.info.name);
     let timeout = cfg.scanning.plugin_timeout_secs;
+    let concurrency = cfg.scanning.plugin_max_concurrency.max(1);
 
-    let mut matches = Vec::with_capacity(track_ids.len());
-    for &track_id in track_ids {
+    let mut track_inputs = Vec::with_capacity(track_ids.len());
+    for (idx, &track_id) in track_ids.iter().enumerate() {
         let row: Option<(String, String, String, String, i64)> = sqlx::query_as(
             "SELECT
                 COALESCE(t.override_title, t.cached_title),
@@ -498,56 +568,79 @@ pub async fn preview_tracks_plugin_action(
         .fetch_optional(&db.read)
         .await?;
 
-        let Some((track_title, artist_name, current_album, rel_path, duration_ms)) = row else {
-            continue;
-        };
-
-        let payload = serde_json::json!({
-            "scope": "track",
-            "action": action_id,
-            "track_id": track_id,
-            "title": track_title,
-            "artist": artist_name,
-            "album": current_album,
-            "relative_path": rel_path,
-            "duration_ms": duration_ms,
-            "plugin_config": plugin_config,
-        });
-
-        let (matched, proposed_album, proposed_year, permalink) =
-            match run_plugin_query(&plugin.path, &payload, timeout).await {
-                Ok(resp) if resp.matched.unwrap_or(false) => {
-                    let alb = resp
-                        .title
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToString::to_string);
-                    (alb.is_some(), alb, resp.year, resp.permalink)
-                }
-                Ok(_) => (false, None, None, None),
-                Err(e) => {
-                    warn!(plugin = %plugin.info.name, track_id, error = %e, "track plugin query failed");
-                    (false, None, None, None)
-                }
-            };
-
-        let changed = proposed_album
-            .as_deref()
-            .is_some_and(|p| !p.eq_ignore_ascii_case(current_album.trim()));
-
-        matches.push(PluginTrackAlbumMatchDto {
-            track_id,
-            track_title,
-            artist_name,
-            current_album,
-            proposed_album,
-            proposed_year,
-            permalink,
-            matched,
-            changed,
-        });
+        if let Some((track_title, artist_name, current_album, rel_path, duration_ms)) = row {
+            track_inputs.push((idx, track_id, track_title, artist_name, current_album, rel_path, duration_ms));
+        }
     }
+
+    let plugin_path = plugin.path.clone();
+    let plugin_name_str = plugin.info.name.clone();
+    let action_id_str = action_id.to_string();
+
+    let mut indexed_matches: Vec<(usize, PluginTrackAlbumMatchDto)> =
+        futures_util::stream::iter(track_inputs)
+            .map(move |(idx, track_id, track_title, artist_name, current_album, rel_path, duration_ms)| {
+                let plugin_path = plugin_path.clone();
+                let plugin_name_str = plugin_name_str.clone();
+                let action_id_str = action_id_str.clone();
+                let plugin_config = plugin_config.clone();
+                async move {
+                    let payload = serde_json::json!({
+                        "scope": "track",
+                        "action": action_id_str,
+                        "track_id": track_id,
+                        "title": track_title,
+                        "artist": artist_name,
+                        "album": current_album,
+                        "relative_path": rel_path,
+                        "duration_ms": duration_ms,
+                        "plugin_config": plugin_config,
+                    });
+
+                    let (matched, proposed_album, proposed_year, permalink) =
+                        match run_plugin_query(&plugin_path, &payload, timeout).await {
+                            Ok(resp) if resp.matched.unwrap_or(false) => {
+                                let alb = resp
+                                    .title
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToString::to_string);
+                                (alb.is_some(), alb, resp.year, resp.permalink)
+                            }
+                            Ok(_) => (false, None, None, None),
+                            Err(e) => {
+                                warn!(plugin = %plugin_name_str, track_id, error = %e, "track plugin query failed");
+                                (false, None, None, None)
+                            }
+                        };
+
+                    let changed = proposed_album
+                        .as_deref()
+                        .is_some_and(|p| !p.eq_ignore_ascii_case(current_album.trim()));
+
+                    (
+                        idx,
+                        PluginTrackAlbumMatchDto {
+                            track_id,
+                            track_title,
+                            artist_name,
+                            current_album,
+                            proposed_album,
+                            proposed_year,
+                            permalink,
+                            matched,
+                            changed,
+                        },
+                    )
+                }
+            })
+            .buffer_unordered(concurrency)
+            .collect()
+            .await;
+
+    indexed_matches.sort_by_key(|(idx, _)| *idx);
+    let matches = indexed_matches.into_iter().map(|(_, m)| m).collect();
 
     Ok(Some(PluginTrackAlbumPreviewDto {
         plugin_name: plugin.info.name,
@@ -556,6 +649,249 @@ pub async fn preview_tracks_plugin_action(
         action_label: action.label,
         matches,
     }))
+}
+
+struct TrackRecognitionInput {
+    track_id: i64,
+    file_path: PathBuf,
+    relative_path: String,
+    duration_ms: i64,
+    title: String,
+    artist: String,
+    album: String,
+}
+
+async fn load_track_recognition_inputs(
+    db: &Database,
+    cfg: &AppConfig,
+    track_ids: &[i64],
+) -> Vec<TrackRecognitionInput> {
+    let mut out = Vec::with_capacity(track_ids.len());
+    for &track_id in track_ids {
+        let row: Option<(String, String, i64, String, String, String)> = match sqlx::query_as(
+            "SELECT
+                COALESCE(cmf.media_folder_id, mf.media_folder_id),
+                COALESCE(cmf.relative_path, mf.relative_path),
+                COALESCE(cmf.duration_ms, mf.duration_ms),
+                COALESCE(t.override_title, t.cached_title),
+                COALESCE(ar.override_name, ar.cached_name, t.override_artist, t.cached_artist, ''),
+                COALESCE(al.override_title, al.cached_title, t.override_album, t.cached_album, '')
+             FROM tracks t
+             JOIN media_files mf ON mf.id = t.media_file_id
+             LEFT JOIN media_files cmf ON cmf.id = mf.target_file_id
+             LEFT JOIN albums al ON al.id = t.album_id
+             LEFT JOIN artists ar ON ar.id = COALESCE(t.artist_id, al.album_artist_id)
+             WHERE t.id = ? AND COALESCE(cmf.missing, mf.missing) = 0",
+        )
+        .bind(track_id)
+        .fetch_optional(&db.read)
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                warn!(track_id, error = %e, "failed to load track recognition input");
+                None
+            }
+        };
+
+        let Some((folder_id, rel_path, duration_ms, title, artist, album)) = row else {
+            continue;
+        };
+        let Some(folder) = cfg.paths.media_folders.iter().find(|f| f.id == folder_id) else {
+            continue;
+        };
+        let file_path = folder.path.join(&rel_path);
+        out.push(TrackRecognitionInput {
+            track_id,
+            file_path,
+            relative_path: rel_path,
+            duration_ms,
+            title,
+            artist,
+            album,
+        });
+    }
+    out
+}
+
+/// Runs one or more audio recognition plugins (`kind == "recognize_track"`) across `track_ids`
+/// in parallel, streaming `RecognizeTrackEvent` messages over `tx` as each task finishes.
+pub async fn recognize_tracks_stream(
+    db: Database,
+    cfg: Arc<AppConfig>,
+    plugin_names: Vec<String>,
+    track_ids: Vec<i64>,
+    tx: tokio::sync::mpsc::Sender<RecognizeTrackEvent>,
+) {
+    if !cfg.features.plugins || track_ids.is_empty() {
+        let _ = tx.send(RecognizeTrackEvent::Done).await;
+        return;
+    }
+
+    let all_plugins = discover_all_plugins(&cfg).await;
+    let selected_plugins: Vec<(LoadedPlugin, String)> = all_plugins
+        .into_iter()
+        .filter_map(|p| {
+            if !plugin_names.is_empty() && !plugin_names.iter().any(|n| n == &p.info.name) {
+                return None;
+            }
+            let action = p
+                .info
+                .actions
+                .get("track")
+                .and_then(|list| list.iter().find(|a| a.kind == "recognize_track"))?;
+            let action_id = action.id.clone();
+            Some((p, action_id))
+        })
+        .collect();
+
+    if selected_plugins.is_empty() {
+        let _ = tx.send(RecognizeTrackEvent::Done).await;
+        return;
+    }
+
+    let tracks = load_track_recognition_inputs(&db, &cfg, &track_ids).await;
+    let total_tracks = tracks.len();
+    let total_tasks = total_tracks * selected_plugins.len();
+
+    let plugin_metas: Vec<RecognizePluginMeta> = selected_plugins
+        .iter()
+        .map(|(p, _)| RecognizePluginMeta {
+            name: p.info.name.clone(),
+            display_name: p
+                .info
+                .display_name
+                .clone()
+                .unwrap_or_else(|| p.info.name.clone()),
+        })
+        .collect();
+
+    if tx
+        .send(RecognizeTrackEvent::Start {
+            total_tasks,
+            total_tracks,
+            plugins: plugin_metas,
+        })
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    if total_tasks == 0 {
+        let _ = tx.send(RecognizeTrackEvent::Done).await;
+        return;
+    }
+
+    let global_concurrency = (cfg.scanning.plugin_max_concurrency.max(1) * 2).min(12);
+    let timeout = cfg.scanning.plugin_timeout_secs.max(30);
+
+    let mut per_plugin_sems: HashMap<String, Arc<Semaphore>> = HashMap::new();
+    for (p, _) in &selected_plugins {
+        let pcfg = cfg.plugin_config(&p.info.name);
+        let limit = pcfg
+            .get("max_concurrency")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize)
+            .unwrap_or(3)
+            .clamp(1, global_concurrency);
+        per_plugin_sems.insert(p.info.name.clone(), Arc::new(Semaphore::new(limit)));
+    }
+
+    let mut tasks = Vec::with_capacity(total_tasks);
+    for tr in &tracks {
+        for (plugin, action_id) in &selected_plugins {
+            tasks.push((
+                tr.track_id,
+                tr.file_path.clone(),
+                tr.relative_path.clone(),
+                tr.duration_ms,
+                tr.title.clone(),
+                tr.artist.clone(),
+                tr.album.clone(),
+                plugin.clone(),
+                action_id.clone(),
+                cfg.plugin_config(&plugin.info.name),
+                per_plugin_sems
+                    .get(&plugin.info.name)
+                    .cloned()
+                    .unwrap_or_else(|| Arc::new(Semaphore::new(3))),
+            ));
+        }
+    }
+
+    let mut stream = futures_util::stream::iter(tasks)
+        .map(|(track_id, file_path, rel_path, duration_ms, title, artist, album, plugin, action_id, plugin_config, sem)| {
+            async move {
+                let _permit = sem.acquire_owned().await.ok();
+                let plugin_display_name = plugin
+                    .info
+                    .display_name
+                    .clone()
+                    .unwrap_or_else(|| plugin.info.name.clone());
+                let payload = serde_json::json!({
+                    "scope": "track",
+                    "action": action_id,
+                    "track_id": track_id,
+                    "file_path": file_path.to_string_lossy(),
+                    "relative_path": rel_path,
+                    "duration_ms": duration_ms,
+                    "title": title,
+                    "artist": artist,
+                    "album": album,
+                    "plugin_config": plugin_config,
+                });
+
+                match run_plugin_query(&plugin.path, &payload, timeout).await {
+                    Ok(resp) => {
+                        let matched = resp.matched.unwrap_or(false)
+                            && (resp.title.as_deref().is_some_and(|s| !s.trim().is_empty())
+                                || resp.artist.as_deref().is_some_and(|s| !s.trim().is_empty()));
+                        RecognizeTrackEvent::Result {
+                            track_id,
+                            plugin_name: plugin.info.name,
+                            plugin_display_name,
+                            matched,
+                            title: resp.title.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                            artist: resp.artist.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                            album: resp.album.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                            year: resp.year,
+                            track_number: resp.track_number,
+                            confidence: resp.confidence,
+                            permalink: resp.permalink,
+                            error: None,
+                        }
+                    }
+                    Err(e) => {
+                        warn!(plugin = %plugin.info.name, track_id, error = %e, "audio recognition plugin query failed");
+                        RecognizeTrackEvent::Result {
+                            track_id,
+                            plugin_name: plugin.info.name,
+                            plugin_display_name,
+                            matched: false,
+                            title: None,
+                            artist: None,
+                            album: None,
+                            year: None,
+                            track_number: None,
+                            confidence: None,
+                            permalink: None,
+                            error: Some(e.to_string()),
+                        }
+                    }
+                }
+            }
+        })
+        .buffer_unordered(global_concurrency);
+
+    while let Some(ev) = stream.next().await {
+        if tx.send(ev).await.is_err() {
+            // Client cancelled / dropped stream; abort remaining tasks immediately.
+            return;
+        }
+    }
+
+    let _ = tx.send(RecognizeTrackEvent::Done).await;
 }
 
 pub async fn query_single_plugin_for_entity(
@@ -766,10 +1102,15 @@ async fn run_enrichment_inner(
         }
     }
 
-    // 2. Tracks second
+    // 2. Tracks second (only plugins that provide auto-enrichable art/metadata for tracks)
     let track_plugins: Vec<_> = plugins
         .iter()
-        .filter(|p| p.info.capabilities.iter().any(|c| c == "track" || c == "file"))
+        .filter(|p| {
+            p.info.capabilities.iter().any(|c| c == "track" || c == "file")
+                && p.info.provides.get("track").is_some_and(|fields| {
+                    fields.iter().any(|f| f == "art" || f == "metadata")
+                })
+        })
         .cloned()
         .collect();
     if !track_plugins.is_empty() {

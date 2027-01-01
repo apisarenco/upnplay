@@ -31,6 +31,7 @@
     onBulkEdit = null,
     onBulkRename = null,
     onBulkPruneTwins = null,
+    onRecognizeTracks = null,
     onRunTrackPluginAction = null,
     onEdit,
     onRescan,
@@ -67,6 +68,7 @@
     onBulkEdit?: (() => void) | null;
     onBulkRename?: (() => void) | null;
     onBulkPruneTwins?: (() => void) | null;
+    onRecognizeTracks?: (() => void) | null;
     onRunTrackPluginAction?: ((plugin: PluginInfo, action: PluginActionDef) => void) | null;
     onEdit: () => void;
     onRescan: () => void;
@@ -179,6 +181,12 @@
         <button onclick={() => { onBulkPruneTwins(); onClose(); }}>
           <Icon name="copy" size={15} />
           <span>Prune Twins ({item.length})</span>
+        </button>
+      {/if}
+      {#if onRecognizeTracks}
+        <button onclick={() => { onRecognizeTracks(); onClose(); }}>
+          <Icon name="search" size={15} />
+          <span>Identify Tracks ({item.length})</span>
         </button>
       {/if}
       {#if onRunTrackPluginAction}
@@ -297,6 +305,12 @@
       <button onclick={() => { onRescan(); onClose(); }}>
         <Icon name="refresh" size={15} />
         <span>Re-scan</span>
+      </button>
+    {/if}
+    {#if kind === 'track' && onRecognizeTracks}
+      <button onclick={() => { onRecognizeTracks(); onClose(); }}>
+        <Icon name="search" size={15} />
+        <span>Identify Track</span>
       </button>
     {/if}
     {#if kind === 'track' || kind === 'album'}

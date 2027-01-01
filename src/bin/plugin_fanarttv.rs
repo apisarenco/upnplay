@@ -18,6 +18,7 @@ async fn main() {
             "display_name": "fanart.tv",
             "description": "High-resolution artist photos (thumbs), artist logos (HD & standard PNG), and album covers from fanart.tv (resolved via MusicBrainz).",
             "version": PLUGIN_VERSION,
+            "required_config": ["api_key"],
             "capabilities": ["album", "artist"],
             "provides": {
                 "album": ["art"],

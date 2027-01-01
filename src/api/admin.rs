@@ -1935,6 +1935,46 @@ pub async fn preview_tracks_plugin_action(
     Ok(Json(preview))
 }
 
+#[derive(Deserialize)]
+pub struct RecognizeTracksReq {
+    #[serde(default)]
+    pub plugin_names: Vec<String>,
+    pub track_ids: Vec<i64>,
+}
+
+pub async fn recognize_tracks(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Json(body): Json<RecognizeTracksReq>,
+) -> Result<axum::response::Response, StatusCode> {
+    require_admin(&state, &jar).await?;
+    let cfg = state.config.load_full();
+    let db = state.db.clone();
+    let (tx, rx) = tokio::sync::mpsc::channel::<crate::plugins::RecognizeTrackEvent>(32);
+
+    tokio::spawn(async move {
+        crate::plugins::recognize_tracks_stream(db, cfg, body.plugin_names, body.track_ids, tx)
+            .await;
+    });
+
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        let ev = rx.recv().await?;
+        let line = match serde_json::to_string(&ev) {
+            Ok(s) => format!("{s}\n"),
+            Err(_) => return None,
+        };
+        Some((Ok::<String, std::io::Error>(line), rx))
+    });
+
+    axum::response::Response::builder()
+        .status(StatusCode::OK)
+        .header(axum::http::header::CONTENT_TYPE, "application/x-ndjson")
+        .header(axum::http::header::CACHE_CONTROL, "no-store")
+        .header("X-Accel-Buffering", "no")
+        .body(axum::body::Body::from_stream(stream))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
 pub async fn list_duplicates(
     State(state): State<AppState>,
     jar: CookieJar,

@@ -127,3 +127,16 @@ plugins:
     api_key: ""
     # Optional Personal API key for faster access to newly uploaded artwork
     # client_key: ""
+  shazam:
+    enabled: true
+    # No API key required. Generates compact local audio signatures from short slices.
+    # Optional tuning:
+    # max_concurrency: 3
+    # language: "en"
+    # country: "US"
+  acoustid:
+    enabled: true
+    # Free application API key from https://acoustid.org/new-application
+    # Hidden from the UI until api_key is configured.
+    api_key: ""
+    # max_concurrency: 3

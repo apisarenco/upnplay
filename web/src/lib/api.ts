@@ -231,6 +231,36 @@ export interface PluginTrackAlbumPreviewDto {
   matches: PluginTrackAlbumMatchDto[];
 }
 
+export interface RecognizePluginMeta {
+  name: string;
+  display_name: string;
+}
+
+export interface RecognizeTrackResult {
+  track_id: number;
+  plugin_name: string;
+  plugin_display_name: string;
+  matched: boolean;
+  title: string | null;
+  artist: string | null;
+  album: string | null;
+  year: number | null;
+  track_number: number | null;
+  confidence: number | null;
+  permalink: string | null;
+  error: string | null;
+}
+
+export type RecognizeTrackEvent =
+  | {
+      type: 'start';
+      total_tasks: number;
+      total_tracks: number;
+      plugins: RecognizePluginMeta[];
+    }
+  | ({ type: 'result' } & RecognizeTrackResult)
+  | { type: 'done' };
+
 export interface PluginTrackSyncPreviewDto {
   plugin_name: string;
   plugin_display_name: string;
@@ -717,6 +747,51 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ plugin_name, action_id, track_ids }),
     }),
+  recognizeTracks: async (
+    plugin_names: string[],
+    track_ids: number[],
+    onEvent: (ev: RecognizeTrackEvent) => void,
+    signal?: AbortSignal,
+  ): Promise<void> => {
+    const res = await fetch('/api/admin/tracks/recognize', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ plugin_names, track_ids }),
+      signal,
+    });
+    if (!res.ok) {
+      throw new ApiError(res.status, `HTTP ${res.status}`);
+    }
+    if (!res.body) return;
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let nl: number;
+      while ((nl = buffer.indexOf('\n')) !== -1) {
+        const line = buffer.slice(0, nl).trim();
+        buffer = buffer.slice(nl + 1);
+        if (!line) continue;
+        try {
+          onEvent(JSON.parse(line) as RecognizeTrackEvent);
+        } catch {
+          // ignore malformed line
+        }
+      }
+    }
+    const trailing = buffer.trim();
+    if (trailing) {
+      try {
+        onEvent(JSON.parse(trailing) as RecognizeTrackEvent);
+      } catch {
+        // ignore
+      }
+    }
+  },
   previewTrackTwins: (track_ids: number[], scope_track_ids?: number[]) =>
     req<PreviewTwinsResp>('/api/admin/tracks/twins/preview', {
       method: 'POST',

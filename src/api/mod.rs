@@ -289,6 +289,10 @@ pub fn build_api_router_with_external(state: AppState, force_external: bool) -> 
             post(admin::preview_tracks_plugin_action),
         )
         .route(
+            "/api/admin/tracks/recognize",
+            post(admin::recognize_tracks),
+        )
+        .route(
             "/api/admin/tracks/twins/preview",
             post(admin::preview_track_twins),
         )

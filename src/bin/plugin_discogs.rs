@@ -24,6 +24,7 @@ async fn main() {
             "display_name": "Discogs",
             "description": "Curated album cover art, artist photos, record labels, genres/styles, and artist biographies from Discogs.",
             "version": PLUGIN_VERSION,
+            "required_config": ["token"],
             "capabilities": ["album", "artist", "track"],
             "provides": {
                 "album": ["art", "metadata", "tracks"],

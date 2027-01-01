@@ -24,11 +24,15 @@ RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
     echo "fn main() {}" > src/main.rs && \
     echo "fn main() {}" > src/bin/plugin_discogs.rs && \
     echo "fn main() {}" > src/bin/plugin_fanarttv.rs && \
+    echo "fn main() {}" > src/bin/plugin_shazam.rs && \
+    echo "fn main() {}" > src/bin/plugin_acoustid.rs && \
     cargo build --release --bins && \
     rm -rf src \
       target/release/upnplay \
       target/release/upnplay-plugin-discogs \
       target/release/upnplay-plugin-fanarttv \
+      target/release/upnplay-plugin-shazam \
+      target/release/upnplay-plugin-acoustid \
       target/release/deps/upnplay* \
       target/release/deps/libupnplay* \
       target/release/.fingerprint/upnplay-*
@@ -49,6 +53,8 @@ WORKDIR /app
 COPY --from=rust-builder /app/target/release/upnplay /usr/local/bin/upnplay
 COPY --from=rust-builder /app/target/release/upnplay-plugin-discogs /usr/local/share/upnplay/plugins/upnplay-plugin-discogs
 COPY --from=rust-builder /app/target/release/upnplay-plugin-fanarttv /usr/local/share/upnplay/plugins/upnplay-plugin-fanarttv
+COPY --from=rust-builder /app/target/release/upnplay-plugin-shazam /usr/local/share/upnplay/plugins/upnplay-plugin-shazam
+COPY --from=rust-builder /app/target/release/upnplay-plugin-acoustid /usr/local/share/upnplay/plugins/upnplay-plugin-acoustid
 COPY search_folding /usr/local/share/upnplay/search_folding
 COPY config.example.yaml /etc/upnplay/config.yaml
 

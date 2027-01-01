@@ -2641,3 +2641,234 @@ async fn duplicate_trash_stream_and_restore_preserves_high_quality_copy() {
 
     shutdown.cancel();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn audio_recognition_plugins_hide_unconfigured_and_stream_parallel_results() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().unwrap();
+    let media_dir = dir.path().join("media");
+    let plugins_dir = dir.path().join("plugins");
+    std::fs::create_dir_all(&media_dir).unwrap();
+    std::fs::create_dir_all(&plugins_dir).unwrap();
+
+    let t1_path = media_dir.join("Track 1.mp3");
+    let t2_path = media_dir.join("Track 2.mp3");
+    std::fs::write(&t1_path, b"AUDIO-1").unwrap();
+    std::fs::write(&t2_path, b"AUDIO-2").unwrap();
+
+    // Plugin 1: requires api_key (unconfigured -> must be hidden from /api/admin/plugins)
+    let keyed_plugin = plugins_dir.join("mock-keyed");
+    std::fs::write(
+        &keyed_plugin,
+        r#"#!/bin/sh
+if [ "$2" = "--info" ]; then
+  echo '{"name":"mock_keyed","display_name":"Mock Keyed","version":"1.0.0","required_config":["api_key"],"capabilities":["track"],"provides":{"track":["title"]},"actions":{"track":[{"id":"recognize_track","label":"Identify","kind":"recognize_track"}]}}'
+  exit 0
+fi
+echo '{"matched":false}'
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&keyed_plugin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Plugin 2: no key required -> must be visible and receive resolved file_path
+    let open_plugin = plugins_dir.join("mock-open");
+    std::fs::write(
+        &open_plugin,
+        r#"#!/bin/sh
+if [ "$2" = "--info" ]; then
+  echo '{"name":"mock_open","display_name":"Mock Open","version":"1.0.0","required_config":[],"capabilities":["track"],"provides":{"track":["title","artist","album","year"]},"actions":{"track":[{"id":"recognize_track","label":"Identify","kind":"recognize_track"}]}}'
+  exit 0
+fi
+INPUT=$(cat)
+case "$INPUT" in
+  *"Track 1.mp3"*)
+    echo '{"matched":true,"title":"Группа крови","artist":"Кино","album":"Группа крови","year":1988,"confidence":0.97}'
+    ;;
+  *"Track 2.mp3"*)
+    echo '{"matched":true,"title":"Кукушка","artist":"Кино","album":"Чёрный альбом","year":1990,"confidence":0.93}'
+    ;;
+  *)
+    echo '{"matched":false}'
+    ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&open_plugin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut cfg = AppConfig::default();
+    cfg.paths.db_path = dir.path().join("db.sqlite");
+    cfg.paths.art_cache_dir = dir.path().join("art");
+    cfg.paths.trash_dir = dir.path().join("trash");
+    cfg.paths.plugins_dir = plugins_dir.clone();
+    cfg.paths.media_folders = vec![MediaFolderConfig {
+        id: "main".into(),
+        path: media_dir.clone(),
+    }];
+    cfg.plugins
+        .insert("mock_keyed".into(), serde_json::json!({ "api_key": "" }));
+    cfg.users.push(UserConfig {
+        username: "admin".into(),
+        password: "changeme".into(),
+        role: UserRole::Admin,
+        include_paths: Vec::new(),
+        exclude_paths: Vec::new(),
+        tabs: None,
+    });
+
+    let (app, db, shutdown) = test_app(cfg).await;
+
+    let ar_id: i64 = sqlx::query_scalar(
+        "INSERT INTO artists (cached_name, normalized_name, sort_name) VALUES ('Unknown', 'unknown', 'Unknown') RETURNING id",
+    )
+    .fetch_one(&db.write)
+    .await
+    .unwrap();
+    let al_id: i64 = sqlx::query_scalar(
+        "INSERT INTO albums (album_artist_id, cached_title, normalized_title, sort_name) VALUES (?, ',,,', ',,,', ',,,') RETURNING id",
+    )
+    .bind(ar_id)
+    .fetch_one(&db.write)
+    .await
+    .unwrap();
+
+    let mut track_ids = Vec::new();
+    for (idx, rel) in ["Track 1.mp3", "Track 2.mp3"].iter().enumerate() {
+        let mf_id: i64 = sqlx::query_scalar(
+            "INSERT INTO media_files (media_folder_id, relative_path, is_placeholder, size_bytes, codec, duration_ms)
+             VALUES ('main', ?, 0, 7, 'mp3', 200000) RETURNING id",
+        )
+        .bind(*rel)
+        .fetch_one(&db.write)
+        .await
+        .unwrap();
+        let tid: i64 = sqlx::query_scalar(
+            "INSERT INTO tracks (media_file_id, artist_id, album_id, cached_title, cached_artist, cached_album)
+             VALUES (?, ?, ?, ?, 'Unknown', ',,,') RETURNING id",
+        )
+        .bind(mf_id)
+        .bind(ar_id)
+        .bind(al_id)
+        .bind(format!("Track {}", idx + 1))
+        .fetch_one(&db.write)
+        .await
+        .unwrap();
+        track_ids.push(tid);
+    }
+
+    // Unauthenticated request to recognize must be rejected
+    let unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/tracks/recognize")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "plugin_names": ["mock_open"], "track_ids": track_ids })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let login_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/auth/login")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"username":"admin","password":"changeme"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let cookie = login_resp
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // 1. /api/admin/plugins must expose mock_open and hide unconfigured mock_keyed
+    let list_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/admin/plugins")
+                .header("cookie", &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list_body = axum::body::to_bytes(list_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let listed: Vec<serde_json::Value> = serde_json::from_slice(&list_body).unwrap();
+    assert!(listed.iter().any(|p| p["name"] == "mock_open"));
+    assert!(!listed.iter().any(|p| p["name"] == "mock_keyed"));
+
+    // 2. Streaming recognition resolves real file_path and returns both tracks
+    let rec_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/admin/tracks/recognize")
+                .header("content-type", "application/json")
+                .header("cookie", &cookie)
+                .body(Body::from(
+                    serde_json::json!({ "plugin_names": ["mock_open"], "track_ids": track_ids })
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rec_resp.status(), StatusCode::OK);
+    let rec_bytes = axum::body::to_bytes(rec_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let events: Vec<serde_json::Value> = String::from_utf8(rec_bytes.to_vec())
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+
+    assert_eq!(events.first().unwrap()["type"], "start");
+    assert_eq!(events.last().unwrap()["type"], "done");
+    let results: Vec<&serde_json::Value> = events
+        .iter()
+        .filter(|e| e["type"] == "result")
+        .collect();
+    assert_eq!(results.len(), 2);
+    assert!(results.iter().any(|r| {
+        r["track_id"] == track_ids[0]
+            && r["matched"] == true
+            && r["title"] == "Группа крови"
+            && r["artist"] == "Кино"
+            && r["year"] == 1988
+    }));
+    assert!(results.iter().any(|r| {
+        r["track_id"] == track_ids[1]
+            && r["matched"] == true
+            && r["title"] == "Кукушка"
+            && r["album"] == "Чёрный альбом"
+    }));
+
+    shutdown.cancel();
+}
