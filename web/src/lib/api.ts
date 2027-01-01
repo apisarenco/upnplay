@@ -538,10 +538,40 @@ export const api = {
     req<void>(`/api/favorites/${type}/${id}`, { method: fav ? 'PUT' : 'DELETE' }),
 
   renderers: () => req<MediaRenderer[]>('/api/cast/renderers'),
+  castStatus: (rid: string) =>
+    req<{
+      transport_state: string;
+      position_ms: number | null;
+      duration_ms: number | null;
+      volume: number;
+      muted: boolean;
+    }>(`/api/cast/${encodeURIComponent(rid)}/status`),
+  castSession: (rid: string) =>
+    req<{
+      queue: TrackDto[];
+      queue_index: number;
+      status: {
+        transport_state: string;
+        position_ms: number | null;
+        duration_ms: number | null;
+        volume: number;
+        muted: boolean;
+      } | null;
+    }>(`/api/cast/${encodeURIComponent(rid)}/session`),
   castPlayQueue: (rid: string, track_ids: number[], start_index = 0) =>
     req<void>(`/api/cast/${encodeURIComponent(rid)}/play-queue`, {
       method: 'POST',
       body: JSON.stringify({ track_ids, start_index }),
+    }),
+  castQueueNext: (rid: string, track_ids: number[]) =>
+    req<void>(`/api/cast/${encodeURIComponent(rid)}/queue/next`, {
+      method: 'POST',
+      body: JSON.stringify({ track_ids }),
+    }),
+  castQueueAppend: (rid: string, track_ids: number[]) =>
+    req<void>(`/api/cast/${encodeURIComponent(rid)}/queue/append`, {
+      method: 'POST',
+      body: JSON.stringify({ track_ids }),
     }),
   castAction: (rid: string, action: 'play' | 'pause' | 'next' | 'prev') =>
     req<void>(`/api/cast/${encodeURIComponent(rid)}/${action}`, { method: 'POST' }),

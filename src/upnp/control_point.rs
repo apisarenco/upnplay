@@ -21,6 +21,15 @@ pub struct MediaRenderer {
     pub muted: bool,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct RendererStatus {
+    pub transport_state: String,
+    pub position_ms: Option<i64>,
+    pub duration_ms: Option<i64>,
+    pub volume: u8,
+    pub muted: bool,
+}
+
 pub struct ControlPoint {
     client: Client,
     renderers: RwLock<HashMap<String, MediaRenderer>>,
@@ -83,6 +92,7 @@ impl ControlPoint {
         &self,
         renderer_id: &str,
         stream_url: &str,
+        mime: &str,
         title: &str,
         artist: &str,
         album: &str,
@@ -94,11 +104,23 @@ impl ControlPoint {
                 .context("renderer or AVTransport control URL not found")?
         };
 
+        // Stop any previously loaded/paused track (e.g. from an earlier cast session) so
+        // UPnP renderers like WiiM/Sonos flush their transport state before SetAVTransportURI.
+        if self
+            .soap_call(&av_url, "AVTransport", "Stop", "<InstanceID>0</InstanceID>")
+            .await
+            .is_ok()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        }
+
         let meta = format!(
-            r#"<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"><item id="0" parentID="-1" restricted="1"><dc:title>{}</dc:title><upnp:artist>{}</upnp:artist><upnp:album>{}</upnp:album><upnp:class>object.item.audioItem.musicTrack</upnp:class></item></DIDL-Lite>"#,
+            r#"<DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"><item id="0" parentID="-1" restricted="1"><dc:title>{}</dc:title><upnp:artist>{}</upnp:artist><upnp:album>{}</upnp:album><upnp:class>object.item.audioItem.musicTrack</upnp:class><res protocolInfo="http-get:*:{}:*">{}</res></item></DIDL-Lite>"#,
             xml_escape(title),
             xml_escape(artist),
-            xml_escape(album)
+            xml_escape(album),
+            xml_escape(mime),
+            xml_escape(stream_url)
         );
 
         let set_uri_body = format!(
@@ -108,18 +130,106 @@ impl ControlPoint {
         );
         self.soap_call(&av_url, "AVTransport", "SetAVTransportURI", &set_uri_body)
             .await?;
-        self.soap_call(
-            &av_url,
-            "AVTransport",
-            "Play",
-            "<InstanceID>0</InstanceID><Speed>1</Speed>",
-        )
-        .await?;
+        let play_res = self
+            .soap_call(
+                &av_url,
+                "AVTransport",
+                "Play",
+                "<InstanceID>0</InstanceID><Speed>1</Speed>",
+            )
+            .await;
+        if let Err(first_err) = play_res {
+            // Some renderers (e.g. WiiM/LinkPlay) auto-start or briefly reject Play
+            // immediately after SetAVTransportURI; retry once, then check if already playing.
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            if self
+                .soap_call(
+                    &av_url,
+                    "AVTransport",
+                    "Play",
+                    "<InstanceID>0</InstanceID><Speed>1</Speed>",
+                )
+                .await
+                .is_err()
+            {
+                let already_playing = self
+                    .soap_call_xml(
+                        &av_url,
+                        "AVTransport",
+                        "GetTransportInfo",
+                        "<InstanceID>0</InstanceID>",
+                    )
+                    .await
+                    .ok()
+                    .and_then(|xml| extract_tag(&xml, "CurrentTransportState"))
+                    .is_some_and(|s| {
+                        s.eq_ignore_ascii_case("PLAYING") || s.eq_ignore_ascii_case("TRANSITIONING")
+                    });
+                if !already_playing {
+                    return Err(first_err);
+                }
+            }
+        }
 
         if let Some(r) = self.renderers.write().await.get_mut(renderer_id) {
             r.playing = true;
         }
         Ok(())
+    }
+
+    pub async fn get_status(&self, renderer_id: &str) -> Result<RendererStatus> {
+        let (av_url, volume, muted) = {
+            let map = self.renderers.read().await;
+            let r = map.get(renderer_id).context("renderer not found")?;
+            let av_url = r
+                .av_transport_url
+                .clone()
+                .context("renderer AVTransport control URL not found")?;
+            (av_url, r.volume, r.muted)
+        };
+
+        let transport_xml = self
+            .soap_call_xml(
+                &av_url,
+                "AVTransport",
+                "GetTransportInfo",
+                "<InstanceID>0</InstanceID>",
+            )
+            .await?;
+        let transport_state = extract_tag(&transport_xml, "CurrentTransportState")
+            .unwrap_or_else(|| "STOPPED".to_string());
+
+        let (position_ms, duration_ms) = match self
+            .soap_call_xml(
+                &av_url,
+                "AVTransport",
+                "GetPositionInfo",
+                "<InstanceID>0</InstanceID>",
+            )
+            .await
+        {
+            Ok(pos_xml) => {
+                let rel = extract_tag(&pos_xml, "RelTime")
+                    .and_then(|s| parse_upnp_duration_ms(&s));
+                let dur = extract_tag(&pos_xml, "TrackDuration")
+                    .and_then(|s| parse_upnp_duration_ms(&s))
+                    .filter(|&d| d > 0);
+                (rel, dur)
+            }
+            Err(_) => (None, None),
+        };
+
+        if let Some(r) = self.renderers.write().await.get_mut(renderer_id) {
+            r.playing = transport_state.eq_ignore_ascii_case("PLAYING");
+        }
+
+        Ok(RendererStatus {
+            transport_state,
+            position_ms,
+            duration_ms,
+            volume,
+            muted,
+        })
     }
 
     pub async fn transport_action(&self, renderer_id: &str, action: &str) -> Result<()> {
@@ -194,6 +304,12 @@ impl ControlPoint {
         r.queue.get(r.queue_index).copied()
     }
 
+    pub async fn get_queue(&self, renderer_id: &str) -> Option<(Vec<i64>, usize)> {
+        let map = self.renderers.read().await;
+        let r = map.get(renderer_id)?;
+        Some((r.queue.clone(), r.queue_index))
+    }
+
     pub async fn step_queue(&self, renderer_id: &str, delta: isize) -> Option<i64> {
         let mut map = self.renderers.write().await;
         let r = map.get_mut(renderer_id)?;
@@ -219,6 +335,17 @@ impl ControlPoint {
     }
 
     async fn soap_call(&self, url: &str, service: &str, action: &str, inner: &str) -> Result<()> {
+        self.soap_call_xml(url, service, action, inner).await?;
+        Ok(())
+    }
+
+    async fn soap_call_xml(
+        &self,
+        url: &str,
+        service: &str,
+        action: &str,
+        inner: &str,
+    ) -> Result<String> {
         let envelope = format!(
             r#"<?xml version="1.0" encoding="utf-8"?>
 <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
@@ -238,8 +365,33 @@ impl ControlPoint {
             warn!(status = %resp.status(), url, action, "UPnP SOAP call failed");
             anyhow::bail!("UPnP SOAP call {action} failed with {}", resp.status());
         }
-        Ok(())
+        Ok(resp.text().await.unwrap_or_default())
     }
+}
+
+fn parse_upnp_duration_ms(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("NOT_IMPLEMENTED")
+        || trimmed.eq_ignore_ascii_case("UNKNOWN")
+    {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    let h: i64 = parts[0].parse().ok()?;
+    let m: i64 = parts[1].parse().ok()?;
+    let (s_str, frac_str) = parts[2].split_once('.').unwrap_or((parts[2], ""));
+    let s: i64 = s_str.parse().ok()?;
+    let ms: i64 = if frac_str.is_empty() {
+        0
+    } else {
+        let padded = format!("{:0<3}", &frac_str[..frac_str.len().min(3)]);
+        padded.parse().unwrap_or(0)
+    };
+    Some(((h * 3600 + m * 60 + s) * 1000) + ms)
 }
 
 fn extract_tag(xml: &str, tag: &str) -> Option<String> {

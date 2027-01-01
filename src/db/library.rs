@@ -417,6 +417,40 @@ pub async fn list_tracks(
     Ok(tracks)
 }
 
+pub async fn get_tracks_by_ids(
+    db: &Database,
+    user: &CurrentUser,
+    ids: &[i64],
+) -> Result<Vec<TrackDto>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut by_id: HashMap<i64, TrackDto> = HashMap::new();
+    for chunk in ids.chunks(500) {
+        let mut qb = QueryBuilder::new("");
+        push_track_select(&mut qb, &user.username);
+        qb.push(" AND t.id IN (");
+        let mut sep = qb.separated(", ");
+        for id in chunk {
+            sep.push_bind(*id);
+        }
+        qb.push(")");
+        user.path_filter.push_sql(&mut qb, "mf");
+        let rows: Vec<TrackDto> = qb.build_query_as().fetch_all(&db.read).await?;
+        for r in rows {
+            by_id.insert(r.id, r);
+        }
+    }
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        if let Some(t) = by_id.get(id) {
+            out.push(t.clone());
+        }
+    }
+    hydrate_track_artists(db, &mut out).await?;
+    Ok(out)
+}
+
 pub async fn list_same_title_albums(
     db: &Database,
     user: &CurrentUser,

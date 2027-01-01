@@ -31,7 +31,7 @@
     onSelectRenderer,
     onToggleQueueDrawer,
   }: {
-    track: TrackDto;
+    track: TrackDto | null;
     isPlaying?: boolean;
     displayedTime?: number;
     effectiveDuration?: number;
@@ -58,6 +58,11 @@
   let seekPreviewTime = $state(0);
   let showRemaining = $state(true);
 
+  const activeRendererName = $derived(
+    activeRendererId
+      ? (renderers.find((r) => r.id === activeRendererId)?.friendly_name ?? 'Cast device')
+      : null,
+  );
   const shownTime = $derived(isSeeking ? seekPreviewTime : displayedTime);
   const remainingTime = $derived(Math.max(0, effectiveDuration - shownTime));
   const progressPct = $derived(
@@ -141,93 +146,107 @@
   </div>
 
   <div class="player-info">
-    {#if track.album_id != null}
-      <a
-        class="art thumb player-art-link"
-        href={`/albums/${track.album_id}`}
-        aria-label={`Open album ${track.album_title}`}
-        title={track.album_title}
-        onclick={(e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          onOpenAlbum(track.album_id!);
-        }}
-      >
-        {#if track.art_id}
-          <img src={artUrl(track.art_id, 'tiny')} alt="" />
-        {:else}
-          <div class="art-ph"><Icon name="music" size={22} /></div>
-        {/if}
-      </a>
-    {:else}
-      <div class="art thumb">
-        {#if track.art_id}
-          <img src={artUrl(track.art_id, 'tiny')} alt="" />
-        {:else}
-          <div class="art-ph"><Icon name="music" size={22} /></div>
-        {/if}
-      </div>
-    {/if}
+    {#if track}
+      {#if track.album_id != null}
+        <a
+          class="art thumb player-art-link"
+          href={`/albums/${track.album_id}`}
+          aria-label={`Open album ${track.album_title}`}
+          title={track.album_title}
+          onclick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            onOpenAlbum(track.album_id!);
+          }}
+        >
+          {#if track.art_id}
+            <img src={artUrl(track.art_id, 'tiny')} alt="" />
+          {:else}
+            <div class="art-ph"><Icon name="music" size={22} /></div>
+          {/if}
+        </a>
+      {:else}
+        <div class="art thumb">
+          {#if track.art_id}
+            <img src={artUrl(track.art_id, 'tiny')} alt="" />
+          {:else}
+            <div class="art-ph"><Icon name="music" size={22} /></div>
+          {/if}
+        </div>
+      {/if}
 
-    <div class="row-meta">
-      <div class="player-title-row">
-        <span class="player-title">{trackDisplayTitle(track)}</span>
-      </div>
-      <div class="row-sub player-sub">
-        {#if track.artist_id != null}
-          <a
-            class="player-meta-link"
-            href={`/artists/${track.artist_id}`}
-            onclick={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              onOpenArtist(track.artist_id!);
-            }}
-          >{track.artist_name}</a>
-        {:else}
-          <span>{track.artist_name}</span>
-        {/if}
-        {#each track.additional_artists ?? [] as extra (extra.id)}
-          <span class="player-sub-sep">, </span>
-          <a
-            class="player-meta-link"
-            href={`/artists/${extra.id}`}
-            onclick={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              onOpenArtist(extra.id);
-            }}
-          >{extra.name}</a>
-        {/each}
-        {#if track.album_title}
-          <span class="player-sub-sep"> · </span>
-          {#if track.album_id != null}
+      <div class="row-meta">
+        <div class="player-title-row">
+          <span class="player-title">{trackDisplayTitle(track)}</span>
+        </div>
+        <div class="row-sub player-sub">
+          {#if track.artist_id != null}
             <a
               class="player-meta-link"
-              href={`/albums/${track.album_id}`}
+              href={`/artists/${track.artist_id}`}
               onclick={(e) => {
                 e.preventDefault();
                 e.stopPropagation();
-                onOpenAlbum(track.album_id!);
+                onOpenArtist(track.artist_id!);
               }}
-            >{track.album_title}</a>
+            >{track.artist_name}</a>
           {:else}
-            <span>{track.album_title}</span>
+            <span>{track.artist_name}</span>
           {/if}
-        {/if}
+          {#each track.additional_artists ?? [] as extra (extra.id)}
+            <span class="player-sub-sep">, </span>
+            <a
+              class="player-meta-link"
+              href={`/artists/${extra.id}`}
+              onclick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                onOpenArtist(extra.id);
+              }}
+            >{extra.name}</a>
+          {/each}
+          {#if track.album_title}
+            <span class="player-sub-sep"> · </span>
+            {#if track.album_id != null}
+              <a
+                class="player-meta-link"
+                href={`/albums/${track.album_id}`}
+                onclick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onOpenAlbum(track.album_id!);
+                }}
+              >{track.album_title}</a>
+            {:else}
+              <span>{track.album_title}</span>
+            {/if}
+          {/if}
+        </div>
       </div>
-    </div>
+    {:else}
+      <div class="art thumb">
+        <div class="art-ph"><Icon name="music" size={22} /></div>
+      </div>
+      <div class="row-meta">
+        <div class="player-title-row">
+          <span class="player-title idle">Not playing</span>
+        </div>
+        <div class="row-sub player-sub">
+          {activeRendererName ? `Connected to ${activeRendererName}` : 'Ready to play'}
+        </div>
+      </div>
+    {/if}
   </div>
 
   <div class="player-center">
     <div class="player-controls">
-      <button type="button" class="circle-btn sm" aria-label="Previous" onclick={onPrev}>
+      <button type="button" class="circle-btn sm" aria-label="Previous" disabled={!track} onclick={onPrev}>
         <Icon name="prev" size={15} />
       </button>
-      <button type="button" class="circle-btn primary" aria-label={isPlaying ? 'Pause' : 'Play'} onclick={onTogglePlayPause}>
+      <button type="button" class="circle-btn primary" aria-label={isPlaying ? 'Pause' : 'Play'} disabled={!track} onclick={onTogglePlayPause}>
         <Icon name={isPlaying ? 'pause' : 'play'} size={18} />
       </button>
-      <button type="button" class="circle-btn sm" aria-label="Next" onclick={onNext}>
+      <button type="button" class="circle-btn sm" aria-label="Next" disabled={!track} onclick={onNext}>
         <Icon name="next" size={15} />
       </button>
     </div>

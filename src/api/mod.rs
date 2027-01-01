@@ -327,6 +327,8 @@ pub fn build_api_router_with_external(state: AppState, force_external: bool) -> 
         )
         // UPnP Cast (Control Point)
         .route("/api/cast/renderers", get(cast::list_renderers))
+        .route("/api/cast/{renderer_id}/status", get(cast::transport_status))
+        .route("/api/cast/{renderer_id}/session", get(cast::transport_session))
         .route("/api/cast/{renderer_id}/play-queue", post(cast::play_queue))
         .route("/api/cast/{renderer_id}/play", post(cast::transport_play))
         .route("/api/cast/{renderer_id}/pause", post(cast::transport_pause))

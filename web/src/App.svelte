@@ -657,6 +657,140 @@
     }, 200);
   }
 
+  function persistActiveRenderer(rid: string | null) {
+    activeRendererId = rid;
+    try {
+      if (rid) localStorage.setItem('upnplay_cast_renderer', rid);
+      else localStorage.removeItem('upnplay_cast_renderer');
+    } catch {
+      // Ignore storage quota / private mode errors
+    }
+  }
+
+  async function syncFromRendererSession(rid: string) {
+    try {
+      const session = await api.castSession(rid);
+      if (activeRendererId !== rid) return;
+      if (session.queue.length > 0) {
+        queue = session.queue;
+        queueIndex = Math.max(0, Math.min(session.queue.length - 1, session.queue_index));
+        const active = session.queue[queueIndex];
+        const st = session.status;
+        const stateUpper = (st?.transport_state || '').toUpperCase();
+        isPlaying = stateUpper === 'PLAYING';
+        castSawPlaying = isPlaying;
+        castTrackStartedAt = Date.now();
+        duration =
+          st?.duration_ms != null && st.duration_ms > 0
+            ? st.duration_ms / 1000
+            : active.duration_ms / 1000;
+        currentTime = st?.position_ms != null && st.position_ms > 0 ? st.position_ms / 1000 : 0;
+        if (st && typeof st.volume === 'number') {
+          volume = st.volume;
+        }
+        updateMediaSession(active);
+      } else if (session.status && typeof session.status.volume === 'number') {
+        volume = session.status.volume;
+      }
+    } catch {
+      // Renderer may not have an active UPnPlay session yet
+    }
+  }
+
+  // Cast playback timer + UPnP AVTransport status polling (position sync & auto-advance)
+  let castTrackStartedAt = $state<number>(0);
+  let castSawPlaying = $state<boolean>(false);
+
+  $effect(() => {
+    const rid = activeRendererId;
+    const tid = currentTrack?.id ?? null;
+    if (!rid) return;
+    castSawPlaying = false;
+    castTrackStartedAt = Date.now();
+    let cancelled = false;
+    let advancing = false;
+
+    const tickTimer = window.setInterval(() => {
+      if (cancelled || !isPlaying) return;
+      const cap = effectiveDuration > 0 ? effectiveDuration : Infinity;
+      if (currentTime < cap) {
+        currentTime = Math.min(cap, currentTime + 1);
+        updateMediaSessionPosition(currentTime, effectiveDuration);
+      }
+    }, 1000);
+
+    const pollStatus = async () => {
+      if (cancelled) return;
+      try {
+        const st = await api.castStatus(rid);
+        if (cancelled || activeRendererId !== rid || (currentTrack?.id ?? null) !== tid) return;
+        const stateUpper = (st.transport_state || '').toUpperCase();
+        if (stateUpper === 'PLAYING') {
+          castSawPlaying = true;
+          isPlaying = true;
+          if (st.position_ms != null) {
+            const posSec = st.position_ms / 1000;
+            // Ignore spurious 00:00:00 polls mid-song (common on WiiM/LinkPlay)
+            if (posSec > 0 || currentTime <= 3) {
+              currentTime = posSec;
+            }
+          }
+          if (st.duration_ms != null && st.duration_ms > 0) {
+            duration = st.duration_ms / 1000;
+          }
+          updateMediaSessionPosition(currentTime, effectiveDuration);
+        } else if (stateUpper === 'PAUSED_PLAYBACK') {
+          isPlaying = false;
+          if (st.position_ms != null && (st.position_ms > 0 || currentTime <= 3)) {
+            currentTime = st.position_ms / 1000;
+          }
+          syncMediaSessionState();
+        } else if (
+          (stateUpper === 'STOPPED' || stateUpper === 'NO_MEDIA_PRESENT') &&
+          isPlaying &&
+          !advancing &&
+          Date.now() - castTrackStartedAt > 4000
+        ) {
+          if (castSawPlaying) {
+            advancing = true;
+            castSawPlaying = false;
+            if (queueIndex < queue.length - 1) {
+              await stepTrack(1);
+            } else {
+              isPlaying = false;
+              currentTime = 0;
+              syncMediaSessionState();
+            }
+          } else if (Date.now() - castTrackStartedAt > 8000) {
+            // Speaker never entered PLAYING (e.g. stopped while phone locked) -> sync UI honestly
+            isPlaying = false;
+            syncMediaSessionState();
+          }
+        }
+      } catch {
+        // Transient UPnP poll error; keep local tick running
+      }
+    };
+
+    const onVisibility = () => {
+      if (!document.hidden && !cancelled) {
+        pollStatus();
+      }
+    };
+
+    const pollTimer = window.setInterval(pollStatus, 2500);
+    const initialPoll = window.setTimeout(pollStatus, 1200);
+    document.addEventListener('visibilitychange', onVisibility);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(tickTimer);
+      window.clearInterval(pollTimer);
+      window.clearTimeout(initialPoll);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  });
+
   // Dual Playback Engine (Browser HTML5 Audio + UPnP Control Point)
   let activeStreamMode = $state<'normal' | 'trash'>('normal');
 
@@ -689,18 +823,28 @@
     if (activeRendererId && !streamUrlOverride?.includes('/trash-stream')) {
       audioEl?.pause();
       pendingSeekTime = null;
-      await api.castPlayQueue(
-        activeRendererId,
-        items.map((t) => t.id),
-        startIdx
-      );
-      if (targetStart > 0) {
-        api.castSeek(activeRendererId, Math.floor(targetStart * 1000)).catch(() => {});
+      castSawPlaying = false;
+      castTrackStartedAt = Date.now();
+      try {
+        await api.castPlayQueue(
+          activeRendererId,
+          items.map((t) => t.id),
+          startIdx
+        );
+        if (targetStart > 0) {
+          api.castSeek(activeRendererId, Math.floor(targetStart * 1000)).catch(() => {});
+        }
+        isPlaying = true;
+        currentTime = targetStart;
+        duration = items[startIdx].duration_ms / 1000;
+        updateMediaSession(items[startIdx]);
+      } catch {
+        isPlaying = false;
+        currentTime = 0;
+        duration = items[startIdx].duration_ms / 1000;
+        syncMediaSessionState();
+        showToast('Failed to start cast playback');
       }
-      isPlaying = true;
-      currentTime = targetStart;
-      duration = items[startIdx].duration_ms / 1000;
-      updateMediaSession(items[startIdx]);
     } else if (audioEl) {
       pendingSeekTime = targetStart > 0 ? targetStart : null;
       audioEl.src = streamUrlOverride ?? `/stream/${items[startIdx].id}`;
@@ -947,9 +1091,41 @@
   async function togglePlayPause() {
     if (!currentTrack) return;
     if (activeRendererId) {
-      await api.castAction(activeRendererId, isPlaying ? 'pause' : 'play');
-      isPlaying = !isPlaying;
-      syncMediaSessionState();
+      if (isPlaying) {
+        try {
+          await api.castAction(activeRendererId, 'pause');
+        } catch {
+          // Renderer may already be STOPPED (UPnP 701); still update UI to paused
+        }
+        isPlaying = false;
+        syncMediaSessionState();
+      } else {
+        try {
+          await api.castAction(activeRendererId, 'play');
+          isPlaying = true;
+          syncMediaSessionState();
+        } catch {
+          // If renderer was STOPPED / lost URI after idle or phone lock, re-dispatch current track
+          try {
+            castSawPlaying = false;
+            castTrackStartedAt = Date.now();
+            await api.castPlayQueue(
+              activeRendererId,
+              queue.map((t) => t.id),
+              queueIndex,
+            );
+            if (currentTime > 1) {
+              api.castSeek(activeRendererId, Math.floor(currentTime * 1000)).catch(() => {});
+            }
+            isPlaying = true;
+            updateMediaSession(currentTrack);
+          } catch {
+            isPlaying = false;
+            syncMediaSessionState();
+            showToast('Failed to resume cast playback');
+          }
+        }
+      }
     } else if (audioEl) {
       if (isPlaying) {
         audioEl.pause();
@@ -970,9 +1146,21 @@
     currentTime = 0;
     duration = queue[next].duration_ms / 1000;
     if (activeRendererId) {
-      await api.castAction(activeRendererId, delta > 0 ? 'next' : 'prev');
-      isPlaying = true;
-      updateMediaSession(queue[next]);
+      castSawPlaying = false;
+      castTrackStartedAt = Date.now();
+      try {
+        await api.castPlayQueue(
+          activeRendererId,
+          queue.map((t) => t.id),
+          next,
+        );
+        isPlaying = true;
+        updateMediaSession(queue[next]);
+      } catch {
+        isPlaying = false;
+        syncMediaSessionState();
+        showToast('Failed to switch cast track');
+      }
     } else if (audioEl) {
       audioEl.src = `/stream/${queue[next].id}`;
       await audioEl.play();
@@ -1024,7 +1212,7 @@
   function commitSeek(target: number) {
     currentTime = target;
     if (activeRendererId) {
-      api.castSeek(activeRendererId, Math.floor(target * 1000));
+      api.castSeek(activeRendererId, Math.floor(target * 1000)).catch(() => {});
     } else if (audioEl) {
       audioEl.currentTime = target;
     }
@@ -1253,6 +1441,9 @@
       next.splice(queueIndex + 1, 0, ...list);
       queue = next;
     }
+    if (activeRendererId) {
+      api.castQueueNext(activeRendererId, list.map((t) => t.id)).catch(() => {});
+    }
     showToast(
       list.length === 1
         ? 'Playing next'
@@ -1260,14 +1451,23 @@
     );
   }
 
-  async function bulkAddQueue() {
-    const list = await resolveVisibleTracks();
+  function appendToQueue(list: TrackDto[], toastMsg?: string) {
     if (!list.length) {
       showToast('No tracks to add');
       return;
     }
     queue = [...queue, ...list];
-    showToast(`Added ${list.length} track${list.length === 1 ? '' : 's'} to queue`);
+    if (activeRendererId) {
+      api.castQueueAppend(activeRendererId, list.map((t) => t.id)).catch(() => {});
+    }
+    showToast(
+      toastMsg ?? `Added ${list.length} track${list.length === 1 ? '' : 's'} to end of queue`,
+    );
+  }
+
+  async function bulkAddQueue() {
+    const list = await resolveVisibleTracks();
+    appendToQueue(list, `Added ${list.length} track${list.length === 1 ? '' : 's'} to queue`);
   }
 
   async function bulkAddPlaylist() {
@@ -1487,7 +1687,17 @@
     await loadScreenData(initial.screen);
 
     if (uiConfig.features.upnp_control_point) {
-      api.renderers().then((r) => (renderers = r)).catch(() => {});
+      api
+        .renderers()
+        .then(async (list) => {
+          renderers = list;
+          const savedRid = localStorage.getItem('upnplay_cast_renderer');
+          if (savedRid && list.some((r) => r.id === savedRid)) {
+            activeRendererId = savedRid;
+            await syncFromRendererSession(savedRid);
+          }
+        })
+        .catch(() => {});
     }
     connectWebSocket();
   }
@@ -3098,8 +3308,7 @@
                       <span>Play next</span>
                     </button>
                     <button onclick={() => {
-                      queue = [...queue, ...filesTrackSel];
-                      showToast(`Added ${filesTrackSel.length} track${filesTrackSel.length === 1 ? '' : 's'} to end of queue`);
+                      appendToQueue(filesTrackSel);
                       showBulkMenu = false;
                     }}>
                       <Icon name="queue-add" size={15} />
@@ -3379,8 +3588,7 @@
                     <span>Play next</span>
                   </button>
                   <button onclick={() => {
-                    queue = [...queue, ...selTracks];
-                    showToast(`Added ${selTracks.length} track${selTracks.length === 1 ? '' : 's'} to end of queue`);
+                    appendToQueue(selTracks);
                     showBulkMenu = false;
                   }}>
                     <Icon name="queue-add" size={15} />
@@ -3616,8 +3824,7 @@
                       <span>Play next</span>
                     </button>
                     <button onclick={() => {
-                      queue = [...queue, ...selTracks];
-                      showToast(`Added ${selTracks.length} track${selTracks.length === 1 ? '' : 's'} to end of queue`);
+                      appendToQueue(selTracks);
                       showBulkMenu = false;
                     }}>
                       <Icon name="queue-add" size={15} />
@@ -3761,8 +3968,7 @@
                       <span>Play next</span>
                     </button>
                     <button onclick={() => {
-                      queue = [...queue, ...selTracks];
-                      showToast(`Added ${selTracks.length} track${selTracks.length === 1 ? '' : 's'} to end of queue`);
+                      appendToQueue(selTracks);
                       showBulkMenu = false;
                     }}>
                       <Icon name="queue-add" size={15} />
@@ -4079,60 +4285,84 @@
     {/if}
   </main>
 
-  <!-- Persistent Mini-Player Bar -->
-  {#if currentTrack}
-    <MiniPlayer
-      track={currentTrack}
-      {isPlaying}
-      displayedTime={currentTime}
-      {effectiveDuration}
-      {volume}
-      upnpEnabled={Boolean(uiConfig?.features.upnp_control_point)}
-      {renderers}
-      {activeRendererId}
-      {showCastPicker}
-      {showQueueDrawer}
-      onTogglePlayPause={togglePlayPause}
-      onPrev={() => stepTrack(-1)}
-      onNext={() => stepTrack(1)}
-      onSeek={commitSeek}
-      onVolume={onVolume}
-      onOpenAlbum={(albumId) => {
-        dupModal = null;
-        navigate({ kind: 'album', id: albumId });
-      }}
-      onOpenArtist={(artistId) => {
-        dupModal = null;
-        navigate({ kind: 'artist', id: artistId });
-      }}
-      onToggleCastPicker={async () => {
-        renderers = await api.renderers();
-        showCastPicker = !showCastPicker;
-      }}
-      onSelectRenderer={async (r) => {
-        const prevRenderer = activeRendererId;
-        activeRendererId = r ? r.id : null;
-        showCastPicker = false;
-        if (r) {
-          audioEl?.pause();
-          showToast(`Casting to ${r.friendly_name}`);
-          if (currentTrack && queue.length > 0 && isPlaying) {
+  <!-- Persistent Mini-Player Bar (always visible so Cast & Queue are accessible even when idle) -->
+  <MiniPlayer
+    track={currentTrack}
+    {isPlaying}
+    displayedTime={currentTime}
+    {effectiveDuration}
+    {volume}
+    upnpEnabled={Boolean(uiConfig?.features.upnp_control_point)}
+    {renderers}
+    {activeRendererId}
+    {showCastPicker}
+    {showQueueDrawer}
+    onTogglePlayPause={togglePlayPause}
+    onPrev={() => stepTrack(-1)}
+    onNext={() => stepTrack(1)}
+    onSeek={commitSeek}
+    onVolume={onVolume}
+    onOpenAlbum={(albumId) => {
+      dupModal = null;
+      navigate({ kind: 'album', id: albumId });
+    }}
+    onOpenArtist={(artistId) => {
+      dupModal = null;
+      navigate({ kind: 'artist', id: artistId });
+    }}
+    onToggleCastPicker={async () => {
+      renderers = await api.renderers();
+      showCastPicker = !showCastPicker;
+    }}
+    onSelectRenderer={async (r) => {
+      const prevRenderer = activeRendererId;
+      const wasPlaying = isPlaying;
+      const resumePos =
+        !prevRenderer && audioEl && Number.isFinite(audioEl.currentTime)
+          ? audioEl.currentTime
+          : currentTime;
+      persistActiveRenderer(r ? r.id : null);
+      showCastPicker = false;
+      if (r) {
+        audioEl?.pause();
+        showToast(`Casting to ${r.friendly_name}`);
+        if (currentTrack && queue.length > 0) {
+          castSawPlaying = false;
+          castTrackStartedAt = Date.now();
+          try {
             await api.castPlayQueue(
               r.id,
               queue.map((t) => t.id),
               queueIndex,
             );
-            syncMediaSessionState();
+            if (resumePos > 1) {
+              api.castSeek(r.id, Math.floor(resumePos * 1000)).catch(() => {});
+              currentTime = resumePos;
+            } else {
+              currentTime = 0;
+            }
+            if (!wasPlaying) {
+              api.castAction(r.id, 'pause').catch(() => {});
+              isPlaying = false;
+            } else {
+              isPlaying = true;
+            }
+            updateMediaSession(currentTrack);
+          } catch {
+            showToast(`Failed to cast to ${r.friendly_name}`);
           }
-        } else if (prevRenderer) {
-          api.castAction(prevRenderer, 'pause').catch(() => {});
-          isPlaying = false;
-          syncMediaSessionState();
+        } else {
+          // Nothing playing locally — sync active queue & playback state from the renderer
+          await syncFromRendererSession(r.id);
         }
-      }}
-      onToggleQueueDrawer={() => (showQueueDrawer = !showQueueDrawer)}
-    />
-  {/if}
+      } else if (prevRenderer) {
+        api.castAction(prevRenderer, 'pause').catch(() => {});
+        isPlaying = false;
+        syncMediaSessionState();
+      }
+    }}
+    onToggleQueueDrawer={() => (showQueueDrawer = !showQueueDrawer)}
+  />
 
   <!-- Queue Drawer -->
   {#if showQueueDrawer}
@@ -4159,11 +4389,7 @@
       bulkPluginActions={cm.kind === 'bulk' ? trackPluginActions() : []}
       onClose={() => (contextMenu = null)}
       onBulkPlayNext={cm.kind === 'bulk' ? () => insertPlayNext(cm.item) : null}
-      onBulkPlayLast={cm.kind === 'bulk' ? () => {
-        const sel = cm.item as TrackDto[];
-        queue = [...queue, ...sel];
-        showToast(`Added ${sel.length} track${sel.length === 1 ? '' : 's'} to end of queue`);
-      } : null}
+      onBulkPlayLast={cm.kind === 'bulk' ? () => appendToQueue(cm.item as TrackDto[]) : null}
       onBulkAddToPlaylist={cm.kind === 'bulk' ? async () => {
         const sel = cm.item as TrackDto[];
         playlistModalTrackIds = sel.map((t) => t.id);
@@ -4174,15 +4400,8 @@
       onBulkRename={cm.kind === 'bulk' ? () => { bulkRenameTracks = cm.item as TrackDto[]; } : null}
       onBulkPruneTwins={cm.kind === 'bulk' ? () => openPruneTwinsModal(cm.item as TrackDto[]) : null}
       onRunTrackPluginAction={cm.kind === 'bulk' ? (plugin, action) => runBulkTrackPluginAction(plugin, action, cm.item as TrackDto[]) : null}
-      onTrackPlayNext={() => {
-        queue.splice(queueIndex + 1, 0, cm.item);
-        queue = [...queue];
-        showToast('Playing next');
-      }}
-      onTrackPlayLast={() => {
-        queue = [...queue, cm.item];
-        showToast('Added to end of queue');
-      }}
+      onTrackPlayNext={() => insertPlayNext([cm.item])}
+      onTrackPlayLast={() => appendToQueue([cm.item], 'Added to end of queue')}
       onToggleFavorite={() => toggleFavorite('track', cm.item.id, cm.item.is_favorite)}
       onTrackAddToPlaylist={async () => {
         playlistModalTrackIds = [cm.item.id];
@@ -4210,8 +4429,7 @@
       onAlbumPlayLast={async () => {
         const tracksToAdd = await resolveAlbumTracks(cm.item.id);
         if (tracksToAdd.length) {
-          queue = [...queue, ...tracksToAdd];
-          showToast(`Added ${tracksToAdd.length} tracks to end of queue`);
+          appendToQueue(tracksToAdd);
         }
       }}
       onAlbumAddToPlaylist={async () => {

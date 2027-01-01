@@ -1,17 +1,71 @@
 use crate::api::external::RequestContext;
-use crate::api::{AppState, require_feature};
-use crate::upnp::control_point::MediaRenderer;
+use crate::api::{AppState, require_feature, resolve_current_user};
+use crate::db::library as db_lib;
+use crate::scanner::codec::AudioFormat;
+use crate::upnp::control_point::{MediaRenderer, RendererStatus};
 use crate::upnp::ssdp::resolve_advertised_ip;
 use axum::Json;
 use axum::extract::{Extension, Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
-use serde::Deserialize;
+use axum_extra::extract::CookieJar;
+use serde::{Deserialize, Serialize};
 
 pub async fn list_renderers(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<MediaRenderer>>, StatusCode> {
     require_feature(state.config.load().features.upnp_control_point)?;
     Ok(Json(state.control_point.list_renderers().await))
+}
+
+pub async fn transport_status(
+    State(state): State<AppState>,
+    Path(renderer_id): Path<String>,
+) -> Result<Json<RendererStatus>, StatusCode> {
+    require_feature(state.config.load().features.upnp_control_point)?;
+    let status = state
+        .control_point
+        .get_status(&renderer_id)
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    Ok(Json(status))
+}
+
+#[derive(Serialize)]
+pub struct CastSessionResp {
+    pub queue: Vec<db_lib::TrackDto>,
+    pub queue_index: usize,
+    pub status: Option<RendererStatus>,
+}
+
+pub async fn transport_session(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Path(renderer_id): Path<String>,
+) -> Result<Json<CastSessionResp>, StatusCode> {
+    require_feature(state.config.load().features.upnp_control_point)?;
+    let Some((track_ids, raw_idx)) = state.control_point.get_queue(&renderer_id).await else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    let user = resolve_current_user(&state, &jar).await;
+    let queue = db_lib::get_tracks_by_ids(&state.db, &user, &track_ids)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let queue_index = if queue.is_empty() {
+        0
+    } else if let Some(&active_tid) = track_ids.get(raw_idx) {
+        queue
+            .iter()
+            .position(|t| t.id == active_tid)
+            .unwrap_or_else(|| raw_idx.min(queue.len() - 1))
+    } else {
+        raw_idx.min(queue.len() - 1)
+    };
+    let status = state.control_point.get_status(&renderer_id).await.ok();
+    Ok(Json(CastSessionResp {
+        queue,
+        queue_index,
+        status,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -171,20 +225,27 @@ async fn dispatch_track(
     renderer_id: &str,
     track_id: i64,
 ) -> Result<StatusCode, StatusCode> {
-    let row: Option<(String, String, String)> = sqlx::query_as(
-        "SELECT COALESCE(override_title, cached_title),
-                COALESCE(override_artist, cached_artist),
-                COALESCE(override_album, cached_album)
-         FROM tracks WHERE id = ?",
+    let row: Option<(String, String, String, String)> = sqlx::query_as(
+        "SELECT COALESCE(t.override_title, t.cached_title),
+                COALESCE(t.override_artist, ar.override_name, t.cached_artist),
+                COALESCE(t.override_album, al.override_title, t.cached_album),
+                COALESCE(target.codec, mf.codec)
+         FROM tracks t
+         JOIN media_files mf ON mf.id = t.media_file_id
+         LEFT JOIN media_files target ON target.id = mf.target_file_id
+         LEFT JOIN artists ar ON ar.id = t.artist_id
+         LEFT JOIN albums al ON al.id = t.album_id
+         WHERE t.id = ?",
     )
     .bind(track_id)
     .fetch_optional(&state.db.read)
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    let Some((title, artist, album)) = row else {
+    let Some((title, artist, album, codec)) = row else {
         return Err(StatusCode::NOT_FOUND);
     };
+    let mime = AudioFormat::from_str_code(&codec).mime_type();
     let stream_url = if is_external {
         let cfg = state.config.load();
         let lan_ip = resolve_advertised_ip(&cfg.server.listen_ip);
@@ -199,7 +260,7 @@ async fn dispatch_track(
 
     state
         .control_point
-        .play_track_uri(renderer_id, &stream_url, &title, &artist, &album)
+        .play_track_uri(renderer_id, &stream_url, mime, &title, &artist, &album)
         .await
         .map_err(|_| StatusCode::BAD_GATEWAY)?;
     Ok(StatusCode::NO_CONTENT)
