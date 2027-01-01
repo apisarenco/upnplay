@@ -14,6 +14,7 @@ pub async fn list_renderers(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<MediaRenderer>>, StatusCode> {
     require_feature(state.config.load().features.upnp_control_point)?;
+    state.control_point.trigger_discovery();
     Ok(Json(state.control_point.list_renderers().await))
 }
 

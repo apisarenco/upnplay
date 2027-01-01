@@ -33,6 +33,7 @@ pub struct RendererStatus {
 pub struct ControlPoint {
     client: Client,
     renderers: RwLock<HashMap<String, MediaRenderer>>,
+    discover_notify: Arc<tokio::sync::Notify>,
 }
 
 impl ControlPoint {
@@ -43,7 +44,16 @@ impl ControlPoint {
                 .build()
                 .unwrap_or_default(),
             renderers: RwLock::new(HashMap::new()),
+            discover_notify: Arc::new(tokio::sync::Notify::new()),
         })
+    }
+
+    pub fn trigger_discovery(&self) {
+        self.discover_notify.notify_one();
+    }
+
+    pub fn discover_notifier(&self) -> Arc<tokio::sync::Notify> {
+        self.discover_notify.clone()
     }
 
     pub async fn list_renderers(&self) -> Vec<MediaRenderer> {

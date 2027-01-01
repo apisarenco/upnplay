@@ -1687,14 +1687,30 @@
     await loadScreenData(initial.screen);
 
     if (uiConfig.features.upnp_control_point) {
+      const savedRid = localStorage.getItem('upnplay_cast_renderer');
+      const tryRestoreCast = async (list: MediaRenderer[]): Promise<boolean> => {
+        renderers = list;
+        if (savedRid && list.some((r) => r.id === savedRid)) {
+          activeRendererId = savedRid;
+          await syncFromRendererSession(savedRid);
+          return true;
+        }
+        return false;
+      };
       api
         .renderers()
         .then(async (list) => {
-          renderers = list;
-          const savedRid = localStorage.getItem('upnplay_cast_renderer');
-          if (savedRid && list.some((r) => r.id === savedRid)) {
-            activeRendererId = savedRid;
-            await syncFromRendererSession(savedRid);
+          const restored = await tryRestoreCast(list);
+          if (!restored && savedRid) {
+            // Retry shortly after on-demand SSDP M-SEARCH responds
+            window.setTimeout(async () => {
+              try {
+                const retryList = await api.renderers();
+                await tryRestoreCast(retryList);
+              } catch {
+                // ignore
+              }
+            }, 1500);
           }
         })
         .catch(() => {});
@@ -3387,6 +3403,11 @@
                 searchResults = null;
                 navigate({ kind: 'artist', id });
               }}
+              onOpenAlbum={(id) => {
+                searchQuery = '';
+                searchResults = null;
+                navigate({ kind: 'album', id });
+              }}
                 showFavorite={Boolean(uiConfig?.features.favorites)}
                 showCheckbox={selectedTrackIds.size > 0}
               selected={selectedTrackIds.has(tr.id)}
@@ -4311,8 +4332,19 @@
       navigate({ kind: 'artist', id: artistId });
     }}
     onToggleCastPicker={async () => {
-      renderers = await api.renderers();
-      showCastPicker = !showCastPicker;
+      const opening = !showCastPicker;
+      showCastPicker = opening;
+      if (opening) {
+        renderers = await api.renderers();
+        window.setTimeout(async () => {
+          if (!showCastPicker) return;
+          try {
+            renderers = await api.renderers();
+          } catch {
+            // ignore
+          }
+        }, 1200);
+      }
     }}
     onSelectRenderer={async (r) => {
       const prevRenderer = activeRendererId;

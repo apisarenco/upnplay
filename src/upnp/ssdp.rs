@@ -81,12 +81,15 @@ pub fn spawn_ssdp_service(
         }
         if cfg.features.upnp_control_point {
             send_renderer_msearch(&socket, mcast_dest).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            send_renderer_msearch(&socket, mcast_dest).await;
         }
 
+        let discover_notify = control_point.discover_notifier();
         let mut buf = vec![0u8; 4096];
         let mut announce_tick = tokio::time::interval(Duration::from_secs(120));
         announce_tick.tick().await;
-        let mut discover_tick = tokio::time::interval(Duration::from_secs(120));
+        let mut discover_tick = tokio::time::interval(Duration::from_secs(30));
         discover_tick.tick().await;
 
         loop {
@@ -104,6 +107,11 @@ pub fn spawn_ssdp_service(
                     }
                 }
                 _ = discover_tick.tick() => {
+                    if config.load().features.upnp_control_point {
+                        send_renderer_msearch(&socket, mcast_dest).await;
+                    }
+                }
+                _ = discover_notify.notified() => {
                     if config.load().features.upnp_control_point {
                         send_renderer_msearch(&socket, mcast_dest).await;
                     }
